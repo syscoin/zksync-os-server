@@ -67,6 +67,7 @@ alloy::sol! {
             uint256 nextValue;
         }
 
+        function merklePath(uint256 index) external view returns (bytes32[] memory);
         function leafCount() external view returns (uint256);
         function leafAt(uint256 index) external view returns (IMTLeaf memory);
     }
@@ -106,6 +107,8 @@ alloy::sol! {
         function addInteropRootsInBatch(InteropRoot[] calldata interopRootsInput);
 
         uint256 public interopRootLogId;
+
+        function historicalRoot(uint256 blockNumber) external view returns (bytes32 root, uint256 timestamp);
 
         function getChainTree(uint256 chainId) public view returns (Bytes32PushTree);
 

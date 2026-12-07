@@ -1,5 +1,6 @@
 use crate::types::{
-    BatchStorageProof, BlockMetadata, ImtInclusionProof, L2ToL1LogProof, LogProofTarget,
+    BatchStorageProof, BlockMetadata, ImtEndTimeoutAnchor, ImtInclusionResponse, ImtProof,
+    L2ToL1LogProof, LogProofTarget,
 };
 use alloy::primitives::{Address, B256, TxHash, U256};
 use alloy::rpc::types::Index;
@@ -34,17 +35,32 @@ pub trait ZksApi {
         proof_target: Option<LogProofTarget>,
     ) -> RpcResult<Option<L2ToL1LogProof>>;
 
-    /// Returns the IMT membership proof for the atomic-interop leaf holding `commit_value`.
+    /// Returns the complete atomic-interop inclusion proof for the leaf holding `commit_value`:
+    /// the IMT membership half against the **batch-end** IMT root of the batch containing
+    /// `block_number` (normally the atomic-send block), plus the settlement half authenticating
+    /// that root as chain-batch-root leaf 3 against the imported interop root.
     ///
-    /// The tree is read at `block_number`, normally the atomic-send block. The caller then uses a
-    /// message proof to authenticate the IMT root published by that block. Returns `None` if the
-    /// value was not present then.
+    /// Pre-v33 blocks retain their block-local membership-only response.
+    /// The v33 batch must be executed on the settlement layer (the settlement half anchors at the
+    /// execution block). Returns `None` if no leaf holds `commit_value` in that batch.
     #[method(name = "getImtInclusionProof")]
     async fn get_imt_inclusion_proof(
         &self,
         commit_value: U256,
         block_number: u64,
-    ) -> RpcResult<Option<ImtInclusionProof>>;
+    ) -> RpcResult<Option<ImtInclusionResponse>>;
+
+    /// By default prove absence at the begin root of a batch executed after the deadline.
+    /// To recover when the chain stops batching, pass the last in-time batch and an end anchor
+    /// containing the deadline and a later L1 block that published a shared root. The client must
+    /// wait for the verifying chain to import that same root. A present value yields null.
+    #[method(name = "getImtNonInclusionProof")]
+    async fn get_imt_non_inclusion_proof(
+        &self,
+        commit_value: U256,
+        batch_number: u64,
+        end_anchor: Option<ImtEndTimeoutAnchor>,
+    ) -> RpcResult<Option<ImtProof>>;
 
     /// Returns the low-nullifier leaf index needed to insert `value` against the tree state at
     /// `block_number`.
