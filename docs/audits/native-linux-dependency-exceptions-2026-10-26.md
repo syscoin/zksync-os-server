@@ -598,3 +598,19 @@ the resolved 0.5.5 callers and features. The existing scoped disposition now
 pins the updated advisory text.
 
 [RustSec wording change](https://github.com/RustSec/advisory-db/commit/8dd68b7c17215d78c6e099d5b13e1443128276df)
+
+## 2026-12-07 curve25519-dalek on Linux x86-64
+
+The locked graph resolves ed25519-dalek 2.2.0 and x25519-dalek 2.0.1 to
+curve25519-dalek 4.1.3. On the pinned nightly compiler, that version can select
+the affected AVX-512 scalar multiplication on CPUs with IFMA and VL. Both
+parents require version 4. RustSec identifies 5.1.0 as the first fixed release.
+
+Linux x86-64 builds now explicitly select the serial backend. The server build
+checks that the selection reaches the target. Each native audit compiles the
+locked dependency under the dev, release and maxperf profiles and checks the
+effective backend. The exception binds the crate checksum, advisory text and
+reviewed Linux source and dependency graph. Already distributed binaries require
+a rebuild to receive this protection.
+
+[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
