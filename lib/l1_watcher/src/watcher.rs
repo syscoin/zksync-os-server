@@ -72,12 +72,17 @@ impl<S, P: ProcessRawEvents> StartResolver<S, P> {
     where
         Fut: Future<Output = anyhow::Result<(BlockNumber, P)>> + Send + 'static,
     {
+        let block_boundary = if provider.requires_finalized_tag() {
+            BlockBoundary::RequiredFinalized
+        } else {
+            BlockBoundary::Finalized
+        };
         Self {
             provider,
             address,
             end_block,
             max_blocks_to_process: config.max_blocks_to_process,
-            block_boundary: BlockBoundary::Finalized,
+            block_boundary,
             resolve_start: Box::new(move |start| Box::pin(resolve_start(start))),
         }
     }
@@ -108,6 +113,11 @@ impl<S, P: ProcessRawEvents> StartResolver<S, P> {
             resolve_start,
         } = self;
         let (next_block, processor) = resolve_start(start).await?;
+        let provider = if block_boundary == BlockBoundary::RequiredFinalized {
+            provider.without_logs_cache()
+        } else {
+            provider
+        };
         Ok(L1Watcher {
             provider,
             address,
@@ -265,12 +275,7 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         if let Some(topic1) = self.processor.topic1_filter() {
             filter = filter.topic1(topic1);
         }
-        let new_logs = if self.block_boundary == BlockBoundary::RequiredFinalized {
-            // The shared cache can still hold logs from the previous latest head after a reorg.
-            self.provider.root().get_logs(&filter).await?
-        } else {
-            self.provider.get_logs(&filter).await?
-        };
+        let new_logs = self.provider.get_logs(&filter).await?;
 
         if new_logs.is_empty() {
             tracing::trace!(

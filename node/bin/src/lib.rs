@@ -7,6 +7,8 @@ pub mod batcher;
 mod command_source;
 pub mod config;
 pub mod default_protocol_version;
+#[cfg(test)]
+mod direct_finality_tests;
 mod en_remote_config;
 mod init_tx_forwarder;
 mod l1_revert;
@@ -49,6 +51,7 @@ use crate::prover_input_generator::ProverInputGenerator;
 use crate::provider::{ProviderKind, build_node_provider};
 use crate::tree_manager::TreeManager;
 use alloy::consensus::BlobTransactionSidecar;
+use alloy::eips::BlockId;
 use alloy::primitives::{Address, BlockNumber};
 use alloy::providers::Provider;
 use anyhow::Context;
@@ -65,6 +68,7 @@ use zksync_os_batch_verification::{
     BatchVerificationConfig as BatchVerificationPolicyConfig, BatchVerificationPipelineStep,
     BatchVerificationResponder, effective_verification_policy,
 };
+use zksync_os_contract_interface::ZkChain;
 use zksync_os_contract_interface::l1_discovery::{BatchVerificationSL, L1State};
 use zksync_os_contract_interface::models::BatchDaInputMode;
 use zksync_os_gas_adjuster::GasAdjuster;
@@ -113,10 +117,12 @@ use zksync_os_storage::db::{BlockReplayStorage, ExecutedBatchStorage};
 use zksync_os_storage::in_memory::Finality;
 use zksync_os_storage::lazy::RepositoryManager;
 use zksync_os_storage_api::{
-    FinalityStatus, ReadFinality, ReadReplay, ReadRepository, ReadStateHistory, ReplayRecord,
-    WriteReplay, WriteRepository, WriteState,
+    FinalityStatus, ReadBatch, ReadFinality, ReadReplay, ReadRepository, ReadStateHistory,
+    ReplayRecord, WriteReplay, WriteRepository, WriteState,
 };
-use zksync_os_types::{ExecutionVersion, NodeRole, PubdataMode, TransactionAcceptanceState};
+use zksync_os_types::{
+    ExecutionVersion, NodeRole, ProtocolSemanticVersion, PubdataMode, TransactionAcceptanceState,
+};
 
 use ports::BoundListeners;
 pub use ports::ServerPorts;
@@ -222,6 +228,13 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         diamond_proxy_l1.clone(),
         chain_id,
     );
+
+    let l1_provider = settlement_provider_for_protocol(
+        &diamond_proxy_l1,
+        config.batcher_config.direct_poda_rehearsal.is_some(),
+    )
+    .await
+    .expect("failed to determine settlement finality policy");
 
     tracing::info!("Initializing RepositoryManager");
     let repositories = RepositoryManager::new(
@@ -783,6 +796,9 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
 
     let persistent_batch_storage =
         ExecutedBatchStorage::new(&config.general_config.rocks_db_path.join(BATCH_DB_NAME));
+    validate_persisted_direct_frontier(&l1_state.diamond_proxy_l1, &persistent_batch_storage)
+        .await
+        .expect("persisted batch history disagrees with finalized settlement");
     let rpc_storage = RpcStorage::new(
         repositories.clone(),
         block_replay_storage.clone(),
@@ -1049,6 +1065,67 @@ fn from_block_hash_matches(
             false
         }
     })
+}
+
+async fn settlement_provider_for_protocol(
+    diamond: &ZkChain<NodeProvider>,
+    configured_for_poda: bool,
+) -> anyhow::Result<NodeProvider> {
+    use zksync_os_contract_interface::L2DACommitmentScheme;
+
+    let provider = diamond.provider().clone();
+    let version = ProtocolSemanticVersion::try_from(
+        diamond.get_raw_protocol_version(BlockId::latest()).await?,
+    )?;
+    if version.is_direct_poda_v33() {
+        // On the two public NEVM networks finality belongs to the parent chain even if
+        // governance changes the diamond's DA pair while an external node is running.
+        if configured_for_poda || matches!(provider.get_chain_id().await?, 57 | 5700) {
+            return Ok(provider.with_required_finalized_tag());
+        }
+        // External nodes have no Core wallet config. An unconfigured v33 diamond can still
+        // select PoDA, so it must not cache an immediate-finality fallback before activation.
+        let scheme = diamond.get_da_commitment_scheme(BlockId::latest()).await?;
+        anyhow::ensure!(
+            !matches!(scheme, L2DACommitmentScheme::__Invalid),
+            "unrecognized v33 DA commitment scheme"
+        );
+        if matches!(
+            scheme,
+            L2DACommitmentScheme::SYSCOIN_PODA | L2DACommitmentScheme::NONE
+        ) {
+            return Ok(provider.with_required_finalized_tag());
+        }
+    }
+    Ok(provider)
+}
+
+async fn validate_persisted_direct_frontier(
+    diamond: &ZkChain<NodeProvider>,
+    batches: &impl ReadBatch,
+) -> anyhow::Result<()> {
+    if !diamond.provider().requires_finalized_tag() || batches.latest_batch() == 0 {
+        return Ok(());
+    }
+    // Older nodes could have persisted optimistic executions that a restart must not serve.
+    let number = batches.latest_batch();
+    let head = diamond.provider().required_finalized_header().await;
+    let block = BlockId::hash_canonical(head.hash);
+    let executed = diamond.get_total_batches_executed(block).await?;
+    anyhow::ensure!(
+        number <= executed,
+        "persisted batch {number} is ahead of finalized batch {executed} at {}",
+        head.hash
+    );
+    let batch = batches
+        .get_batch_by_number(number)?
+        .context("persisted batch frontier is missing")?;
+    anyhow::ensure!(
+        batch.hash() == diamond.stored_batch_hash(number, block).await?,
+        "persisted batch {number} differs from the canonical commitment at {}",
+        head.hash
+    );
+    Ok(())
 }
 
 /// Fetches the L1 state, performing any configured startup L1 revert first, and returns the
