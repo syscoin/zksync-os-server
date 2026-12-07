@@ -157,11 +157,11 @@ index 0000000..7b4511e
 +}
 diff --git a/api/examples/private_payment_ledger.rs b/api/examples/private_payment_ledger.rs
 new file mode 100644
-index 0000000..7799210
+index 0000000..39b6759
 --- /dev/null
 +++ b/api/examples/private_payment_ledger.rs
-@@ -0,0 +1,160 @@
-+//! Bounded, one-sender private operator ledger for a single local QA session.
+@@ -0,0 +1,263 @@
++//! Private operator ledger and offline proof-input export for a committed payment.
 +use alloy::hex;
 +use basic_system::system_implementation::flat_storage_model::AccountProperties;
 +use forward_system::run::{
@@ -170,10 +170,16 @@ index 0000000..7799210
 +};
 +use ruint::aliases::{B160, U256};
 +use serde_json::{json, Value};
++use std::fs::{File, OpenOptions};
 +use std::io::{self, BufRead, Write};
++use std::path::{Path, PathBuf};
++use zk_ee::common_structs::ProofData;
 +use zk_ee::system::metadata::chain_config::ChainConfig;
 +use zksync_os_api::dev_frame::{
-+    account_properties_key, block::run_development_payment_block, dev_commitment_key,
++    account_properties_key,
++    block::run_development_payment_block,
++    dev_commitment_key,
++    payment::guest::{commitment, State},
 +    read_dev_account,
 +};
 +use zksync_os_interface::traits::EncodedTx;
@@ -186,6 +192,63 @@ index 0000000..7799210
 +    images: InMemoryPreimageSource,
 +    height: u64,
 +}
++struct WitnessExport {
++    height: u64,
++    folder: PathBuf,
++}
++
++impl WitnessExport {
++    fn from_args() -> io::Result<Option<Self>> {
++        let args: Vec<_> = std::env::args_os().skip(1).collect();
++        if args.is_empty() {
++            return Ok(None);
++        }
++        if let [h, height, d, folder] = args.as_slice() {
++            if h == "--export-witness-height" && d == "--export-witness-dir" {
++                if let Some(height @ 1..=256) = height.to_str().and_then(|n| n.parse().ok()) {
++                    return Ok(Some(Self {
++                        height,
++                        folder: PathBuf::from(folder),
++                    }));
++                }
++            }
++        }
++        Err(io::Error::new(io::ErrorKind::InvalidInput,
++            "usage: private_payment_ledger [--export-witness-height 1..256 --export-witness-dir DIRECTORY]"))
++    }
++}
++
++fn create_output(path: &Path) -> io::Result<File> {
++    let mut options = OpenOptions::new();
++    options.create_new(true).write(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        options.mode(0o600);
++    }
++    options.open(path)
++}
++
++fn write_export(folder: &Path, words: &[u32], statement: &Value) -> io::Result<()> {
++    let mut witness = io::BufWriter::new(create_output(&folder.join("witness.u32le"))?);
++    for word in words {
++        witness.write_all(&word.to_le_bytes())?;
++    }
++    witness.flush()?;
++    witness.get_ref().sync_all()?;
++    let mut descriptor = create_output(&folder.join("statement.json"))?;
++    serde_json::to_writer_pretty(&mut descriptor, statement)?;
++    descriptor.write_all(b"\n")?;
++    descriptor.sync_all()
++}
++
++fn storage_commitment(l: &Ledger) -> State {
++    State {
++        root: *l.tree.storage_tree.root(),
++        next_free_slot: l.tree.storage_tree.next_free_slot,
++    }
++}
++
 +fn field<'a>(q: &'a Value, name: &str) -> Result<&'a str, String> {
 +    q.get(name)
 +        .and_then(Value::as_str)
@@ -198,7 +261,11 @@ index 0000000..7799210
 +fn pref(b: impl AsRef<[u8]>) -> String {
 +    format!("0x{}", hex::encode(b))
 +}
-+fn reply(state: &mut Option<Ledger>, q: Value) -> Result<Value, String> {
++fn reply(
++    state: &mut Option<Ledger>,
++    q: Value,
++    export: Option<&WitnessExport>,
++) -> Result<Value, String> {
 +    let op = field(&q, "op")?;
 +    if op == "init" {
 +        if state.is_some() || q["chain_id"].as_u64() != Some(CHAIN) {
@@ -261,21 +328,56 @@ index 0000000..7799210
 +                ..BlockContext::new_for_test()
 +            };
 +            let chain = ChainConfig::new(CHAIN, false, 1 << 24).unwrap();
-+            let block = run_development_payment_block(
-+                chain,
-+                ctx,
-+                l.tree.clone(),
-+                l.images.clone(),
-+                EncodedTx::Rlp(raw, l.sender.into()),
-+            )
-+            .map_err(|e| format!("{e:?}"))?;
++            let tx = EncodedTx::Rlp(raw, l.sender.into());
++            let parent = storage_commitment(l);
++            let export = export.filter(|request| request.height == ctx.block_number);
++            let witness = match export {
++                Some(request) => {
++                    let (words, digest) = forward_system::run::private_payment_witness(
++                        chain,
++                        ctx,
++                        l.tree.clone(),
++                        l.images.clone(),
++                        tx.clone(),
++                        ProofData {
++                            state_root_view: parent,
++                            last_block_timestamp: l.height,
++                        },
++                    )
++                    .map_err(|e| format!("could not create private witness: {e:?}"))?;
++                    Some((&request.folder, words, digest))
++                }
++                None => None,
++            };
++            let block =
++                run_development_payment_block(chain, ctx, l.tree.clone(), l.images.clone(), tx)
++                    .map_err(|e| format!("{e:?}"))?;
 +            for (k, v) in block.storage_writes {
 +                l.tree.cold_storage.insert(k, v);
 +                l.tree.storage_tree.insert(&k, &v);
 +            }
 +            l.images.inner.extend(block.preimages);
-+            l.height += 1;
 +            let p = block.payment;
++            if let Some((folder, words, digest)) = witness {
++                let child = storage_commitment(l);
++                if digest != commitment(chain, &ctx, l.height, parent, child, &p) {
++                    return Err("witness output disagrees with the native payment receipt".into());
++                }
++                let statement = json!({
++                    "schema": 1, "chain_id": CHAIN, "height": ctx.block_number,
++                    "chain_config_hash": pref(chain.hash()), "previous_timestamp": l.height,
++                    "timestamp": ctx.timestamp, "base_fee": ctx.eip1559_basefee.to_string(),
++                    "coinbase": pref(ctx.coinbase.to_be_bytes::<20>()), "gas_limit": ctx.gas_limit,
++                    "parent_root": pref(parent.root.as_u8_array()), "parent_next_free_slot": parent.next_free_slot,
++                    "root": pref(child.root.as_u8_array()), "next_free_slot": child.next_free_slot,
++                    "transaction_id": pref(p.transaction_id), "action_success": p.action_succeeded,
++                    "execution_gas": p.execution_gas.to_string(), "state_gas": p.state_gas.to_string(),
++                    "fee_burned": p.fee_burned.to_string(), "tip": p.tip.to_string(), "public_input": pref(digest)
++                });
++                write_export(folder, &words, &statement)
++                    .map_err(|e| format!("witness export failed: {e}"))?;
++            }
++            l.height += 1;
 +            json!({"transaction_id":pref(p.transaction_id),"action_success":p.action_succeeded,"execution_gas":p.execution_gas.to_string(),"state_gas":p.state_gas.to_string(),"fee_burned":p.fee_burned.to_string(),"tip":p.tip.to_string()})
 +        }
 +        _ => return Err("unknown operation".into()),
@@ -287,6 +389,7 @@ index 0000000..7799210
 +    Ok(out)
 +}
 +fn main() -> io::Result<()> {
++    let export = WitnessExport::from_args()?;
 +    let mut state = None;
 +    let mut input = io::stdin().lock();
 +    let mut output = io::stdout().lock();
@@ -312,7 +415,7 @@ index 0000000..7799210
 +        }
 +        let result = serde_json::from_slice(&line)
 +            .map_err(|_| "invalid JSON".into())
-+            .and_then(|q| reply(&mut state, q));
++            .and_then(|q| reply(&mut state, q, export.as_ref()));
 +        writeln!(
 +            output,
 +            "{}",
@@ -2233,10 +2336,10 @@ index 0000000..3c19b66
 +        yield tree, root
 diff --git a/scripts/development/private-payment-node.py b/scripts/development/private-payment-node.py
 new file mode 100644
-index 0000000..4ac55ec
+index 0000000..499de98
 --- /dev/null
 +++ b/scripts/development/private-payment-node.py
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,519 @@
 +#!/usr/bin/env python3
 +"""Serve one private 31337 payment ledger on numeric loopback (Python 3.11+, POSIX).
 +
@@ -2250,9 +2353,15 @@ index 0000000..4ac55ec
 +The database stores raw frames and receipts for deterministic replay. The on-chain
 +signature domain uses chain ID 31337, so independently funded private networks
 +should use independently generated sender keys.
++
++Offline export takes --export-witness-height HEIGHT and --export-witness-dir NEW_DIR
++instead of --auth-key. Stop the serving node first so the exporter can acquire the
++writer lock. It reopens the existing datadir, replays its entire journal, and writes
++witness.u32le and statement.json under NEW_DIR after checking the selected receipt.
 +"""
 +import argparse
 +import contextlib
++import errno
 +import fcntl
 +import hashlib
 +import hmac
@@ -2265,6 +2374,9 @@ index 0000000..4ac55ec
 +import sqlite3
 +import subprocess
 +import socket
++import stat
++import sys
++import tempfile
 +import threading
 +import urllib.parse
 +
@@ -2349,9 +2461,102 @@ index 0000000..4ac55ec
 +    return config
 +
 +
++def no_extended_grants(fd):
++    # On Linux the POSIX ACL mask is reflected in group mode bits. macOS
++    # grants can extend mode 0700/0600 independently of those bits.
++    if sys.platform != "darwin":
++        return
++    import ctypes as c
++    lib = c.CDLL(None, use_errno=True)
++    lib.acl_get_fd_np.argtypes = [c.c_int, c.c_int]
++    lib.acl_get_fd_np.restype = c.c_void_p
++    lib.acl_get_entry.argtypes = [c.c_void_p, c.c_int, c.POINTER(c.c_void_p)]
++    lib.acl_get_tag_type.argtypes = [c.c_void_p, c.POINTER(c.c_int)]
++    lib.acl_free.argtypes = [c.c_void_p]
++    acl = lib.acl_get_fd_np(fd, 0x100)  # ACL_TYPE_EXTENDED
++    if not acl:
++        require(c.get_errno() == errno.ENOENT, "cannot verify private storage ACL")
++        return
++    try:
++        entry = c.c_void_p()
++        cursor = 0  # ACL_FIRST_ENTRY
++        while lib.acl_get_entry(acl, cursor, c.byref(entry)) == 0:
++            tag = c.c_int()
++            require(lib.acl_get_tag_type(entry, c.byref(tag)) == 0 and tag.value == 2,
++                    "private storage has an extended ACL grant")  # ACL_EXTENDED_DENY
++            cursor = -1  # ACL_NEXT_ENTRY
++    finally:
++        lib.acl_free(acl)
++
++
++@contextlib.contextmanager
++def checked_directory(path, *, create=False, private=True):
++    absolute = path.absolute()
++    # /var and /tmp on macOS are links in the root-owned filesystem. Expand
++    # only these fixed aliases when their destinations are the system defaults.
++    parts = list(absolute.parts[1:])
++    if sys.platform == "darwin" and parts and parts[0] in ("tmp", "var"):
++        alias = Path("/") / parts[0]
++        if alias.is_symlink() and os.readlink(alias) == "private/" + parts[0]:
++            parts.insert(0, "private")
++    require(parts and ".." not in parts, "invalid private datadir")
++    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
++    with contextlib.ExitStack() as opened:
++        fd = os.open("/", flags)
++        opened.callback(os.close, fd)
++        for name in parts:
++            ancestor = os.fstat(fd)
++            require(ancestor.st_uid in (0, os.geteuid()) and
++                    (not ancestor.st_mode & 0o022 or ancestor.st_mode & stat.S_ISVTX),
++                    "unsafe private datadir ancestor")
++            no_extended_grants(fd)
++            try:
++                child = os.open(name, flags, dir_fd=fd)
++            except FileNotFoundError:
++                if not create:
++                    raise
++                try:
++                    os.mkdir(name, 0o700, dir_fd=fd)
++                except FileExistsError:
++                    pass
++                child = os.open(name, flags, dir_fd=fd)
++            opened.callback(os.close, child)
++            fd = child
++        info = os.fstat(fd)
++        if private:
++            require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700,
++                    "datadir must be operator-owned and mode 0700")
++        else:
++            require(info.st_uid in (0, os.geteuid()) and
++                    (not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX),
++                    "unsafe witness destination parent")
++        no_extended_grants(fd)
++        # SQLite and exec take paths. Anchor their relative paths to this
++        # opened directory, including if an ancestor is renamed afterward.
++        previous = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
++        opened.callback(os.close, previous)
++        os.fchdir(fd)
++        opened.callback(os.fchdir, previous)
++        yield
++
++
++def retained(name, flags=os.O_RDONLY, mode=0o600, allowed_modes=None):
++    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
++    try:
++        info = os.fstat(fd)
++        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and
++                info.st_nlink == 1 and stat.S_IMODE(info.st_mode) in (allowed_modes or (mode,)),
++                "unsafe retained private storage file: " + name)
++        no_extended_grants(fd)
++        return os.fdopen(fd, "rb+" if flags & os.O_RDWR else "rb")
++    except BaseException:
++        os.close(fd)
++        raise
++
++
 +class Native:
-+    def __init__(self, path):
-+        self.child = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
++    def __init__(self, path, *options):
++        self.child = subprocess.Popen([path, *options], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 +
 +    def call(self, **message):
 +        self.child.stdin.write(canonical(message).encode() + b"\n")
@@ -2526,10 +2731,57 @@ index 0000000..4ac55ec
 +        pass
 +
 +
++def export_witness(db, genesis, height, destination):
++    import ctypes as c
++
++    require(not os.path.lexists(destination), "witness destination already exists")
++    with tempfile.TemporaryDirectory(prefix=".private-payment-export-", dir=destination.parent) as temporary:
++        stage = Path(temporary) / "output"
++        stage.mkdir(mode=0o700)
++        with contextlib.closing(Native("./payment-ledger", "--export-witness-height", str(height),
++                                       "--export-witness-dir", str(stage))) as native:
++            node = Node(db, native, genesis)
++        require(height <= node.height, "requested height is not committed")
++        receipt = parse(db.execute("SELECT receipt FROM blocks WHERE height=?", (height,)).fetchone()[0])
++        require({f.name for f in stage.iterdir()} == {"statement.json", "witness.u32le"},
++                "incomplete native witness export")
++        for name in ("statement.json", "witness.u32le"):
++            st = (stage / name).lstat()
++            require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and st.st_nlink == 1,
++                    "invalid native witness file")
++        length = (stage / "witness.u32le").stat().st_size
++        require(length > 0 and length % 4 == 0, "invalid native witness length")
++        statement = parse((stage / "statement.json").read_bytes())
++        fields = ("chain_id", "height", "root", "transaction_id", "action_success",
++                  "execution_gas", "state_gas", "fee_burned", "tip")
++        require(type(statement.get("schema")) is int and statement["schema"] == 1 and
++                statement.get("parent_root") == receipt["parent"] and
++                all(canonical(statement.get(key)) == canonical(receipt[key]) for key in fields),
++                "native witness and journal receipt differ")
++        hexstr(statement.get("public_input"), 32)
++        # POSIX rename can silently replace an empty directory. Publish the two
++        # checked files together while refusing a competing destination.
++        lib = c.CDLL(None, use_errno=True)
++        src, dst = os.fsencode(stage), os.fsencode(destination)
++        if sys.platform == "darwin":
++            result = lib.renameatx_np(-2, src, -2, dst, 4)  # AT_FDCWD, RENAME_EXCL
++        elif sys.platform.startswith("linux"):
++            result = lib.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
++        else:
++            raise Invalid("atomic witness export requires Linux or macOS")
++        if result:
++            raise OSError(c.get_errno(), "cannot publish witness directory")
++    print(canonical({"height": height, "public_input": statement["public_input"],
++                     "transaction_id": receipt["transaction_id"]}), flush=True)
++
++
 +def main():
 +    parser = argparse.ArgumentParser(description=__doc__)
-+    for name in ("datadir", "genesis", "guest", "native", "auth-key"):
++    for name in ("datadir", "genesis", "guest", "native"):
 +        parser.add_argument("--" + name, type=Path, required=True)
++    parser.add_argument("--auth-key", type=Path)
++    parser.add_argument("--export-witness-height", type=int)
++    parser.add_argument("--export-witness-dir", type=Path)
 +    parser.add_argument("--port", type=int, default=0)
 +    parser.add_argument("--allow-origin", help="single trusted browser origin (optional)")
 +    args = parser.parse_args()
@@ -2538,28 +2790,60 @@ index 0000000..4ac55ec
 +        uri = urllib.parse.urlsplit(args.allow_origin)
 +        require(uri.scheme in ("https", "chrome-extension", "moz-extension") and uri.netloc
 +                and not uri.username and not uri.password and args.allow_origin == f"{uri.scheme}://{uri.netloc}", "invalid origin")
-+    with args.auth_key.open("rb") as f:
-+        require(os.fstat(f.fileno()).st_mode & 0o077 == 0, "pairing key must be private to the operator")
-+        encoded = f.read(67)
-+    require(re.fullmatch(b"[0-9a-f]{64}\n?", encoded), "invalid pairing key")
-+    auth = bytes.fromhex(encoded.decode())
++    exporting = args.export_witness_height is not None
++    require(exporting == (args.export_witness_dir is not None), "specify witness height and directory together")
++    if exporting:
++        require(1 <= args.export_witness_height <= MAX_HEIGHT and not args.allow_origin and not args.port,
++                "invalid offline witness export")
++        destination = args.export_witness_dir.absolute()
++        require(destination.name not in ("", ".", ".."), "invalid witness destination")
++        with checked_directory(destination.parent, private=False):
++            destination = Path.cwd() / destination.name
++    else:
++        require(args.auth_key is not None, "serve mode requires a pairing key")
++        with args.auth_key.open("rb") as f:
++            require(os.fstat(f.fileno()).st_mode & 0o077 == 0, "pairing key must be private to the operator")
++            encoded = f.read(67)
++        require(re.fullmatch(b"[0-9a-f]{64}\n?", encoded), "invalid pairing key")
++        auth = bytes.fromhex(encoded.decode())
 +    genesis = profile(args)
-+    args.datadir.mkdir(mode=0o700, parents=True, exist_ok=True)
-+    with (args.datadir / "writer.lock").open("a") as lock, contextlib.ExitStack() as resources:
++    native_source = args.native.absolute()
++    with checked_directory(args.datadir, create=not exporting), retained(
++            "writer.lock", os.O_RDWR if exporting else os.O_CREAT | os.O_RDWR) as lock:
 +        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-+        # Mach-O can fault in signed pages after exec returns. Retain one
-+        # digest-checked image in the private datadir for the child's lifetime.
-+        executable = args.datadir / "payment-ledger"
-+        require(digest(args.native) == genesis["native_sha256"], "native digest mismatch")
-+        if not executable.exists():
-+            staged = args.datadir / "payment-ledger.next"
-+            shutil.copyfile(args.native, staged)
-+            require(digest(staged) == genesis["native_sha256"], "native digest mismatch")
-+            staged.chmod(0o700)
-+            staged.replace(executable)
-+        require(digest(executable) == genesis["native_sha256"], "stored native digest mismatch")
-+        native = resources.enter_context(contextlib.closing(Native(executable)))
-+        with contextlib.closing(sqlite3.connect(args.datadir / "chain.sqlite")) as db:
++        for sidecar in ("chain.sqlite-journal", "chain.sqlite-wal", "chain.sqlite-shm"):
++            with contextlib.suppress(FileNotFoundError):
++                retained(sidecar).close()
++        with contextlib.suppress(FileNotFoundError):
++            retained("payment-ledger.next", allowed_modes=(0o600, 0o700)).close()
++            if not exporting:
++                os.unlink("payment-ledger.next")
++        require(digest(native_source) == genesis["native_sha256"], "native digest mismatch")
++        try:
++            executable = retained("payment-ledger", mode=0o700)
++        except FileNotFoundError:
++            if exporting:
++                raise
++            with retained("payment-ledger.next", os.O_CREAT | os.O_EXCL | os.O_RDWR) as stage:
++                with native_source.open("rb") as source:
++                    shutil.copyfileobj(source, stage)
++                stage.flush()
++                stage.seek(0)
++                require("0x" + hashlib.file_digest(stage, "sha256").hexdigest() == genesis["native_sha256"],
++                        "native digest mismatch")
++                os.fchmod(stage.fileno(), 0o700)
++                os.rename("payment-ledger.next", "payment-ledger")
++            executable = retained("payment-ledger", mode=0o700)
++        with executable:
++            require("0x" + hashlib.file_digest(executable, "sha256").hexdigest() == genesis["native_sha256"],
++                    "retained native digest mismatch")
++        if exporting:
++            retained("chain.sqlite").close()
++            with contextlib.closing(sqlite3.connect("file:chain.sqlite?mode=ro", uri=True)) as db:
++                export_witness(db, genesis, args.export_witness_height, destination)
++            return
++        retained("chain.sqlite", os.O_CREAT | os.O_RDWR).close()
++        with contextlib.closing(sqlite3.connect("chain.sqlite")) as db, contextlib.closing(Native("./payment-ledger")) as native:
 +            node = Node(db, native, genesis)
 +            with http.server.HTTPServer(("127.0.0.1", args.port), Handler) as server:
 +                server.node, server.origin, server.fatal, server.key = node, args.allow_origin, None, auth
@@ -2645,10 +2929,10 @@ index 0000000..9f3475a
 +    unittest.main()
 diff --git a/scripts/development/test-private-payment-node.py b/scripts/development/test-private-payment-node.py
 new file mode 100644
-index 0000000..3dddcd9
+index 0000000..d21fcdb
 --- /dev/null
 +++ b/scripts/development/test-private-payment-node.py
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,180 @@
 +#!/usr/bin/env python3
 +"""Node restart and receipt checks using the signed fixtures of the private OS profile."""
 +import argparse
@@ -2657,6 +2941,7 @@ index 0000000..3dddcd9
 +import hashlib
 +import hmac
 +import json
++import os
 +from pathlib import Path
 +import secrets
 +import socket
@@ -2710,6 +2995,34 @@ index 0000000..3dddcd9
 +    assert result.returncode != 0 and message in result.stderr.decode(), result.stderr
 +
 +
++def reject_unsafe_storage(args, path):
++    data = path / "data"
++    data.mkdir(mode=0o700)
++    data.chmod(0o770)
++    startup_fails(args, "mode 0700")
++    data.chmod(0o700)
++    alias = path / "alias"
++    alias.symlink_to(data, target_is_directory=True)
++    for directory in (alias, alias / "nested"):
++        refused = subprocess.run([*args[:-1], str(directory)], capture_output=True, timeout=10)
++        assert refused.returncode != 0 and not (data / "nested").exists()
++    alias.unlink()
++    sentinel = path / "outside"
++    sentinel.write_bytes(b"external operator data")
++    sentinel.chmod(0o600)
++    for name in ("writer.lock", "payment-ledger", "payment-ledger.next", "chain.sqlite",
++                 "chain.sqlite-journal", "chain.sqlite-wal", "chain.sqlite-shm"):
++        retained = data / name
++        retained.symlink_to(sentinel)
++        refused = subprocess.run(args, capture_output=True, timeout=10)
++        assert refused.returncode != 0 and retained.is_symlink() and sentinel.read_bytes() == b"external operator data"
++        retained.unlink()
++    hardlink = data / "chain.sqlite"
++    os.link(sentinel, hardlink)
++    startup_fails(args, "unsafe retained")
++    hardlink.unlink()
++
++
 +def exercise(native, guest, balance, success):
 +    birth, following = ["0x" + (FIXTURES / f"shrincs-metered-{i}.hex").read_text().strip() for i in range(2)]
 +    key = secrets.token_bytes(32)
@@ -2724,6 +3037,8 @@ index 0000000..3dddcd9
 +        pairing.chmod(0o600)
 +        args = [sys.executable, str(HERE / "private-payment-node.py"), "--native", str(native), "--guest", str(guest),
 +                "--auth-key", str(pairing), "--genesis", str(genesis_file), "--datadir", str(path / "data")]
++        if success:
++            reject_unsafe_storage(args, path)
 +        with running(args) as url:
 +            startup_fails(args, "BlockingIOError")
 +            tip = rpc(url, key, "getPrivatePaymentProfile", {})
@@ -2760,12 +3075,33 @@ index 0000000..3dddcd9
 +            assert rpc(url, key, "getPrivatePaymentReceipt", {"transaction_id": expected["transaction_id"]}) == expected
 +            assert rpc(url, key, "sendPrivatePayment", req) == first
 +            assert rpc(url, key, "getPrivatePaymentAccount", {"address": SENDER}) == account
++        def export(height, name):
++            output = path / name
++            cmd = [*args, "--export-witness-height", str(height), "--export-witness-dir", str(output)]
++            return output, cmd
++
++        for height, receipt in sorted({1: first, expected["height"]: expected}.items()):
++            output, command = export(height, "witness-" + str(height))
++            subprocess.run(command, capture_output=True, check=True, timeout=20)
++            statement = json.loads((output / "statement.json").read_bytes())
++            assert statement["parent_root"] == receipt["parent"]
++            assert statement["root"] == receipt["root"] and statement["transaction_id"] == receipt["transaction_id"]
++            assert statement["action_success"] is receipt["action_success"] and statement["height"] == height
++            words = (output / "witness.u32le").read_bytes()
++            assert words and len(words) % 4 == 0
++            startup_fails(command, "destination already exists")
++        missing, command = export(expected["height"] + 1, "missing")
++        startup_fails(command, "not committed")
++        assert not missing.exists()
 +        genesis_file.write_text(json.dumps(dict(genesis, network_salt="0x" + "11" * 32)))
 +        startup_fails(args, "stored genesis or executable identity differs")
 +        genesis_file.write_text(json.dumps(genesis))
 +        with sqlite3.connect(path / "data/chain.sqlite") as db:
-+            db.execute("UPDATE blocks SET receipt='{}' WHERE height=1")
++            db.execute("UPDATE blocks SET receipt='{}' WHERE height=?", (expected["height"],))
 +        startup_fails(args, "journal replay mismatch")
++        refused, command = export(1, "corrupt")
++        startup_fails(command, "journal replay mismatch")
++        assert not refused.exists()
 +
 +
 +if __name__ == "__main__":
@@ -2778,7 +3114,7 @@ index 0000000..3dddcd9
 +    exercise(args.native, args.guest, "1028897001028897", False)
 +    print("Native payment, reverted action and durable replay passed.")
 diff --git a/scripts/security/dependency-review.json b/scripts/security/dependency-review.json
-index 5f96514..9bb0578 100644
+index 5f96514..b1088f6 100644
 --- a/scripts/security/dependency-review.json
 +++ b/scripts/security/dependency-review.json
 @@ -6,15 +6,16 @@
@@ -2797,7 +3133,7 @@ index 5f96514..9bb0578 100644
 -      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
 -      "graph_sha256": "bb9dcd948be2e782fe969bdda334c0429b01c4f8d597fca9f257985b912c98da",
 +      "lock_sha256": "787ddb79875451b6f3bcbc47bd561701f0e4f5c4383e4a65c47fb518f1c805f7",
-+      "source_sha256": "8c637c996fe4d528078037394a8cd8fe39fd83d78ceb59d324039029c3eb094f",
++      "source_sha256": "319cdf15ebc6890c0342df463e915c35453be950d27703506d374af78482fd48",
 +      "graph_sha256": "db7625ae5052909bd0b6cc7f7b820848e1c141bb01827192a8b6ba5ed88090b7",
        "packages": {
          "crypto-bigint": {
@@ -2819,7 +3155,7 @@ index 5f96514..9bb0578 100644
 -      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
 -      "graph_sha256": "0f9bb52f8a2ff9e5299dde4c6bb908133926441679e726b02f25715e4e5b8c17",
 +      "lock_sha256": "c843c4b5ebdfebae74c505f212acd883c45529b813ec437bd87760bcf8f86c22",
-+      "source_sha256": "8c637c996fe4d528078037394a8cd8fe39fd83d78ceb59d324039029c3eb094f",
++      "source_sha256": "319cdf15ebc6890c0342df463e915c35453be950d27703506d374af78482fd48",
 +      "graph_sha256": "05f3932221a546d79d51f74d1ccd3379c42048948cfee70223a80ae0a92f96ff",
        "packages": {
          "crypto-bigint": {

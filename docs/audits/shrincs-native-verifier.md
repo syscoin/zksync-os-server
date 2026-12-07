@@ -83,6 +83,15 @@ startup and checks the resulting roots before accepting another payment.
 regression test inputs. Pali uses an encrypted account backup, pairs with the
 operator, and retrieves receipts after a restart.
 
+A stopped node can also export prover input for a specific committed wallet
+payment. Supply the same genesis, guest, native executable and data directory
+as the running service, plus `--export-witness-height HEIGHT` and
+`--export-witness-dir NEW_DIRECTORY`. The operator replays the full journal
+and checks the payment receipt before publishing `witness.u32le` and
+`statement.json`. The statement includes the parent and child roots, transfer
+status, fees and public input. Compare the verifier's output to that public
+input and the receipt for the intended payment.
+
 The guest builder captures the indexed Git tree before compiling. It checks out those
 exact source bytes into a private directory and normalizes source paths and target
 crate identities. The manifest records the source tree and SHA-256 digests of the
