@@ -573,3 +573,57 @@ package identities, features and other dependency edges agree with the previous
 graph. The existing `libz-sys` scope validator passes the new graph. The lock and
 advisory dispositions are unchanged. The guarded Linux scanners still need to
 pass on the resulting head.
+
+## 2026-12-07 serde_json parsing fixes
+
+The native server workspace now requires serde_json 1.0.157. The release fixes
+validation of raw JSON values constructed from maps and restores the depth limit
+when parsing nested JSON values. Both advisories applied to the previously
+locked 1.0.150. The all-features Linux graph enables the raw-value feature.
+
+Comparing locked metadata for x86_64-unknown-linux-gnu against server
+`58c4e54d39bc2edb0ad36faf1bd7b1e054e96f3e` found one new dependency edge.
+serde_json uses foldhash 0.2.0, which was already in the graph. All other
+package versions, Git revisions, dependency edges and resolved features match
+the previous review. This change adds no advisory exceptions.
+
+[RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html) · [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)
+
+The current RustSec database also contains a December 4 wording change to the
+existing crypto-bigint advisory. RustSec still identifies 0.7.6 as the first fix.
+It now recommends 0.7.9 or later because 0.7.6 through 0.7.8 were yanked for
+an unrelated breaking change. I compared both records and their TOML metadata.
+The affected ranges and described operations match the previous review, as do
+the resolved 0.5.5 callers and features. The existing scoped disposition now
+pins the updated advisory text.
+
+[RustSec wording change](https://github.com/RustSec/advisory-db/commit/8dd68b7c17215d78c6e099d5b13e1443128276df)
+
+## 2026-12-07 curve25519-dalek on Linux x86-64
+
+The locked graph resolves ed25519-dalek 2.2.0 and x25519-dalek 2.0.1 to
+curve25519-dalek 4.1.3. On the pinned nightly compiler, that version can select
+the affected AVX-512 scalar multiplication on CPUs with IFMA and VL. Both
+parents require version 4. RustSec identifies 5.1.0 as the first fixed release.
+
+Linux x86-64 builds now explicitly select the serial backend. Cargo excludes the
+target-conditional curve25519-dalek-derive 0.1.1. The resolved graph drops from
+1,170 packages and 5,833 edges to 1,169 packages and 5,829 edges. The four
+removed edges connect dalek to its derive crate and that crate to proc-macro2,
+quote and syn. All retained packages keep their features.
+
+The server build checks that the serial selection reaches the target. Each
+native audit compiles the locked dependency under the dev, release and maxperf
+profiles and checks the effective backend. The exception binds the crate checksum, advisory text and
+reviewed Linux source and dependency graph. Already distributed binaries require
+a rebuild to receive this protection.
+
+[RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+
+### Private payment development overlay
+
+The isolated SHRINCS OS workspace and its nested guest lock also select
+serde_json 1.0.157. Independently rebuilt guest binaries and text sections
+match their earlier SHA-256 digests on x86-64 Linux and arm64 macOS.
+The opt-in hook builds in a separate OS checkout and adds no crypto-bigint
+caller to the native Linux server graph.

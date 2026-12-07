@@ -96,13 +96,22 @@ def graph_fingerprint(metadata, root):
     return digest(json.dumps(sorted(nodes), separators=(",", ":")).encode())
 
 
+DALEK_ADVISORY = "RUSTSEC-2026-0620"
+LINUX_RUSTFLAGS = ["--cfg", "tokio_unstable", "--cfg", 'curve25519_dalek_backend="serial"']
+
+
+def validate_dalek_cfg(cfg):
+    if [line for line in cfg.splitlines() if line.startswith("curve25519_dalek_backend=")] != [LINUX_RUSTFLAGS[-1]]:
+        raise ValueError(f"{DALEK_ADVISORY}: reviewed serial backend required")
+
+
 def validate_host(environ, system, machine):
     if system != "Linux" or machine not in {"x86_64", "AMD64"}:
         raise ValueError(f"advisory exceptions apply only to {TARGET}")
     for name, value in environ.items():
-        if name == "RUSTFLAGS" and shlex.split(value) == ["--cfg", "tokio_unstable"]:
+        if name == "RUSTFLAGS" and value.split() == LINUX_RUSTFLAGS:
             continue
-        if name == "CARGO_ENCODED_RUSTFLAGS" and value.split("\x1f") == ["--cfg", "tokio_unstable"]:
+        if name == "CARGO_ENCODED_RUSTFLAGS" and value.split("\x1f") == LINUX_RUSTFLAGS:
             continue
         if name == "CARGO_BUILD_TARGET" and value == TARGET:
             continue
@@ -294,6 +303,14 @@ def main():
         }, indent=2))
         return
     validate_host(os.environ, platform.system(), platform.machine())
+    if DALEK_ADVISORY in policy["advisories"]:
+        # Forward --print to the crate compiler so its build-script cfg is included.
+        # A fresh target prevents Cargo from suppressing output on a cache hit.
+        with tempfile.TemporaryDirectory() as build:
+            for profile in ("dev", "release", "maxperf"):
+                validate_dalek_cfg(run(["cargo", "rustc", "--locked", "-p", "curve25519-dalek@4.1.3",
+                                        "--lib", "--target", TARGET, "--target-dir", build,
+                                        "--profile", profile, "--", "--print", "cfg"]))
     validate_context(ROOT, policy, metadata)
     validate_libz_server_builds(ROOT, policy)
     compiler = run(["rustc", "--version", "--verbose"])

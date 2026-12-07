@@ -1,8 +1,8 @@
 use alloy::eips::Encodable2718;
 use alloy::network::{NetworkTransactionBuilder, TransactionBuilder};
 use alloy::primitives::{Address, TxKind, U256, utils::parse_ether};
-use alloy::providers::Provider;
-use alloy::rpc::types::TransactionRequest;
+use alloy::providers::{PendingTransactionBuilder, Provider};
+use alloy::rpc::types::{TransactionReceipt, TransactionRequest};
 use alloy::signers::local::PrivateKeySigner;
 use anyhow::Result;
 use tokio::time::{Duration, timeout};
@@ -15,7 +15,7 @@ use zksync_os_provider::EthWalletProvider;
 const AUTHORIZED_DEPLOYER: &str = "0x36615Cf349d7F6344891B1e7CA7C72883F5dc049";
 
 /// Multi-chain env with deployment filter, funds an unauthorized account, returns its signer.
-async fn setup() -> Result<(GatewayTester, PrivateKeySigner)> {
+async fn setup() -> Result<(GatewayTester, PrivateKeySigner, TransactionReceipt)> {
     let authorized = AUTHORIZED_DEPLOYER.parse::<Address>().unwrap();
     let config = DeploymentFilterConfig {
         enabled: true,
@@ -33,7 +33,8 @@ async fn setup() -> Result<(GatewayTester, PrivateKeySigner)> {
         .l2_provider
         .wallet_mut()
         .register_signer(signer.clone());
-    mc.chain_mut(0)
+    let funding = mc
+        .chain_mut(0)
         .l2_provider
         .send_transaction(
             TransactionRequest::default()
@@ -44,12 +45,12 @@ async fn setup() -> Result<(GatewayTester, PrivateKeySigner)> {
         .expect_successful_receipt()
         .await?;
 
-    Ok((mc, signer))
+    Ok((mc, signer, funding))
 }
 
 #[test_log::test(tokio::test)]
 async fn unauthorized_address_deploy_is_rejected() -> Result<()> {
-    let (mc, signer) = setup().await?;
+    let (mc, signer, _) = setup().await?;
     let unauthorized = signer.address();
 
     // Rejected during block execution (FilteredByValidator -> Purge).
@@ -68,7 +69,7 @@ async fn unauthorized_address_deploy_is_rejected() -> Result<()> {
 #[test_log::test(tokio::test)]
 async fn send_raw_transaction_sync_surfaces_filter_rejection() -> Result<()> {
     // FilteredByValidator -> Purge -> failed_transactions on the main node.
-    let (mc, signer) = setup().await?;
+    let (mc, signer, _) = setup().await?;
     let unauthorized = signer.address();
     let chain = mc.chain(0);
     let wallet = chain.l2_provider.wallet().clone();
@@ -108,9 +109,18 @@ async fn send_raw_transaction_sync_surfaces_filter_rejection() -> Result<()> {
 #[test_log::test(tokio::test)]
 async fn en_send_raw_transaction_sync_propagates_filter_rejection() -> Result<()> {
     // EN forwards eth_sendRawTransactionSync to main, so main's rejection reaches the caller.
-    let (mc, signer) = setup().await?;
+    let (mc, signer, funding) = setup().await?;
     let unauthorized = signer.address();
     let mut en = mc.chain(0).launch_external_node().await?;
+    // The EN can serve RPC before replay reaches the main node's funding transfer.
+    let en_funding =
+        PendingTransactionBuilder::new(en.l2_provider.root().clone(), funding.transaction_hash)
+            .expect_successful_receipt()
+            .await?;
+    let funding_block = funding
+        .block_hash
+        .expect("funding receipt has a block hash");
+    assert_eq!(en_funding.block_hash, Some(funding_block));
     en.l2_provider.wallet_mut().register_signer(signer);
     let wallet = en.l2_provider.wallet().clone();
 
@@ -143,7 +153,7 @@ async fn en_send_raw_transaction_sync_propagates_filter_rejection() -> Result<()
 
 #[test_log::test(tokio::test)]
 async fn filter_only_blocks_deploys_not_transfers() -> Result<()> {
-    let (mc, signer) = setup().await?;
+    let (mc, signer, _) = setup().await?;
     let unauthorized = signer.address();
 
     mc.chain(0)

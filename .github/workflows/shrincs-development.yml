@@ -1,0 +1,65 @@
+name: SHRINCS private development
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/shrincs-development.yml'
+      - 'scripts/prepare-shrincs-dev-os.sh'
+permissions:
+  contents: read
+jobs:
+  development:
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [guest-tests, workspace-audit, guest-audit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Prepare and verify the development tree
+        run: bash scripts/prepare-shrincs-dev-os.sh "$RUNNER_TEMP/os"
+      - name: Install pinned Rust
+        run: rustup toolchain install nightly-2026-02-10 --profile minimal --component rust-src,llvm-tools-preview
+      - name: Check the reviewed dependency graph
+        if: matrix.lane != 'guest-tests'
+        working-directory: ${{ runner.temp }}/os
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          cargo +stable install cargo-deny --locked --version 0.20.2
+          python3 -m unittest discover -s scripts/tests -p test_dependency_advisories.py
+          python3 scripts/check-dependency-advisories.py "${LANE%-audit}"
+      - name: Execute matched host and RV32 development programs
+        if: matrix.lane == 'guest-tests'
+        working-directory: ${{ runner.temp }}/os
+        env:
+          ZKSYNC_USE_CUDA_STUBS: '1'
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+          CARGO_TARGET_DIR: ${{ runner.temp }}/build
+          SHRINCS_PRIVATE_PAYMENT_GUEST: ${{ runner.temp }}/payment
+          OVERRIDE_ZKSYNC_OS_PATH: ${{ runner.temp }}/claim
+        run: |
+          python3 scripts/development/test-guest-source.py
+          cargo fetch --locked
+          (cd zksync_os && cargo build --locked --release --bin private_shrincs_payment --features proving,for_tests,dev-frame-payment)
+          python3 scripts/development/build-private-payment-guest.py "$SHRINCS_PRIVATE_PAYMENT_GUEST"
+          bash "$GITHUB_WORKSPACE/scripts/prepare-shrincs-dev-os.sh" "$RUNNER_TEMP/rebuild-os" "$PWD"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/rebuild-target" python3 "$RUNNER_TEMP/rebuild-os/scripts/development/build-private-payment-guest.py" "$RUNNER_TEMP/rebuilt-payment"
+          cmp "$SHRINCS_PRIVATE_PAYMENT_GUEST/app.bin" "$RUNNER_TEMP/rebuilt-payment/app.bin"
+          cmp "$SHRINCS_PRIVATE_PAYMENT_GUEST/app.text" "$RUNNER_TEMP/rebuilt-payment/app.text"
+          (
+            cd "$SHRINCS_PRIVATE_PAYMENT_GUEST"
+            sha256sum --strict --check <<'HASHES'
+          c023a3a416fa65b0aaf9c84ee4c3622838e1f8ad5744d063f9a7b06ee48e3034  app.bin
+          d88e22a9af55834d2b82da46bd614041d24de0d7d95ccd35e18536d2adbe4342  app.text
+          HASHES
+          )
+          rustc -vV
+          cat "$RUNNER_TEMP/rebuilt-payment/manifest.toml"
+          python3 scripts/development/build-private-payment-guest.py --direct-hook "$OVERRIDE_ZKSYNC_OS_PATH/dist/for_tests"
+          cargo test --offline --locked --release -p dev-shrincs --doc
+          cargo test --offline --locked --release -p zksync_os_api --features dev-frame-payment --test dev_frame --test dev_payment
+          cargo build --offline --locked --release -p zksync_os_api --features dev-frame-payment --example private_payment_ledger
+          python3 scripts/development/test-private-payment-node.py --native "$CARGO_TARGET_DIR/release/examples/private_payment_ledger" --guest "$SHRINCS_PRIVATE_PAYMENT_GUEST/app.bin"
+          ZKSYNC_RISC_V_RUN=1 cargo test --offline --locked --release -p precompiles --features dev-shrincs-claim dev_shrincs_claim_direct_calls
