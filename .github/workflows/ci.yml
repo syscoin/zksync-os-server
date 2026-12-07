@@ -122,13 +122,18 @@ jobs:
 
       - name: Test patched zksync-os workspace tooling
         env:
-          ERA_GENERATED_RELEASE_TEST_ROOT: ${{ runner.temp }}/era-v32-base
+          ERA_GENERATED_RELEASE_TEST_ROOT: ${{ runner.temp }}/era-v32-fork
         run: |
           # SYSCOIN: Verify the generated contract tree against the deployment bundle.
-          era_base_commit="$(jq -er '.base_commit | select(test("^[0-9a-f]{40}$"))' scripts/releases/era-v32/generated-verifier-manifest.json)"
+          era_base_commit="$(jq -er '.era_source.commit | select(test("^[0-9a-f]{40}$"))' scripts/releases/era-v32/generated-verifier-manifest.json)"
           git init --quiet "$ERA_GENERATED_RELEASE_TEST_ROOT"
-          git -C "$ERA_GENERATED_RELEASE_TEST_ROOT" fetch --quiet --depth=1 --no-tags https://github.com/matter-labs/era-contracts.git "$era_base_commit"
+          git -C "$ERA_GENERATED_RELEASE_TEST_ROOT" fetch --quiet --depth=1 --no-tags https://github.com/syscoin/era-contracts.git "$era_base_commit"
           git -C "$ERA_GENERATED_RELEASE_TEST_ROOT" checkout --quiet --detach "$era_base_commit"
+
+          curl --fail --location --silent --show-error \
+            https://raw.githubusercontent.com/syscoin/zksync-os/349fd449a73372dd305c0aa3e2cfddab5b8e53c5/basic_bootloader/src/bootloader/transaction_flow/zk/syscoin_edge_da.rs \
+            --output "${RUNNER_TEMP}/native-gateway-identity.rs"
+          cmp "${RUNNER_TEMP}/native-gateway-identity.rs" scripts/releases/era-v32/native-gateway-identity.rs
 
           # SYSCOIN: Keep protected administrator and smoke regressions in the existing tooling gate.
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
@@ -162,8 +167,7 @@ jobs:
             -v
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
             -s scripts/keygen/gateway-identity -p test_check_identity.py -v
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
-            -s scripts/releases/era-v32 -p test_release_overlay.py -v
+
 
       - name: Test hosted release and image policy
         run: |

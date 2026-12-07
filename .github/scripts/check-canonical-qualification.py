@@ -22,7 +22,7 @@ CONTEXTS = {
 }
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
-RELEASE_HELPER = "scripts/apply-era-contracts-syscoin-release.py"
+RELEASE_HELPER = "scripts/check-era-contracts-syscoin-release.py"
 APP_SOURCE_PATHS = {
     "lib/types/src/protocol/proving_version.rs",
     "node/bin/src/prover_api/fri_proof_verifier.rs",

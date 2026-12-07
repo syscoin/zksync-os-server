@@ -1,5 +1,17 @@
 # Generated Era sources and separate canonical fixture certification
 
+Current deployments and source checks consume [the Syscoin Era contracts fork](https://github.com/syscoin/era-contracts/commit/2e2c7061e5f9d2b9ab9349b803c9bf2d0fb570d7)
+at commit `2e2c7061e5f9d2b9ab9349b803c9bf2d0fb570d7`, tree
+`1dc3f74ad1f73d076beb506719e5ef9fe698e51f`. Run
+`python3 -B scripts/check-era-contracts-syscoin-release.py /absolute/path/to/era-contracts`
+on the clean checkout with initialized recursive submodules. The verifier sources,
+ABI, bytecode inventory, deployed identities and fixture approval remain bound to
+their release records. The native Gateway source witness is checked against the
+SHA-256 anchored in the guest equivalence receipt.
+
+## Historical materialization and qualification
+
+
 ## Airbender V2 for the corrected v32 testnet guest
 
 The registered guest was built from the official v0.4.0 base with Syscoin patch tree `8c42bef28b5be792bc2b0438531dc7ab1a862547`. The release guest SHA-256 is `9727a6d5c1301bc0fdb9ef7b46027917aef51c9158a7678dec1287bffb9b3e4d`. Its program commitment is `0xbf5be160cc4b6fff331c10d591691e0c5f62df1be058b2e0ee9c8fc8c8640c66`. CPU key generation and an independent calculation over the serialized PLONK key produced `0x8e6285da659dac3cfff56dbae3bf445e1524b9f08a9270f19d3361a97f8ce990`. The raw PLONK key has SHA-256 `298cd56272f212172ff525f8ec550d63cb212174c3731ea34327483ced76dee7`. [OS patch and key receipts](https://github.com/syscoin/zksync-os-server/pull/382) · [Worker source](https://github.com/syscoin/zksync-airbender-prover/pull/28)
@@ -243,27 +255,15 @@ identity checks and two-runner reconciliation remain outstanding and are not cla
 to have passed. Those historical workflow results must not be invented, and that
 workflow is not a prerequisite imposed by this source-materialization helper.
 
-`scripts/apply-era-contracts-syscoin-release.py --check-bundle ERA_ROOT` is
-read-only: it reconstructs both trees using private Git index/object storage and
-classifies the current upstream/source/generated worktree. It does not download,
-compile, activate, initialize submodules, change the real index, or authorize a
-launch. No tool or fixture hashes can be supplied as command-line overrides.
+`scripts/check-era-contracts-syscoin-release.py --check-bundle ERA_ROOT` authenticates
+the public fork revision, tracked worktree bytes, source inventory and server app/VK
+without writing to the checkout. Ordinary validation and `--assert-applied` also
+require initialized, clean recursive submodules. Both the GPU and explicit local
+mock lanes use this same checkout. Their deployment and verification restrictions
+remain independent. The generated contract tree and archived production VK are
+unchanged. Successful source validation alone cannot authorize fixture restoration.
 
-Ordinary application and `--assert-applied` authenticate the final server app/VK
-source bytes, exact bundle, complete source/generated trees, and clean initialized
-submodules. They do not require a local-chain snapshot before the deployment that
-would produce it. Both return `canonical_fixture_authorized: false`; successful
-source materialization does not certify deployment, restore or rollout.
-
-The fixed V32 Era/zkstack source pins are source-controlled independently of the
-absent fixture's `versions.yaml`. The real launcher still requires its existing
-GPU modes without a mock verifier, authenticates live Gateway identities, and the
-node checks the deployed production verifier against the compiled V8 VK. The
-unchanged source-only helper retains its explicit no-proofs/mock lane and rejects
-the generated tree. No operator approval switch or hash override is added. The
-zkstack build fingerprint includes the release helper and exact bundle.
-
-`scripts/apply-era-contracts-syscoin-release.py --check-canonical-fixture` is a
+`scripts/check-era-contracts-syscoin-release.py --check-canonical-fixture` is a
 distinct read-only check. It fails first on the regeneration marker, then requires
 the source-controlled `CANONICAL_BINDING`, which intentionally remains `None`.
 Even deleting the marker cannot certify the absent fixture. `run_local.sh` and the

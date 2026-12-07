@@ -171,7 +171,7 @@ PYTHON
 gl_assert_mainnet_app_gateway_identity() {
   [ "$(gl_to_lower "${L1_NETWORK:-}")" = "mainnet" ] || return 0
   gl_assert_mainnet_signing_domains "${GATEWAY_CHAIN_ID:-}" || return $?
-  python3 -B "${ZKSYNC_OS_SERVER_PATH}/scripts/apply-era-contracts-syscoin-release.py" \
+  python3 -B "${ZKSYNC_OS_SERVER_PATH}/scripts/check-era-contracts-syscoin-release.py" \
     --check-gateway-chain-id "${GATEWAY_CHAIN_ID}" >/dev/null
 }
 
@@ -277,7 +277,7 @@ gl_v32_zkstack_cli_sha() {
 }
 
 gl_v32_contracts_sha() {
-  printf '%s\n' "8fb7c29a4e3174335c6480b23f57822e054f9d5f"
+  printf '%s\n' "2e2c7061e5f9d2b9ab9349b803c9bf2d0fb570d7"
 }
 
 gl_reject_no_proofs_on_mainnet() {
@@ -2010,9 +2010,15 @@ gl_checkout_contracts_sha() {
   gl_resolve_required_source_pins
   gl_require ZKSYNC_ERA_PATH
   gl_require REQUIRED_CONTRACTS_SHA
-  git -C "${ZKSYNC_ERA_PATH}" submodule update --init contracts
-  git -C "${ZKSYNC_ERA_PATH}/contracts" fetch origin "${REQUIRED_CONTRACTS_SHA}"
-  git -C "${ZKSYNC_ERA_PATH}/contracts" checkout "${REQUIRED_CONTRACTS_SHA}"
+  local contracts="${ZKSYNC_ERA_PATH}/contracts"
+  local fork=https://github.com/syscoin/era-contracts.git
+  if [ ! -e "${contracts}/.git" ]; then
+    git -C "${ZKSYNC_ERA_PATH}" -c submodule.contracts.url="${fork}" submodule update --init contracts || return $?
+  fi
+  if ! git -C "${contracts}" cat-file -e "${REQUIRED_CONTRACTS_SHA}^{commit}" 2>/dev/null; then
+    git -C "${contracts}" fetch --no-tags "${fork}" "${REQUIRED_CONTRACTS_SHA}" || return $?
+  fi
+  git -C "${contracts}" checkout --detach "${REQUIRED_CONTRACTS_SHA}" || return $?
   git -C "${ZKSYNC_ERA_PATH}/contracts" submodule sync --recursive
   git -C "${ZKSYNC_ERA_PATH}/contracts" submodule update --init --recursive
 }
@@ -2123,10 +2129,8 @@ payload = {
 for rel in (
     "scripts/apply-zksync-era-syscoin-patch.sh",
     "scripts/patches/zksync-era-syscoin.patch",
-    "scripts/patches/era-contracts-syscoin.patch",
-    "scripts/apply-era-contracts-syscoin-release.py",
-    "scripts/releases/era-v32/check-release-overlay.py",
-    "scripts/releases/era-v32/generated-verifier-overlay.patch",
+    "scripts/check-era-contracts-syscoin-release.py",
+    "scripts/releases/era-v32/native-gateway-identity.rs",
     "scripts/releases/era-v32/generated-verifier-manifest.json",
 ):
     path = server / rel
@@ -2172,19 +2176,13 @@ gl_write_zkstack_cli_release_stamp() {
 gl_era_contracts_postimage() {
   gl_require ZKSYNC_ERA_PATH
   gl_require ZKSYNC_OS_SERVER_PATH
-  if gl_pending_v8_mock_launch_enabled; then
-    # SYSCOIN: Preserve the sole reviewed pre-regeneration source-only lane.
-    bash "${ZKSYNC_OS_SERVER_PATH}/scripts/apply-era-contracts-syscoin-patch.sh" \
-      "$@" "${ZKSYNC_ERA_PATH}/contracts"
-    return $?
-  fi
   [ "${PROTOCOL_VERSION:-}" = v32.0 ] || gl_die "generated Era release requires protocol v32.0"
-  [ "${PROVER_MODE:-gpu}:${GATEWAY_PROVER_MODE:-${PROVER_MODE:-gpu}}:${EDGE_PROVER_MODE:-${PROVER_MODE:-gpu}}" = gpu:gpu:gpu ] && \
-    [ "${SYSCOIN_ZKSYNC_OS_MOCK_VERIFIER:-false}" = false ] || \
-    gl_die "generated Era release requires the existing real-proof modes without a mock verifier"
-  # SYSCOIN: Attest the exact generated sources and app identity independently
-  # of packaged-fixture qualification; live deployment identity checks follow.
-  python3 -B "${ZKSYNC_OS_SERVER_PATH}/scripts/apply-era-contracts-syscoin-release.py" \
+  if ! gl_pending_v8_mock_launch_enabled; then
+    [ "${PROVER_MODE:-gpu}:${GATEWAY_PROVER_MODE:-${PROVER_MODE:-gpu}}:${EDGE_PROVER_MODE:-${PROVER_MODE:-gpu}}" = gpu:gpu:gpu ] && \
+      [ "${SYSCOIN_ZKSYNC_OS_MOCK_VERIFIER:-false}" = false ] || \
+      gl_die "generated Era release requires the existing real-proof modes without a mock verifier"
+  fi
+  python3 -B "${ZKSYNC_OS_SERVER_PATH}/scripts/check-era-contracts-syscoin-release.py" \
     "$@" "${ZKSYNC_ERA_PATH}/contracts"
 }
 

@@ -55,7 +55,7 @@ REGISTERED_GUEST_ZKSYNC_OS_TREE = "8c42bef28b5be792bc2b0438531dc7ab1a862547"
 PUBLISHED_ZKSYNC_OS_PATCHED_TREE = "517840e73c263575889ff5b73a7eec79d4a03613"
 PUBLISHED_ERA_PATCHED_TREE = "bdb50a9f012bdcd1761149b5729d0cecb89a9eb2"
 PENDING_V8_MOCK_ZKSTACK_SHA = "d1f681c395a5b40fd4cfa591dea8ac3d3f80ebdc"
-PENDING_V8_MOCK_CONTRACTS_SHA = "8fb7c29a4e3174335c6480b23f57822e054f9d5f"
+PENDING_V8_MOCK_CONTRACTS_SHA = "2e2c7061e5f9d2b9ab9349b803c9bf2d0fb570d7"
 PUBLISHED_ERA_GENESIS_ROOT = (
     "0xec4a6d11ed43e56364b38684633718eea0c3c270849ccef03dfcf2721a2b77fb"
 )
@@ -6339,9 +6339,7 @@ gl_checkpoint_assert_fingerprint_matches
             / "gateway-launch"
             / "gateway-convert-settlement.sh"
         ).read_text(encoding="utf-8")
-        patch = (
-            REPO_ROOT / "scripts" / "patches" / "era-contracts-syscoin.patch"
-        ).read_text(encoding="utf-8")
+        patch = era_release_source("l1-contracts/deploy-scripts/gateway/GatewayCTMDeployerHelper.sol")
 
         for expected in (
             'FOUNDRY_PROFILE=default FOUNDRY_EVM_VERSION=prague FOUNDRY_FORCE=true',
@@ -6790,9 +6788,7 @@ gl_checkpoint_assert_fingerprint_matches
         types = (REPO_ROOT / "lib" / "types" / "src" / "lib.rs").read_text(
             encoding="utf-8"
         ).lower()
-        era_patch = (
-            REPO_ROOT / "scripts" / "patches" / "era-contracts-syscoin.patch"
-        ).read_text(encoding="utf-8").lower()
+        era_relay = era_release_source("l1-contracts/contracts/common/SyscoinEdgeDARelayDeployment.sol").lower()
         self.assertIn(PUBLISHED_PATCH_TARGET, types)
         self.assertIn(PUBLISHED_EDGE_RELAY, types)
         self.assertIn(PUBLISHED_PATCH_TARGET_RUNTIME_HASH.removeprefix("0x"), types)
@@ -6801,8 +6797,8 @@ gl_checkpoint_assert_fingerprint_matches
             types,
         )
         self.assertIn(PUBLISHED_EDGE_RELAY_RUNTIME_HASH.removeprefix("0x"), types)
-        self.assertIn(PUBLISHED_EDGE_RELAY, era_patch)
-        self.assertIn(PUBLISHED_EDGE_RELAY_RUNTIME_HASH, era_patch)
+        self.assertIn(PUBLISHED_EDGE_RELAY, era_relay)
+        self.assertIn(PUBLISHED_EDGE_RELAY_RUNTIME_HASH, era_relay)
 
         deploy_en_text = deploy_en.read_text(encoding="utf-8")
         migration = (
@@ -7585,60 +7581,45 @@ assert_exact_runtime "test tank" 0x1234 0xaaaa 0xhash
         self.assertIn("unexpected native OS revision", build_rs)
 
 
+def era_release_source(path):
+    root = os.environ.get("ERA_GENERATED_RELEASE_TEST_ROOT")
+    if not root:
+        raise unittest.SkipTest("exact Era fork checkout required")
+    return (Path(root) / path).read_text(encoding="utf-8")
+
+
 class EraAttestationStaticTests(unittest.TestCase):
     def test_priority_limit_setter_accepts_gateway_ctm_without_relaxing_cap(self) -> None:
-        patch = (REPO_ROOT / "scripts/patches/era-contracts-syscoin.patch").read_text()
-        admin = patch.split("diff --git a/l1-contracts/contracts/state-transition/chain-deps/facets/Admin.sol ", 1)[1].split("\ndiff --git ", 1)[0]
-        self.assertIn("+    function setPriorityTxMaxGasLimit(uint256 _newPriorityTxMaxGasLimit) external onlyChainTypeManager {", admin)
-        self.assertIn("+        if (_newPriorityTxMaxGasLimit > PRIORITY_TX_MAX_GAS_LIMIT) {", admin)
-        regression = patch.split("diff --git a/l1-contracts/test/foundry/l1/unit/concrete/BatchProcessing/PriorityGasLimit.t.sol ", 1)[1].split("\ndiff --git ", 1)[0]
+        admin = era_release_source("l1-contracts/contracts/state-transition/chain-deps/facets/Admin.sol")
+        self.assertIn("function setPriorityTxMaxGasLimit(uint256 _newPriorityTxMaxGasLimit) external onlyChainTypeManager", admin)
+        self.assertIn("if (_newPriorityTxMaxGasLimit > PRIORITY_TX_MAX_GAS_LIMIT)", admin)
+        regression = era_release_source("l1-contracts/test/foundry/l1/unit/concrete/BatchProcessing/PriorityGasLimit.t.sol")
         for name in ("test_setterOnGatewayPreservesLimitAndEvent", "test_setterOnGatewayRejectsAboveCapWithoutSideEffects", "testFuzz_setterOnGatewayRejectsUnauthorizedCaller"):
             self.assertIn(name, regression)
-        self.assertNotIn("test_setterRetainsL1OnlyCheck", regression)
 
-    def test_priority_gas_constants_are_isolated_from_frozen_relay_metadata(self) -> None:
-        patch = (REPO_ROOT / "scripts/patches/era-contracts-syscoin.patch").read_text()
-        helper = (REPO_ROOT / "scripts/apply-era-contracts-syscoin-patch.sh").read_text()
-        self.assertNotIn("diff --git a/l1-contracts/contracts/common/Config.sol ", patch)
-        self.assertIn(
-            'verify_exact_file "l1-contracts/contracts/common/Config.sol" "15357"',
-            helper,
-        )
-        self.assertIn("9d7e6e94bfea59d78961c3fb80831246c60788ca8b9f34f39547a9eaedbca351", helper)
-        limits = patch.split(
-            "diff --git a/l1-contracts/contracts/common/PriorityGasLimits.sol ", 1
-        )[1].split("\ndiff --git ", 1)[0]
-        self.assertIn("+uint256 constant PRIORITY_TX_MAX_GAS_LIMIT = 1 << 24;", limits)
-        self.assertIn("+uint256 constant UPGRADE_TX_MAX_GAS_LIMIT = 72_000_000;", limits)
-        for consumer in (
-            "contracts/state-transition/chain-deps/DiamondInit.sol",
-            "contracts/state-transition/chain-deps/facets/Admin.sol",
-            "contracts/state-transition/chain-deps/facets/Mailbox.sol",
-            "contracts/upgrades/BaseZkSyncUpgrade.sol",
-            "contracts/upgrades/L1GenesisUpgrade.sol",
-            "deploy-scripts/upgrade/default-upgrade/CTMUpgradeBase.sol",
-            "deploy-scripts/utils/Utils.sol",
-        ):
-            delta = patch.split(f"diff --git a/l1-contracts/{consumer} ", 1)[1].split(
-                "\ndiff --git ", 1
-            )[0]
-            self.assertIn('PriorityGasLimits.sol";', delta, consumer)
-            self.assertIn(consumer, helper)
+    def test_priority_gas_constants_are_isolated_from_frozen_relay_metadata(self):
+        limits = era_release_source("l1-contracts/contracts/common/PriorityGasLimits.sol")
+        self.assertIn("PRIORITY_TX_MAX_GAS_LIMIT = 1 << 24;", limits)
+        self.assertIn("UPGRADE_TX_MAX_GAS_LIMIT = 72_000_000;", limits)
+        for consumer in ("contracts/state-transition/chain-deps/DiamondInit.sol",
+                         "contracts/state-transition/chain-deps/facets/Admin.sol",
+                         "contracts/state-transition/chain-deps/facets/Mailbox.sol",
+                         "contracts/upgrades/BaseZkSyncUpgrade.sol", "contracts/upgrades/L1GenesisUpgrade.sol",
+                         "deploy-scripts/upgrade/default-upgrade/CTMUpgradeBase.sol", "deploy-scripts/utils/Utils.sol"):
+            self.assertIn('PriorityGasLimits.sol";', era_release_source("l1-contracts/" + consumer))
 
     def test_plonk_generator_derives_domain_and_ci_runs_native_regressions(self) -> None:
-        patch = (REPO_ROOT / "scripts/patches/era-contracts-syscoin.patch").read_text()
+        patch = era_release_source("tools/verifier-gen/src/plonk.rs") + era_release_source("tools/verifier-gen/data/plonk_verifier_contract_template.txt")
         workflow = (REPO_ROOT / ".github/workflows/syscoin-v32-v8-keygen.yml").read_text()
         for expected in (
-            "tools/verifier-gen/src/plonk.rs",
-            "tools/verifier-gen/data/plonk_verifier_contract_template.txt",
             "n.checked_add(1)",
             "!domain_size.is_power_of_two()",
             "domain_size_log > Fr::S",
             "let mut omega = Fr::root_of_unity();",
             "for _ in domain_size_log..Fr::S",
             "omega.square();",
-            "+    uint256 internal constant OMEGA = {{omega}};",
-            "+    uint256 internal constant DOMAIN_SIZE = {{domain_size}}; // 2^{{domain_size_log}}",
+            "    uint256 internal constant OMEGA = {{omega}};",
+            "    uint256 internal constant DOMAIN_SIZE = {{domain_size}}; // 2^{{domain_size_log}}",
             "fn legacy_2p24_domain_is_unchanged()",
             "fn security100_2p25_domain_matches_native_field()",
             "fn invalid_domain_sizes_are_rejected()",
@@ -7651,16 +7632,9 @@ class EraAttestationStaticTests(unittest.TestCase):
         self.assertLess(workflow.index(test_command), workflow.index('cargo "+${ERA_VERIFIER_TOOLCHAIN}" run'))
 
     def test_fresh_ctm_capacity_uses_root_getter_and_real_deployment_regression(self) -> None:
-        patch = (
-            REPO_ROOT / "scripts" / "patches" / "era-contracts-syscoin.patch"
-        ).read_text(encoding="utf-8")
-        self.assertIn(
-            "+        config.contracts.maxNumberOfChains = L1Bridgehub(bridgehub).MAX_NUMBER_OF_ZK_CHAINS();",
-            patch,
-        )
-        regression = patch.split(
-            "diff --git a/l1-contracts/test/foundry/l1/integration/DeployCTMCapacity.t.sol ", 1
-        )[1].split("\ndiff --git ", 1)[0]
+        deploy = era_release_source("l1-contracts/deploy-scripts/ctm/DeployCTM.s.sol")
+        self.assertIn("config.contracts.maxNumberOfChains = L1Bridgehub(bridgehub).MAX_NUMBER_OF_ZK_CHAINS();", deploy)
+        regression = era_release_source("l1-contracts/test/foundry/l1/integration/DeployCTMCapacity.t.sol")
         for expected in (
             "_deployL1Contracts();",
             "addresses.bridgehub.MAX_NUMBER_OF_ZK_CHAINS();",
@@ -7673,502 +7647,16 @@ class EraAttestationStaticTests(unittest.TestCase):
         for forbidden in ("mockCall", "vm.store", "checked_write", "maxNumberOfChains ="):
             self.assertNotIn(forbidden, regression)
 
-    def test_era_helper_attests_canonical_source_patch_and_excludes_verifier_artifacts(
-        self,
-    ) -> None:
-        helper = (
-            REPO_ROOT / "scripts" / "apply-era-contracts-syscoin-patch.sh"
-        ).read_text(encoding="utf-8")
-        patch = (
-            REPO_ROOT / "scripts" / "patches" / "era-contracts-syscoin.patch"
-        ).read_text(encoding="utf-8")
-
-        self.assertIn("apply --reverse --check --recount", helper)
-        self.assertNotIn("base_patch_core_applied", helper)
-        for expected in (
-            'EXPECTED_BASE_COMMIT="8fb7c29a4e3174335c6480b23f57822e054f9d5f"',
-            'EXPECTED_BASE_TREE="acdd11e5bb7787d9df2306f6a1dc96bf92e67f53"',
-            'EXPECTED_NESTED_SHA="e554ae64ec150c47d6f17786e7f4aacebc7bf945"',
-            'EXPECTED_PATCH_SIZE="1546221"',
-            'EXPECTED_PATCH_SHA256="7d74ea2dc6521e36f204c71bfb0a8e826e5f786d034767920d33b9f4aa979f7e"',
-            'EXPECTED_PATCH_PATH_COUNT="99"',
-            'EXPECTED_PATCH_PATHS_SHA256="96d486f55ce252bcd9e2f2ce026014f104d5c020b40fe5086fd497763cca1b6e"',
-            f'EXPECTED_PATCHED_TREE="{PUBLISHED_ERA_PATCHED_TREE}"',
-            'STOCK_APP_VK_HASH="0x9f7576b911e7d3f528d49f894208682c81800814db9e3beac7fc3b1c4d626e7a"',
-            "uint32 internal constant CANONICAL_ZKSYNC_OS_VERIFIER_VERSION = 8;",
-            "if (version != CANONICAL_ZKSYNC_OS_VERIFIER_VERSION) {",
-            "_verifySyscoinEdgeDARefs(_newBatch.edgeDARefsInput, _newBatch.edgeDARefsRoot);",
-            "uint256 totalRefs;",
-            "if (totalRefs > SYSCOIN_DA_MAX_REFS_PER_BATCH) {",
-            "_l1ChainId != SYSCOIN_MAINNET_CHAIN_ID &&",
-            "constructor(GatewayVerifiersDeployerConfig memory _config, uint256 _l1ChainId)",
-            "return abi.encode(_fflonk, _plonk, _owner, _l1ChainId);",
-            "? abi.encode(verifiersConfig, config.l1ChainId)",
-            "testGatewayVerifierDeployerZKsyncOSRejectsSyscoinMainnetRootForTestnetRoute",
-            "testGatewayVerifierDeployerZKsyncOSRejectsEthereumMainnetRootForTestnetRoute",
-            '*.sol | *.rs | *.toml | *.gitignore)',
-            'done <<< "${PATCH_PATHS}"',
-            "postimage manifest does not exactly match the canonical patch path set",
-            "SYSCOIN: Scope lost-journal recovery to this exact, state-proven",
-            'require(governance.isOperationReady(operationId), "ownership operation is not ready");',
-            "already current, atomically overwrite any latent successor",
-            "canonical source patch unexpectedly deletes an upstream path",
-            "fflonkVerifiers[CANONICAL_ZKSYNC_OS_VERIFIER_VERSION] = _fflonkVerifier;",
-            "function replaceVerifier(uint32 version, IVerifier newPlonkVerifier) external override onlyOwner",
-            "function addVerifier(",
-            "function removeVerifier(",
-            "stock verifier artifact rejected",
-            "canonical V8 VK regeneration required",
-            "no app-bound security100 verifier hashes are approved",
-            'if [[ "${1:-}" == "--assert-applied" ]]; then',
-            "assert-applied mode refuses to materialize the canonical Era-contracts patch",
-            'if [[ "${ASSERT_APPLIED}" != true ]]; then',
-            "SYSCOIN_EDGE_DA_RELAY_ADDRESS = 0x758b06cDA80BDD016F79AFd0df1A984039067A21",
-            "actualRelayCodeHash != SYSCOIN_EDGE_DA_RELAY_RUNTIME_HASH",
-            "_validateSyscoinEdgeDARelayArtifact();",
-            "actualInitCodeHash != SYSCOIN_EDGE_DA_RELAY_INIT_CODE_HASH",
-            "actualRuntimeHash != SYSCOIN_EDGE_DA_RELAY_RUNTIME_HASH",
-            "pub const SYSCOIN_EDGE_DA_RELAY_ADDRESS: Address",
-            "pub const INITIAL_CONTRACTS: [(Address, ContractDeployment); 23] = [",
-            '"SyscoinRelayedSLDAValidator",',
-            "canonical zkOS genesis must contain only the pinned 41 contracts",
-            f'"genesis_root": "{PUBLISHED_ERA_GENESIS_ROOT}"',
-            f'"{PUBLISHED_ERA_GENESIS_ROOT.removeprefix("0x")}"',
-            "0xf537449b2ae8774f0073e37e622c7b69744cfc985baf8236be2c82411a161191;",
-        ):
-            self.assertIn(expected, helper)
-
-        patch_paths = sorted(
-            line.split(" b/", 1)[1]
-            for line in patch.splitlines()
-            if line.startswith("diff --git a/")
-        )
-        self.assertEqual(len(patch_paths), 99)
-        self.assertEqual(
-            hashlib.sha256(
-                "".join(f"{path}\n" for path in patch_paths).encode("utf-8")
-            ).hexdigest(),
-            "96d486f55ce252bcd9e2f2ce026014f104d5c020b40fe5086fd497763cca1b6e",
-        )
-        manifest_body = helper.split(
-            "done <<'SYSCOIN_POSTIMAGE_MANIFEST'\n", 1
-        )[1].split("\nSYSCOIN_POSTIMAGE_MANIFEST\n", 1)[0]
-        manifest_entries = [line.split(maxsplit=2) for line in manifest_body.splitlines()]
-        self.assertEqual(len(manifest_entries), 99)
-        self.assertEqual([entry[2] for entry in manifest_entries], patch_paths)
-        for size, digest, path in manifest_entries:
-            self.assertGreater(int(size), 0, path)
-            self.assertEqual(len(digest), 64, path)
-        manifest = {
-            path: (int(size), digest) for size, digest, path in manifest_entries
-        }
-        self.assertEqual(
-            manifest["l1-contracts/contracts/script-interfaces/IAdminFunctions.sol"],
-            (
-                7470,
-                "f01a15779e7bae75756ee0fe12b29e72648dca609adffad6745d8e55ca82345a",
-            ),
-        )
-        self.assertEqual(
-            manifest["l1-contracts/deploy-scripts/AdminFunctions.s.sol"],
-            (
-                60893,
-                "225721828b3d6b66598253093e4139612accbfadbbbd8d3e3f6d662fa342bbc0",
-            ),
-        )
-        self.assertEqual(
-            manifest["l1-contracts/selectors"],
-            (
-                2309252,
-                "5eca95669a892b625a389245fc44ee12b5b359d7adb17522e41bd184f82e80ec",
-            ),
-        )
-
-        for forbidden_envelope in (
-            "deleted file mode ",
-            "GIT binary patch",
-            "Binary files ",
-        ):
-            self.assertNotIn(forbidden_envelope, patch)
-
-        for index, path in enumerate(patch_paths):
-            if not path.endswith((".sol", ".toml", ".gitignore")):
-                continue
-            start = patch.index(f"diff --git a/{path} b/{path}")
-            end = (
-                patch.index("\ndiff --git a/", start + 1)
-                if index + 1 < len(patch_paths)
-                else len(patch)
-            )
-            self.assertIn("SYSCOIN:", patch[start:end], path)
-
-        pending_gate = helper.rindex("\n  verify_verifier_artifacts_pending\n")
-        self.assertLess(pending_gate, helper.index("submodule sync --recursive\n"))
-        self.assertIn("submodule update --init --recursive", helper)
-        self.assertLess(
-            pending_gate,
-            helper.index('apply --recount --unidiff-zero --whitespace'),
-        )
-        exact_tree_gate = helper.rindex("\nverify_worktree_postimage_tree\n")
-        self.assertGreater(
-            exact_tree_gate,
-            helper.index('apply --recount --unidiff-zero --whitespace'),
-        )
-        self.assertLess(
-            exact_tree_gate,
-            helper.rindex("\necho \"Canonical Syscoin Era source patch is exact:"),
-        )
-
-        for path, digest in (
-            (
-                "configs/genesis/zksync-os/latest.json",
-                PUBLISHED_ERA_GENESIS_SHA256,
-            ),
-            (
-                "da-contracts/contracts/SyscoinL1DAValidatorZKsyncOS.sol",
-                "24fcd082bee0ef29de5b4bd09b8e493a1bb1ef6759235ec71120668a19c417f4",
-            ),
-            (
-                "l1-contracts/contracts/state-transition/data-availability/SyscoinRelayedSLDAValidator.sol",
-                "c7f49220b06784bd67d73166fd9fb4e2329d7699d493b4342dfbcabfde683a10",
-            ),
-            (
-                "l1-contracts/contracts/state-transition/data-availability/SyscoinRollupDAManager.sol",
-                "a7a77cf790b20e91573ab5d5c30458b4aa1dc06f550e211d74e7f4afb448c04f",
-            ),
-            (
-                "l1-contracts/contracts/state-transition/verifiers/ZKsyncOSDualVerifier.sol",
-                "d73ab6ed056c8c037e55f5da44d3b54ce01c5444fbc79ed2435145822d827204",
-            ),
-            (
-                "l1-contracts/contracts/state-transition/verifiers/ZKsyncOSTestnetVerifier.sol",
-                "99b2f630ccb303dc130e6010ae91ab2c462218a4cc813602ed307b9f05b95fe3",
-            ),
-            (
-                "l1-contracts/contracts/state-transition/chain-deps/gateway-ctm-deployer/GatewayCTMDeployerVerifiersZKsyncOS.sol",
-                "e5d289cbcb0bbd9f77b7a89f01fba3cc6bcb07f847754517c56d60b2f6c194bd",
-            ),
-            (
-                "l1-contracts/deploy-scripts/gateway/GatewayCTMDeployerHelper.sol",
-                "9bf5790131827c8671a648587e2f68794ff7bdc7b54b6a5539c6ee95aed91cca",
-            ),
-            (
-                "l1-contracts/deploy-scripts/utils/Utils.sol",
-                "14dfe27b1eaa1914b49944dd1a4bac86abc3d55c991b50087d84a31f8e981487",
-            ),
-            (
-                "l1-contracts/contracts/script-interfaces/IAdminFunctions.sol",
-                "f01a15779e7bae75756ee0fe12b29e72648dca609adffad6745d8e55ca82345a",
-            ),
-            (
-                "l1-contracts/deploy-scripts/AdminFunctions.s.sol",
-                "225721828b3d6b66598253093e4139612accbfadbbbd8d3e3f6d662fa342bbc0",
-            ),
-            (
-                "l1-contracts/selectors",
-                "5eca95669a892b625a389245fc44ee12b5b359d7adb17522e41bd184f82e80ec",
-            ),
-            (
-                "tools/zksync-os-genesis-gen/src/consts.rs",
-                "2d470cd020bad4178adc1cd12889693e235df86103be24bf25549ac411613b6d",
-            ),
-            (
-                "l1-contracts/contracts/common/SyscoinEdgeDARelayDeployment.sol",
-                "c2138ea375da32973ecf228abd97adcf0c7099b48a38162bf9a223d81a7361b7",
-            ),
-            (
-                "l1-contracts/contracts/state-transition/chain-deps/facets/Admin.sol",
-                "46c34ea2f00b23a2c953ffbf50509bf2416d6550a321bb236d50175976780ce9",
-            ),
-        ):
-            self.assertIn(path, helper)
-            self.assertIn(digest, helper)
-
-        for pending_verifier_artifact in (
-            "l1-contracts/contracts/state-transition/verifiers/ZKsyncOSVerifierPlonk.sol",
-            "tools/verifier-gen/data/ZKsyncOS_plonk_scheduler_key.json",
-        ):
-            self.assertIn(pending_verifier_artifact, helper)
-            self.assertNotIn(f"diff --git a/{pending_verifier_artifact}", patch)
-
-        # SYSCOIN: preserve exact pinned-upstream build/test, FFLONK, generator,
-        # deployment-CI, and review-tool bytes outside the downstream patch.
-        for size, digest, retained_upstream_path in (
-            (
-                4895,
-                "cfa792fc502364d12c855c02724ceef0843aa193b711630fb87326e16197e4bd",
-                "l1-contracts/foundry.toml",
-            ),
-            (
-                58881,
-                "4e272ef47b1ba6fbbdd546e8da4b97a130463b54ad48eb03431dfb59e6e44b2e",
-                "l1-contracts/test/foundry/l1/unit/concrete/BatchProcessing/Committing.t.sol",
-            ),
-            (
-                77746,
-                "9308b1850d4197bd7b6a59cc35029f51b94ffce76f5951848669fd9424a07d48",
-                "l1-contracts/contracts/state-transition/verifiers/ZKsyncOSVerifierFflonk.sol",
-            ),
-            (
-                1920,
-                "a1d093cf2bb0f5331c4a6bbf0e40d5f4888cc850324e8b9e406bde6686f07f77",
-                "tools/verifier-gen/data/ZKsyncOS_fflonk_scheduler_key.json",
-            ),
-            (
-                75842,
-                "b2b292b85a7f676d18bee0a0e98af3dbbd4bc05bcaccef1b8260e195652db647",
-                "tools/verifier-gen/data/fflonk_verifier_contract_template.txt",
-            ),
-            (
-                5122,
-                "7f015b5fbaebf4e21357c56db3282507256b0eb0bb44ed33f49b3d4be0c4c098",
-                "tools/verifier-gen/src/fflonk.rs",
-            ),
-            (
-                5962,
-                "f63ab6897dd986a6f5f36e1759d1d032f573c4aea9fcba42bc45a33c85df0e65",
-                "tools/verifier-gen/src/main.rs",
-            ),
-            (
-                1812,
-                "29736c7e0ad4a2e8e5b67e4f2de3064a05aef12db19783bb08635fbb2ed43cdc",
-                "tools/verifier-gen/README.md",
-            ),
-            (
-                18272,
-                "315661d42cad03e6dbddf995f5f7f9fd3a5716518274d3c620e37922cae3490c",
-                ".github/workflows/l1-contracts-ci.yaml",
-            ),
-            (
-                2656,
-                "e4c067ed467721e54b967fc57d1342f523c8690f7a5bb5726b348a449529c444",
-                ".github/workflows/slither.yaml",
-            ),
-            (
-                1510,
-                "18c4ad86772fc5e41d8241d1a7b2dc5f510610d99af44325ddb0ce98977b39bf",
-                ".prettierignore",
-            ),
-        ):
-            self.assertIn(
-                f"{size} {digest} {retained_upstream_path}", helper
-            )
-            self.assertNotIn(f"diff --git a/{retained_upstream_path}", patch)
-
-        self.assertIn(
-            '"contractName": "l1-contracts/ZKsyncOSVerifierFflonk"', helper
-        )
-        self.assertIn("ZKSYNC_OS_FFLONK_VERIFICATION_TYPE", helper)
-        self.assertIn("fflonkVerifiers[verifierVersion].verify", helper)
-
-        self.assertIn(
-            "diff --git a/da-contracts/contracts/SyscoinL1DAValidatorZKsyncOS.sol",
-            patch,
-        )
-        self.assertIn(
-            "diff --git a/l1-contracts/contracts/state-transition/data-availability/SyscoinRelayedSLDAValidator.sol",
-            patch,
-        )
-        self.assertIn(
-            "diff --git a/l1-contracts/contracts/common/SyscoinEdgeDARelayDeployment.sol",
-            patch,
-        )
-        self.assertIn(
-            "diff --git a/l1-contracts/script-config/syscoin-edge-da-relay-v1.json",
-            patch,
-        )
-        self.assertIn(
-            "diff --git a/tools/zksync-os-genesis-gen/src/consts.rs",
-            patch,
-        )
-        self.assertIn(
-            "diff --git a/l1-contracts/deploy-scripts/AdminFunctions.s.sol",
-            patch,
-        )
-
-        def patch_section(path: str) -> str:
-            start = patch.index(f"diff --git a/{path} b/{path}")
-            end = patch.find("\ndiff --git a/", start + 1)
-            return patch[start : len(patch) if end == -1 else end]
-
-        admin_interface = patch_section(
-            "l1-contracts/contracts/script-interfaces/IAdminFunctions.sol"
-        )
-        admin_function = patch_section(
-            "l1-contracts/deploy-scripts/AdminFunctions.s.sol"
-        )
-        selectors = patch_section("l1-contracts/selectors")
-        self.assertIn("+    function adminL1L2TxViaGateway(", admin_interface)
-        self.assertIn("+    function adminL1L2TxViaGateway(", admin_function)
-        self.assertIn(
-            "adminL1L2TxViaGateway(address,uint256,uint256,uint256,address,"
-            "uint256,bytes,address,bool)                  | 0x36cec6db",
-            selectors,
-        )
-        self.assertIn(
-            '+        require(_adminChainId != 0 && _gatewayChainId != 0, "chain id is zero");',
-            admin_function,
-        )
-        self.assertIn(
-            "+            L1Bridgehub(_bridgehub).settlementLayer(_adminChainId) == _gatewayChainId,",
-            admin_function,
-        )
-        for expected in (
-            "+        ChainInfoFromBridgehub memory adminChainInfo = Utils.chainInfoFromBridgehubAndChainId(",
-            "+            params.adminChainId",
-            "+            params.destinationChainId,",
-            "+            adminChainInfo.l1AssetRouterProxy,",
-            "+        saveAndSendAdminTx(adminChainInfo.admin, calls, params._shouldSend);",
-            "+                adminChainId: _chainId,",
-            "+                destinationChainId: _chainId,",
-            "+                adminChainId: _adminChainId,",
-            "+                destinationChainId: _gatewayChainId,",
-        ):
-            self.assertIn(expected, admin_function)
-        self.assertIn("governance.getOperationState(operationId)", patch)
-        self.assertIn("ownership operation is not ready", patch)
-        utils_delta = patch.split(
-            "diff --git a/l1-contracts/deploy-scripts/utils/Utils.sol ", 1
-        )[1].split("\ndiff --git ", 1)[0]
-        self.assertIn(
-            "+    uint256 internal constant MAX_PRIORITY_TX_GAS = PRIORITY_TX_MAX_GAS_LIMIT;",
-            utils_delta,
-        )
-        # Priority budget separation must leave the restored ownership-call implementation intact.
-        self.assertNotIn("executeCalls(", utils_delta)
-        self.assertIn(
-            "diff --git a/configs/genesis/zksync-os/latest.json",
-            patch,
-        )
-        self.assertIn(
-            "pub const SYSCOIN_EDGE_DA_RELAY_ADDRESS: Address",
-            patch,
-        )
-        self.assertIn(
-            "pub const INITIAL_CONTRACTS: [(Address, ContractDeployment); 23] = [",
-            patch,
-        )
-        self.assertIn("_validateSyscoinEdgeDARelayArtifact();", patch)
-        self.assertIn(
-            f'"genesis_root": "{PUBLISHED_ERA_GENESIS_ROOT}"',
-            patch,
-        )
-        self.assertIn(
-            "canonical zkOS genesis must contain only the pinned 41 contracts",
-            patch,
-        )
-        self.assertIn(
-            "0xf537449b2ae8774f0073e37e622c7b69744cfc985baf8236be2c82411a161191;",
-            patch,
-        )
-        self.assertIn(
-            "vm.etch(SYSCOIN_EDGE_DA_RELAY_ADDRESS, type(SyscoinRelayedSLDAValidator).runtimeCode);",
-            patch,
-        )
-        self.assertNotIn("syscoinEdgeDARelayCalldata", patch)
-        self.assertNotIn(
-            "diff --git a/l1-contracts/test/foundry/l1/unit/concrete/BatchProcessing/Committing.t.sol",
-            patch,
-        )
-
-    # SYSCOIN: Pending VKs may materialize Era sources only for the explicit
-    # fake-prover route, never through a chain-specific GPU override.
-    def test_pending_v8_source_materialization_requires_exact_mock_modes(self) -> None:
-        helper = (
-            REPO_ROOT / "scripts" / "apply-era-contracts-syscoin-patch.sh"
-        ).read_text(encoding="utf-8")
-        function_start = helper.index("pending_v8_mock_source_mode_enabled() {")
-        function_end = helper.index("\n}\n", function_start) + len("\n}\n")
-        function_source = helper[function_start:function_end]
-        probe = (
-            function_source
-            + "\nif pending_v8_mock_source_mode_enabled; then printf enabled; "
-            "else printf blocked; fi\n"
-        )
-
-        def run_gate(overrides: dict[str, str]) -> str:
-            env = os.environ.copy()
-            for name in (
-                "PROVER_MODE",
-                "SYSCOIN_ZKSYNC_OS_MOCK_VERIFIER",
-                "GATEWAY_PROVER_MODE",
-                "EDGE_PROVER_MODE",
-                "L1_NETWORK",
-                "L1_CHAIN_ID",
-            ):
-                env.pop(name, None)
-            env.update(overrides)
-            result = subprocess.run(
-                ["bash", "-c", probe],
-                check=False,
-                capture_output=True,
-                text=True,
-                env=env,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return result.stdout
-
-        mock_modes = {
-            "PROVER_MODE": "no-proofs",
-            "SYSCOIN_ZKSYNC_OS_MOCK_VERIFIER": "true",
-        }
-        self.assertEqual(run_gate({}), "blocked")
-        self.assertEqual(run_gate({"PROVER_MODE": "no-proofs"}), "blocked")
-        self.assertEqual(
-            run_gate({"SYSCOIN_ZKSYNC_OS_MOCK_VERIFIER": "true"}), "blocked"
-        )
-        self.assertEqual(run_gate(mock_modes), "blocked")
-        self.assertEqual(
-            run_gate(
-                {
-                    **mock_modes,
-                    "L1_NETWORK": "localhost",
-                    "L1_CHAIN_ID": "31337",
-                }
-            ),
-            "enabled",
-        )
-        self.assertEqual(
-            run_gate({**mock_modes, "GATEWAY_PROVER_MODE": "gpu"}), "blocked"
-        )
-        self.assertEqual(
-            run_gate({**mock_modes, "EDGE_PROVER_MODE": "gpu"}), "blocked"
-        )
-        self.assertEqual(
-            run_gate({**mock_modes, "L1_NETWORK": "mainnet"}), "blocked"
-        )
-        self.assertEqual(run_gate({**mock_modes, "L1_CHAIN_ID": "1"}), "blocked")
-        self.assertEqual(run_gate({**mock_modes, "L1_CHAIN_ID": "57"}), "blocked")
-        self.assertEqual(
-            run_gate(
-                {
-                    **mock_modes,
-                    "L1_NETWORK": "devnet",
-                    "L1_CHAIN_ID": "31337",
-                }
-            ),
-            "blocked",
-        )
-        self.assertEqual(
-            run_gate(
-                {
-                    **mock_modes,
-                    "L1_NETWORK": "localhost",
-                    "L1_CHAIN_ID": "5700",
-                }
-            ),
-            "blocked",
-        )
-        self.assertEqual(
-            run_gate(
-                {
-                    **mock_modes,
-                    "L1_NETWORK": "tanenbaum",
-                    "L1_CHAIN_ID": "5700",
-                }
-            ),
-            "enabled",
-        )
+    def test_exact_fork_binds_the_qualified_contract_sources(self):
+        manifest = json.loads((REPO_ROOT / "scripts/releases/era-v32/generated-verifier-manifest.json").read_text())
+        self.assertEqual(manifest["era_source"]["commit"], PENDING_V8_MOCK_CONTRACTS_SHA)
+        self.assertEqual(manifest["era_source"]["tree"], manifest["candidate_tree"])
+        rows = manifest["contract_source_postimages"]
+        self.assertGreaterEqual(len(rows), 110)
+        for path, row in rows.items():
+            data = era_release_source(path).encode()
+            self.assertEqual(len(data), row["size"], path)
+            self.assertEqual(hashlib.sha256(data).hexdigest(), row["sha256"], path)
 
     def test_historical_era_keygen_attests_its_frozen_checkout(self) -> None:
         workflow = (
@@ -8225,7 +7713,7 @@ class CanonicalFixtureGateStaticTests(unittest.TestCase):
             self.assertIn("not the current server identity", marker_text)
             self.assertIn("does not populate or qualify this canonical fixture", marker_text)
         else:
-            subprocess.run(["python3", "scripts/apply-era-contracts-syscoin-release.py",
+            subprocess.run(["python3", "scripts/check-era-contracts-syscoin-release.py",
                             "--check-canonical-fixture-binding"], check=True, cwd=REPO_ROOT,
                            capture_output=True, text=True)
 

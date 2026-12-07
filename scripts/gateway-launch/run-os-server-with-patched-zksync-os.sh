@@ -96,12 +96,9 @@ build_inputs = (
     "scripts/gateway-launch/run-os-server-with-patched-zksync-os.sh",
     "scripts/apply-zksync-era-syscoin-patch.sh",
     "scripts/patches/zksync-era-syscoin.patch",
-    "scripts/apply-era-contracts-syscoin-patch.sh",
-    "scripts/patches/era-contracts-syscoin.patch",
-    "scripts/apply-era-contracts-syscoin-release.py",
-    "scripts/releases/era-v32/check-release-overlay.py",
+    "scripts/check-era-contracts-syscoin-release.py",
     "scripts/releases/era-v32/generated-verifier-manifest.json",
-    "scripts/releases/era-v32/generated-verifier-overlay.patch",
+    "scripts/releases/era-v32/native-gateway-identity.rs",
 )
 excluded = {".git", "target", ".cursor", ".gateway-launch"}
 result = hashlib.sha256()

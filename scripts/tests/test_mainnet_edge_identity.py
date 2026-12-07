@@ -92,7 +92,7 @@ class MainnetEdgeIdentityTests(unittest.TestCase):
 
     def test_registered_gateway_matches_the_selected_app(self):
         result = subprocess.run(
-            ["python3", "-B", str(ROOT / "scripts/apply-era-contracts-syscoin-release.py"),
+            ["python3", "-B", str(ROOT / "scripts/check-era-contracts-syscoin-release.py"),
              "--check-gateway-chain-id", "57001"],
             capture_output=True, text=True,
         )
