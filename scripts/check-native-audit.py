@@ -304,8 +304,13 @@ def main():
         return
     validate_host(os.environ, platform.system(), platform.machine())
     if DALEK_ADVISORY in policy["advisories"]:
-        validate_dalek_cfg(run(["cargo", "rustc", "-Z", "unstable-options", "--locked",
-                                "-p", "curve25519-dalek", "--lib", "--target", TARGET, "--print", "cfg"]))
+        # Forward --print to the crate compiler so its build-script cfg is included.
+        # A fresh target prevents Cargo from suppressing output on a cache hit.
+        with tempfile.TemporaryDirectory() as build:
+            for profile in ("dev", "release", "maxperf"):
+                validate_dalek_cfg(run(["cargo", "rustc", "--locked", "-p", "curve25519-dalek@4.1.3",
+                                        "--lib", "--target", TARGET, "--target-dir", build,
+                                        "--profile", profile, "--", "--print", "cfg"]))
     validate_context(ROOT, policy, metadata)
     validate_libz_server_builds(ROOT, policy)
     compiler = run(["rustc", "--version", "--verbose"])
