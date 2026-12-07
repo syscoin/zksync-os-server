@@ -11,7 +11,20 @@ use zksync_os_storage_api::{ReadStateHistory, ReplayRecord};
 use zksync_os_types::{ProtocolSemanticVersion, ProvingVersion, PubdataMode};
 
 pub mod tree;
-mod v32;
+// Each OS revision owns its storage, metadata and proof types. Compile the same replay adapter
+// against each revision so historical replay and the new guest keep their own type identity.
+mod v32 {
+    use zk_ee_0_4_0 as os_types;
+    use zk_os_basic_system_0_4_0 as os_system;
+    use zk_os_forward_system_0_4_0 as os_forward;
+    include!("batch_run.rs");
+}
+mod v33 {
+    use zk_ee_0_5_6 as os_types;
+    use zk_os_basic_system_0_5_6 as os_system;
+    use zk_os_forward_system_0_5_6 as os_forward;
+    include!("batch_run.rs");
+}
 
 /// Per-block input to [`generate_batch_run`].
 #[derive(Debug, Clone, Copy)]
@@ -105,7 +118,7 @@ impl NativeBatchRunOutput {
 
         // Reconstruct the batch public input exactly as `verify_fri_proof_v8` will and compare
         // it with the value the batch program computed; catches batch-output layout drift.
-        let chain_config_hash = v32::chain_config_hash(chain_id)?;
+        let chain_config_hash = v32_chain_config_hash(chain_id)?;
         let reconstructed_public_input_hash = keccak256(
             [
                 self.previous_state_commitment.0,
@@ -133,9 +146,16 @@ pub fn v32_chain_config(
     v32::chain_config(chain_id)
 }
 
+/// Direct v33 commits to full pubdata, the L2 chain ID, and the guest's per-transaction gas cap.
+pub fn v33_chain_config(
+    chain_id: u64,
+) -> anyhow::Result<zk_ee_0_5_6::system::metadata::chain_config::ChainConfig> {
+    v33::chain_config(chain_id)
+}
+
 /// keccak256 commitment of [`v32_chain_config`], as committed to in the v32 batch public input.
 pub fn v32_chain_config_hash(chain_id: u64) -> anyhow::Result<B256> {
-    v32::chain_config_hash(chain_id)
+    Ok(B256::from(v32_chain_config(chain_id)?.hash()))
 }
 
 pub fn generate_batch_run<ReadState: ReadStateHistory>(
@@ -147,12 +167,54 @@ pub fn generate_batch_run<ReadState: ReadStateHistory>(
 ) -> anyhow::Result<NativeBatchRunOutput> {
     match proving_version {
         ProvingVersion::V8 => {
-            v32::generate_batch_run(blocks, read_state, merkle_tree, pubdata_mode)
+            let scheme = (pubdata_mode.da_commitment_scheme() as u8)
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("unsupported v32 DA scheme for {pubdata_mode:?}"))?;
+            v32::generate_batch_run(blocks, read_state, merkle_tree, scheme)
         }
         ProvingVersion::V6 | ProvingVersion::V7 => {
             anyhow::bail!("native batch proving is unsupported for {proving_version:?}")
         }
     }
+}
+
+/// Generates the v33 input from the pinned 0.5 OS with full pubdata and the NEVM DA scheme.
+pub fn generate_syscoin_poda_batch_run<ReadState: ReadStateHistory>(
+    blocks: &[NativeBatchBlock<'_>],
+    read_state: &ReadState,
+    merkle_tree: MerkleTree<RocksDBWrapper>,
+) -> anyhow::Result<NativeBatchRunOutput> {
+    use zk_ee_0_5_6::common_structs::da_commitment_scheme::DACommitmentScheme;
+    use zksync_os_types::ExecutionVersion;
+
+    let first = blocks
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("a direct batch needs at least one block"))?
+        .replay_record;
+    anyhow::ensure!(
+        first.protocol_version.major == 0 && first.protocol_version.minor == 33,
+        "direct PoDA requires protocol v33, got {}",
+        first.protocol_version
+    );
+    for (offset, block) in blocks.iter().enumerate() {
+        let record = block.replay_record;
+        let context = &record.block_context;
+        anyhow::ensure!(
+            record.protocol_version == first.protocol_version
+                && context.execution_version == ExecutionVersion::V8 as u32
+                && context.chain_id == first.block_context.chain_id
+                && first.block_context.block_number.checked_add(offset as u64)
+                    == Some(context.block_number),
+            "inconsistent v33 batch replay at block {}",
+            context.block_number
+        );
+    }
+    v33::generate_batch_run(
+        blocks,
+        read_state,
+        merkle_tree,
+        DACommitmentScheme::SyscoinPoDA,
+    )
 }
 
 #[cfg(test)]

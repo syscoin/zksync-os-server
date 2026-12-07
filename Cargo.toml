@@ -179,6 +179,14 @@ zk_os_forward_system_0_4_0 = { package = "forward_system", git = "https://github
 ], default-features = false }
 zk_ee_0_4_0 = { package = "zk_ee", git = "https://github.com/matter-labs/zksync-os.git", tag = "v0.4.0" }
 zk_os_basic_system_0_4_0 = { package = "basic_system", git = "https://github.com/matter-labs/zksync-os.git", tag = "v0.4.0" }
+
+# Direct v33 block execution and simulation on the same OS source as the guest.
+zk_os_forward_system_0_5_6 = { package = "forward_system", git = "https://github.com/syscoin/zksync-os", rev = "ceba2343ee4af229bc91ae2f4511184c94b2629c", features = [
+    "production",
+    "no_print",
+], default-features = false }
+zk_ee_0_5_6 = { package = "zk_ee", git = "https://github.com/syscoin/zksync-os", rev = "ceba2343ee4af229bc91ae2f4511184c94b2629c" }
+zk_os_basic_system_0_5_6 = { package = "basic_system", git = "https://github.com/syscoin/zksync-os", rev = "ceba2343ee4af229bc91ae2f4511184c94b2629c" }
 # Airbender crates for verifying V8 FRI proofs submitted by external provers. The tag must match
 # the version the V8 VK was generated with (see `V8_VK_HASH` provenance in lib/types);
 # v0.6.0-rc.1 = 3f8f8e54, the `dev` merge of matter-labs/zksync-airbender#340 (combined

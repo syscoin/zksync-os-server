@@ -517,6 +517,51 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[ignore = "set ZKSYS_V33_GENESIS to the v33.2 Era contracts genesis JSON"]
+    async fn v33_poda_uses_the_guest_chain_and_settlement_inputs() {
+        let path = PathBuf::from(std::env::var_os("ZKSYS_V33_GENESIS").expect("ZKSYS_V33_GENESIS"));
+        let bytes = std::fs::read(&path).unwrap();
+        // The upstream genesis-generator's execution-version field uses its own numbering.
+        // Pin its actual contracts and slots so a v32 fixture cannot satisfy this check.
+        assert_eq!(
+            B256::from_slice(&Blake2s256::digest(&bytes)),
+            alloy::primitives::b256!(
+                "db91b46c1c6a6a69a9f8b5657c86ef2740e6cba1133858586b5234a7f831b0d5"
+            ),
+        );
+        let protocol = ProtocolSemanticVersion::new(0, 33, 2);
+        let genesis = build_genesis(&FileGenesisInputSource::new(path), CHAIN_ID, &protocol)
+            .await
+            .unwrap();
+        let state = MemoryStateHistory::from_genesis_state(&genesis);
+        let dir = tempfile::tempdir().unwrap();
+        let tree = genesis_tree(&genesis, dir.path());
+        let block = empty_tree_block(&tree, protocol);
+        let run = zksync_os_native_pig::generate_syscoin_poda_batch_run(
+            &[NativeBatchBlock {
+                replay_record: &block.record,
+                tree_data: &block.tree,
+            }],
+            &state,
+            tree,
+        )
+        .unwrap();
+
+        assert_eq!((run.chain_id, run.sl_chain_id), (CHAIN_ID, SL_CHAIN_ID));
+        assert!(!run.prover_input.is_empty());
+        assert!(run.pubdata.starts_with(&[3, 0]));
+        let mut framed = Vec::with_capacity(31 + run.pubdata.len());
+        framed.extend_from_slice(&(run.pubdata.len() as u64).to_be_bytes());
+        framed.resize(31, 0);
+        framed.extend_from_slice(&run.pubdata);
+        let ids: Vec<u8> = framed
+            .chunks(2 * 1024 * 1024)
+            .flat_map(|chunk| Blake2s256::digest(chunk).to_vec())
+            .collect();
+        assert_eq!(run.da_commitment, keccak256(ids));
+    }
+
     /// Utility (not a real test): runs the V8 native batch PIG for the simplest possible batch
     /// (a single empty block at protocol v32.0) and dumps the resulting prover input in the
     /// formats the `zksync-airbender` CLI understands, so it can be proven/verified on CPU
@@ -695,7 +740,7 @@ mod tests {
                 gas_limit: 100_000_000,
                 pubdata_limit: 100_000_000,
                 mix_hash: U256::ZERO,
-                execution_version: ExecutionVersion::V7 as u32,
+                execution_version: ExecutionVersion::try_from(&protocol_version).unwrap() as u32,
                 blob_fee: U256::ONE,
             },
             // A fresh chain establishes the settlement-layer chain id in its first block
