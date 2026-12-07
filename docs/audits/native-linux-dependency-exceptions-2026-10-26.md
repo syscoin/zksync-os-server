@@ -606,8 +606,11 @@ curve25519-dalek 4.1.3. On the pinned nightly compiler, that version can select
 the affected AVX-512 scalar multiplication on CPUs with IFMA and VL. Both
 parents require version 4. RustSec identifies 5.1.0 as the first fixed release.
 
-Linux x86-64 builds now explicitly select the serial backend. The server build
-checks that the selection reaches the target. Each native audit compiles the
+Linux x86-64 builds now explicitly select the serial backend. On this target, Cargo drops the optional
+curve25519-dalek-derive 0.1.1 dependency when the serial cfg is present. It
+was the only package and edge removed by the backend change. All other features
+and edges match the post-serde_json graph. The server build checks that the
+selection reaches the target. Each native audit compiles the
 locked dependency under the dev, release and maxperf profiles and checks the
 effective backend. The exception binds the crate checksum, advisory text and
 reviewed Linux source and dependency graph. Already distributed binaries require
