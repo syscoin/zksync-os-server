@@ -47,7 +47,7 @@
     },
     "RUSTSEC-2026-0387": {
       "package": "crypto-bigint",
-      "sha256": "7c9f3f944105638e613e83e97690035198e453d701e56506ee911e1fbfcb46f3",
+      "sha256": "f2e83c7dadee96380588d1d862c06326f2be2c862f5aefb4491dbe16a1697fac",
       "rationale": "Pinned 0.5.5 uses older widened subtraction; reviewed curve arithmetic avoids the reported generic routines, and the remaining bigint remainder path operates on public recovery inputs."
     }
   }

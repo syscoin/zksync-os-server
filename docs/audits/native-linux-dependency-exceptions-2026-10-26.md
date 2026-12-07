@@ -588,3 +588,13 @@ package versions, Git revisions, dependency edges and resolved features match
 the previous review. This change adds no advisory exceptions.
 
 [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html) · [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)
+
+The current RustSec database also contains a December 4 wording change to the
+existing crypto-bigint advisory. RustSec still identifies 0.7.6 as the first fix.
+It now recommends 0.7.9 or later because 0.7.6 through 0.7.8 were yanked for
+an unrelated breaking change. I compared both records and their TOML metadata.
+The affected ranges and described operations match the previous review, as do
+the resolved 0.5.5 callers and features. The existing scoped disposition now
+pins the updated advisory text.
+
+[RustSec wording change](https://github.com/RustSec/advisory-db/commit/8dd68b7c17215d78c6e099d5b13e1443128276df)
