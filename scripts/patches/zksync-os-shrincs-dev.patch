@@ -2336,10 +2336,10 @@ index 0000000..3c19b66
 +        yield tree, root
 diff --git a/scripts/development/private-payment-node.py b/scripts/development/private-payment-node.py
 new file mode 100644
-index 0000000..499de98
+index 0000000..4cd3977
 --- /dev/null
 +++ b/scripts/development/private-payment-node.py
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,520 @@
 +#!/usr/bin/env python3
 +"""Serve one private 31337 payment ledger on numeric loopback (Python 3.11+, POSIX).
 +
@@ -2801,9 +2801,10 @@ index 0000000..499de98
 +            destination = Path.cwd() / destination.name
 +    else:
 +        require(args.auth_key is not None, "serve mode requires a pairing key")
-+        with args.auth_key.open("rb") as f:
-+            require(os.fstat(f.fileno()).st_mode & 0o077 == 0, "pairing key must be private to the operator")
-+            encoded = f.read(67)
++        key_path = args.auth_key.absolute()
++        with checked_directory(key_path.parent, private=False), retained(
++                key_path.name, allowed_modes=(0o400, 0o600)) as key_file:
++            encoded = key_file.read(67)
 +        require(re.fullmatch(b"[0-9a-f]{64}\n?", encoded), "invalid pairing key")
 +        auth = bytes.fromhex(encoded.decode())
 +    genesis = profile(args)
@@ -2929,10 +2930,10 @@ index 0000000..9f3475a
 +    unittest.main()
 diff --git a/scripts/development/test-private-payment-node.py b/scripts/development/test-private-payment-node.py
 new file mode 100644
-index 0000000..d21fcdb
+index 0000000..9e9d051
 --- /dev/null
 +++ b/scripts/development/test-private-payment-node.py
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,199 @@
 +#!/usr/bin/env python3
 +"""Node restart and receipt checks using the signed fixtures of the private OS profile."""
 +import argparse
@@ -3039,6 +3040,25 @@ index 0000000..d21fcdb
 +                "--auth-key", str(pairing), "--genesis", str(genesis_file), "--datadir", str(path / "data")]
 +        if success:
 +            reject_unsafe_storage(args, path)
++            alias = path / "pairing-alias"
++            key_args = [str(alias) if v == str(pairing) else v for v in args]
++            alias.symlink_to(pairing)
++            refused = subprocess.run(key_args, capture_output=True, timeout=10)
++            assert refused.returncode != 0
++            alias.unlink()
++            os.link(pairing, alias)
++            startup_fails(key_args, "unsafe retained")
++            alias.unlink()
++            os.mkfifo(alias, 0o600)
++            startup_fails(key_args, "unsafe retained")
++            alias.unlink()
++            pairing.chmod(0o640)
++            startup_fails(args, "unsafe retained")
++            pairing.chmod(0o400)
++            if sys.platform == "darwin":
++                subprocess.run(["chmod", "+a", "everyone allow read", str(pairing)], check=True)
++                startup_fails(args, "extended ACL grant")
++                subprocess.run(["chmod", "-N", str(pairing)], check=True)
 +        with running(args) as url:
 +            startup_fails(args, "BlockingIOError")
 +            tip = rpc(url, key, "getPrivatePaymentProfile", {})
@@ -3114,7 +3134,7 @@ index 0000000..d21fcdb
 +    exercise(args.native, args.guest, "1028897001028897", False)
 +    print("Native payment, reverted action and durable replay passed.")
 diff --git a/scripts/security/dependency-review.json b/scripts/security/dependency-review.json
-index 5f96514..b1088f6 100644
+index 5f96514..a7393cc 100644
 --- a/scripts/security/dependency-review.json
 +++ b/scripts/security/dependency-review.json
 @@ -6,15 +6,16 @@
@@ -3133,7 +3153,7 @@ index 5f96514..b1088f6 100644
 -      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
 -      "graph_sha256": "bb9dcd948be2e782fe969bdda334c0429b01c4f8d597fca9f257985b912c98da",
 +      "lock_sha256": "787ddb79875451b6f3bcbc47bd561701f0e4f5c4383e4a65c47fb518f1c805f7",
-+      "source_sha256": "319cdf15ebc6890c0342df463e915c35453be950d27703506d374af78482fd48",
++      "source_sha256": "8cc084bdd0fdac62f37829f1a826841d37b00885c8f9d7d071023290b29d4394",
 +      "graph_sha256": "db7625ae5052909bd0b6cc7f7b820848e1c141bb01827192a8b6ba5ed88090b7",
        "packages": {
          "crypto-bigint": {
@@ -3155,7 +3175,7 @@ index 5f96514..b1088f6 100644
 -      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
 -      "graph_sha256": "0f9bb52f8a2ff9e5299dde4c6bb908133926441679e726b02f25715e4e5b8c17",
 +      "lock_sha256": "c843c4b5ebdfebae74c505f212acd883c45529b813ec437bd87760bcf8f86c22",
-+      "source_sha256": "319cdf15ebc6890c0342df463e915c35453be950d27703506d374af78482fd48",
++      "source_sha256": "8cc084bdd0fdac62f37829f1a826841d37b00885c8f9d7d071023290b29d4394",
 +      "graph_sha256": "05f3932221a546d79d51f74d1ccd3379c42048948cfee70223a80ae0a92f96ff",
        "packages": {
          "crypto-bigint": {

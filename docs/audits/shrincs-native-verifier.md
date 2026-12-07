@@ -83,6 +83,11 @@ startup and checks the resulting roots before accepting another payment.
 regression test inputs. Pali uses an encrypted account backup, pairs with the
 operator, and retrieves receipts after a restart.
 
+The node accepts an operator-owned, single-link regular pairing-key file with
+mode 0400 or 0600. It checks the opened file descriptor and rejects macOS ACL
+grants. The regression suite covers symlinks, hard links, FIFOs, broad mode
+bits, and a real macOS extended read grant.
+
 A stopped node can also export prover input for a specific committed wallet
 payment. Supply the same genesis, guest, native executable and data directory
 as the running service, plus `--export-witness-height HEIGHT` and
