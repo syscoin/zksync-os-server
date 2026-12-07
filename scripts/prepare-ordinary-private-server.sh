@@ -14,7 +14,7 @@ git -C "$destination" apply --index "$scripts/patches/zksync-os-server-ordinary-
 cp "$scripts/patches/zksync-os-ordinary-local-frame.patch" "$destination/scripts/patches/"
 git -C "$destination" add -- scripts/patches/zksync-os-ordinary-local-frame.patch
 actual=$(git -C "$destination" write-tree)
-if [[ "$actual" != 76b7edc73657dd85afe10ea73ff3fbc6bcdcca16 ]]; then
+if [[ "$actual" != 719909e96b90d0c60a6a7cc4ce6cdae3c10e1900 ]]; then
   echo "Unexpected ordinary private server tree $actual" >&2
   exit 1
 fi

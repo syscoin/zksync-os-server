@@ -266,14 +266,15 @@ index 53373643..c6610173 100644
      Ok(())
  }
 diff --git a/lib/rpc/src/config.rs b/lib/rpc/src/config.rs
-index 594f5578..f8c7fad4 100644
+index 594f5578..2ca05396 100644
 --- a/lib/rpc/src/config.rs
 +++ b/lib/rpc/src/config.rs
-@@ -172,6 +172,7 @@ pub struct RpcConfig {
+@@ -172,6 +172,8 @@ pub struct RpcConfig {
      // SYSCOIN: exact L2 transaction hashes to reject, used for known
      // REVM-divergent transactions without permanently blacklisting signers.
      pub l2_tx_blacklist: HashSet<B256>,
 +    pub local_private_payments_genesis: Option<B256>,
++    pub ordinary_fixture_max_blocks: Option<u64>,
  
      /// Default timeout for `eth_sendRawTransactionSync`
      pub send_raw_transaction_sync_timeout: Duration,
@@ -330,7 +331,7 @@ index f43ed275..2a724eff 100644
      MissingCanonicalBlockHash(u64),
  
 diff --git a/lib/rpc/src/lib.rs b/lib/rpc/src/lib.rs
-index 9209bdd0..30bdef0e 100644
+index 9209bdd0..ca3e583f 100644
 --- a/lib/rpc/src/lib.rs
 +++ b/lib/rpc/src/lib.rs
 @@ -16,6 +16,7 @@ mod eth_pubsub_impl;
@@ -356,12 +357,12 @@ index 9209bdd0..30bdef0e 100644
 +            "2888ad5ded852452e9764dc733300c97e66c6c5cd7d101c4e3fc8c225f5d945a"
 +        );
 +        private_payments::checked_genesis(&storage, genesis)?;
-+        private_payments::register(&mut rpc, storage.clone(), genesis, guest)?;
++        private_payments::register(&mut rpc, storage.clone(), genesis, guest, || true)?;
 +    }
      // SYSCOIN: All optional policy VM workers and heavy RPC handlers share this budget.
      let blocking_rpcs_semaphore = Arc::new(Semaphore::new(
          config.max_concurrent_blocking_rpcs.max(1) as usize,
-@@ -304,3 +318,69 @@ pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
+@@ -304,3 +318,83 @@ pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
  
      Ok(())
  }
@@ -384,6 +385,19 @@ index 9209bdd0..30bdef0e 100644
 +        "expected loopback"
 +    );
 +    private_payments::checked_genesis(&storage, genesis)?;
++    let fixture_limit = config.ordinary_fixture_max_blocks;
++    let capacity_pool = pool.clone();
++    let capacity_storage = storage.clone();
++    let has_capacity = move || {
++        fixture_limit.is_none_or(|max| {
++            let pending = capacity_pool.pool_size().total as u64;
++            capacity_storage
++                .replay_storage()
++                .latest_record()
++                .saturating_add(pending)
++                < max
++        })
++    };
 +    let (_, ctx) = watch::channel(None);
 +    let (_, active) = watch::channel(TransactionAcceptanceState::Accepting);
 +    let handler = EthCallHandler::new(config.clone(), storage.clone(), 31337, ctx.clone(), None);
@@ -428,15 +442,16 @@ index 9209bdd0..30bdef0e 100644
 +        alloy::primitives::b256!(
 +            "2888ad5ded852452e9764dc733300c97e66c6c5cd7d101c4e3fc8c225f5d945a"
 +        ),
++        has_capacity,
 +    )?;
 +    Ok(module)
 +}
 diff --git a/lib/rpc/src/private_payments.rs b/lib/rpc/src/private_payments.rs
 new file mode 100644
-index 00000000..8403b35a
+index 00000000..1846c625
 --- /dev/null
 +++ b/lib/rpc/src/private_payments.rs
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,127 @@
 +use crate::ReadRpcStorage;
 +use alloy::eips::Typed2718;
 +use alloy::primitives::{Address, B256, U256, b256};
@@ -447,6 +462,9 @@ index 00000000..8403b35a
 +const PROFILE_KEY: B256 = b256!("0180a66fbcaa3faa511a69877c038bc5a705dafcb0dc608c9d5bbc26a10821c9");
 +const PROFILE_VALUE: B256 =
 +    b256!("758b3df79f0fdb1b63c5f8c924843ff083a27571457689eea1633e4e2d93f9f3");
++pub(crate) fn tx_gas_limit(block_limit: u64) -> u64 {
++    block_limit.min(zk_ee::system::metadata::chain_config::DEFAULT_MAX_TX_GAS_LIMIT)
++}
 +fn rpc_error(error: impl std::fmt::Display) -> ErrorObjectOwned {
 +    ErrorObjectOwned::owned(-32000, error.to_string(), None::<()>)
 +}
@@ -496,6 +514,7 @@ index 00000000..8403b35a
 +    storage: impl ReadRpcStorage,
 +    genesis: B256,
 +    program: B256,
++    has_capacity: impl Fn() -> bool + Send + Sync + Clone + 'static,
 +) -> anyhow::Result<()> {
 +    let s = storage.clone();
 +    module.register_blocking_method("zks_getPrivatePaymentProfile",move |params,_,_|->Result<Value,ErrorObjectOwned>{
@@ -521,7 +540,8 @@ index 00000000..8403b35a
 +                .ok_or_else(|| rpc_error("missing sealed fee context"))?;
 +            let gas = gas.to::<u64>();
 +            let len = length.to::<u64>();
-+            let ok = gas <= ctx.gas_limit
++            let ok = has_capacity()
++                && gas <= tx_gas_limit(ctx.gas_limit)
 +                && zk_os_api::helpers::validate_local_call_budget(
 +                    gas,
 +                    fee,
@@ -559,23 +579,54 @@ index 00000000..8403b35a
 +    })?;
 +    Ok(())
 +}
+diff --git a/lib/rpc/src/result.rs b/lib/rpc/src/result.rs
+index 26b1c0ec..63024f00 100644
+--- a/lib/rpc/src/result.rs
++++ b/lib/rpc/src/result.rs
+@@ -148,7 +148,8 @@ impl<Ok> ToRpcResult<Ok, EthSendRawTransactionError> for Result<Ok, EthSendRawTr
+             | EthSendRawTransactionError::BlacklistedTransaction
+             | EthSendRawTransactionError::EdgeDaAdmissionCheckFailed(_)
+             | EthSendRawTransactionError::PoolError(_) => invalid_params_rpc_err(err.to_string()),
+-            EthSendRawTransactionError::NotAcceptingTransactions(_) => {
++            EthSendRawTransactionError::NotAcceptingTransactions(_)
++            | EthSendRawTransactionError::PrivateFixtureCapacity => {
+                 internal_rpc_err(err.to_string())
+             }
+             EthSendRawTransactionError::GasRateLimited { ref retry_after } => {
 diff --git a/lib/rpc/src/simulate_runtime_tests.rs b/lib/rpc/src/simulate_runtime_tests.rs
-index 232d8714..9e720413 100644
+index 232d8714..8dbb6c7d 100644
 --- a/lib/rpc/src/simulate_runtime_tests.rs
 +++ b/lib/rpc/src/simulate_runtime_tests.rs
-@@ -92,6 +92,7 @@ fn context() -> BlockContext {
+@@ -92,6 +92,8 @@ fn context() -> BlockContext {
  fn config() -> crate::config::RpcConfig {
      crate::config::RpcConfig {
          address: "127.0.0.1:0".into(),
 +        local_private_payments_genesis: None,
++        ordinary_fixture_max_blocks: None,
          eth_call_gas: 30_000_000,
          block_timestamp_offset_seconds: 0,
          js_tracer_timeout: Duration::from_secs(1),
 diff --git a/lib/rpc/src/tx_handler.rs b/lib/rpc/src/tx_handler.rs
-index c4add2d7..fbdf8e66 100644
+index c4add2d7..10e1efcd 100644
 --- a/lib/rpc/src/tx_handler.rs
 +++ b/lib/rpc/src/tx_handler.rs
-@@ -224,11 +224,81 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
+@@ -169,6 +169,7 @@ pub struct TxHandler<RpcStorage, Mempool> {
+     mempool: Mempool,
+     acceptance_state: watch::Receiver<TransactionAcceptanceState>,
+     tx_forwarder: Option<TxForwarder>,
++    fixture_insertion: tokio::sync::Mutex<()>,
+     edge_da_checks: Arc<EdgeDaChecks>,
+     edge_da_client: OnceCell<Arc<SyscoinClient>>,
+     /// Optional policy client. When set, each incoming tx is simulated
+@@ -204,6 +205,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
+             mempool,
+             acceptance_state,
+             tx_forwarder,
++            fixture_insertion: Default::default(),
+             edge_da_checks: Arc::default(),
+             edge_da_client: OnceCell::new(),
+             policy_client,
+@@ -224,11 +226,101 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
              ));
          }
  
@@ -584,6 +635,25 @@ index c4add2d7..fbdf8e66 100644
 -        let l2_tx: L2Transaction = transaction
 -            .try_into_recovered()
 -            .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?;
++        // Sample pending before height: the fixture publishes the WAL record before
++        // removing the sealed transaction. Concurrent sealing can only overcount.
++        let _fixture_guard = if let Some(max) = self.config.ordinary_fixture_max_blocks {
++            let guard = self.fixture_insertion.lock().await;
++            let pending = self.mempool.pool_size().total as u64;
++            if self
++                .storage
++                .replay_storage()
++                .latest_record()
++                .saturating_add(pending)
++                >= max
++            {
++                return Err(EthSendRawTransactionError::PrivateFixtureCapacity);
++            }
++            Some(guard)
++        } else {
++            None
++        };
++
 +        let l2_tx = if tx_bytes.first() == Some(&6) {
 +            if self.chain_id != 31337
 +                || self.config.local_private_payments_genesis.is_none()
@@ -627,7 +697,8 @@ index c4add2d7..fbdf8e66 100644
 +                    let verified = zk_os_api::dev_frame::VerifiedLocalCall::parse(&raw, 31337)
 +                        .map_err(|_| anyhow::anyhow!("invalid private payment signature"))?;
 +                    anyhow::ensure!(
-+                        verified.claim().max_gas <= ctx.gas_limit,
++                        verified.claim().max_gas
++                            <= crate::private_payments::tx_gas_limit(ctx.gas_limit),
 +                        "private call exceeds the block gas limit"
 +                    );
 +                    verified
@@ -662,6 +733,25 @@ index c4add2d7..fbdf8e66 100644
          let hash = *l2_tx.hash();
          if self.config.l2_tx_blacklist.contains(&hash) {
              return Err(EthSendRawTransactionError::BlacklistedTransaction);
+@@ -710,6 +802,8 @@ pub enum EthSendRawTransactionError {
+     /// When the node is not accepting new transactions
+     #[error("{}", .0.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("; "))]
+     NotAcceptingTransactions(Vec<NotAcceptingReason>),
++    #[error("ordinary fixture block capacity exhausted or reserved by pending transactions")]
++    PrivateFixtureCapacity,
+     /// Errors related to the transaction pool
+     #[error(transparent)]
+     PoolError(#[from] PoolError),
+@@ -748,7 +842,8 @@ impl From<&EthSendRawTransactionError> for TxRejectionReason {
+         match err {
+             EthSendRawTransactionError::FailedToDecodeSignedTransaction => Self::DecodeFailed,
+             EthSendRawTransactionError::InvalidTransactionSignature => Self::InvalidSignature,
+-            EthSendRawTransactionError::NotAcceptingTransactions(_) => Self::NotAccepting,
++            EthSendRawTransactionError::NotAcceptingTransactions(_)
++            | EthSendRawTransactionError::PrivateFixtureCapacity => Self::NotAccepting,
+             EthSendRawTransactionError::BlacklistedSigner => Self::BlacklistedSigner,
+             EthSendRawTransactionError::BlacklistedTransaction => Self::BlacklistedTransaction,
+             EthSendRawTransactionError::EdgeDaAdmissionCheckFailed(_)
 diff --git a/lib/sequencer/src/execution/execute_block_in_vm.rs b/lib/sequencer/src/execution/execute_block_in_vm.rs
 index afa8fa60..05719950 100644
 --- a/lib/sequencer/src/execution/execute_block_in_vm.rs
@@ -1285,10 +1375,10 @@ index a8192102..1afce115 100644
 +workspace = true
 diff --git a/node/bin/examples/ordinary_private_fixture.rs b/node/bin/examples/ordinary_private_fixture.rs
 new file mode 100644
-index 00000000..7ae73f34
+index 00000000..06c931d3
 --- /dev/null
 +++ b/node/bin/examples/ordinary_private_fixture.rs
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,410 @@
 +use alloy::{
 +    consensus::{Block, BlockBody, Sealed},
 +    primitives::{Address, B256, U256},
@@ -1531,6 +1621,24 @@ index 00000000..7ae73f34
 +    let dir = args.next().context("specify private fixture datadir")?;
 +    let listen: std::net::SocketAddr = args.next().context("specify loopback address")?.parse()?;
 +    ensure!(listen.ip().is_loopback(), "loopback required");
++    let max_blocks = std::env::var("ORDINARY_PRIVATE_FIXTURE_MAX_BLOCKS")
++        .ok()
++        .map(|v| v.parse::<u64>())
++        .transpose()?
++        .unwrap_or(MAX_FIXTURE_BLOCKS);
++    ensure!(
++        (1..=MAX_FIXTURE_BLOCKS).contains(&max_blocks),
++        "invalid fixture block limit"
++    );
++    let seal_ms = std::env::var("ORDINARY_PRIVATE_FIXTURE_SEAL_INTERVAL_MS")
++        .ok()
++        .map(|v| v.parse::<u64>())
++        .transpose()?
++        .unwrap_or(100);
++    ensure!(
++        (100..=10000).contains(&seal_ms),
++        "invalid fixture seal interval"
++    );
 +    let root = Path::new(&dir);
 +    std::fs::create_dir_all(root)?;
 +    let raw = alloy::hex::decode(include_str!("private_fixtures/birth.hex").trim())?;
@@ -1612,7 +1720,7 @@ index 00000000..7ae73f34
 +        }),
 +    };
 +    ensure!(
-+        replay.latest_record() <= MAX_FIXTURE_BLOCKS,
++        replay.latest_record() <= max_blocks,
 +        "fixture history limit exceeded"
 +    );
 +    let mut state = state;
@@ -1647,19 +1755,20 @@ index 00000000..7ae73f34
 +        zksync_os_server::config::RpcConfig::default().into();
 +    config.address = listen.to_string();
 +    config.local_private_payments_genesis = Some(expected);
++    config.ordinary_fixture_max_blocks = Some(max_blocks);
 +    let module =
 +        zksync_os_rpc::ordinary_private_fixture_rpc(config, storage.clone(), pool.clone())?;
 +    let http = ServerBuilder::default().build(listen).await?;
 +    println!("PRIVATE_FIXTURE {} {expected}", http.local_addr()?);
 +    let _server = http.start(module);
 +    loop {
-+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
++        tokio::time::sleep(std::time::Duration::from_millis(seal_ms)).await;
 +        let mut stream = pool.best_transactions_stream();
 +        let Some(Some(tx)) = futures::FutureExt::now_or_never(stream.next()) else {
 +            continue;
 +        };
 +        let height = replay.latest_record() + 1;
-+        if height > MAX_FIXTURE_BLOCKS {
++        if height > max_blocks {
 +            zksync_os_mempool::TransactionPool::remove_transactions(&pool, vec![*tx.hash()]);
 +            continue;
 +        }
@@ -1688,7 +1797,7 @@ index 00000000..67a9e23c
 @@ -0,0 +1 @@
 +06f90353827a698094bd301f571721aa55a8def87a64e46fccfedff015f9032cf902b50380940000000000000000000000000000000000000102c58307a1208080b902944815e8d7ade3a6b241ab806ac6a4ad713001ac81257b92a549dffa899e396d52000000000000000000000000000000000000000000000000000000000000000061616161616161616161616161616161bc6cca1f5fc158851a15be5b48787641f08b9c8c9a8991e562bc863903705ff6fe79d28a082eba79304bec0c17c81976110100caeaaa622bfc3846c011e0b7b367923e6637dbe844a67a88d631ba48fe7331847b77c0d61e95d1bd5a8acd5939ba194f7deb8ced810682ab08054f3ca41780f37b72dc67cc95d39d2ab6c22eb85523cf4acd36a5053ded8045645230e6bc2a2396b070d03a1ea71b1164ef8c3fc9bad95a9eddae5ffb2e17413c92378e8831d9f9572bb40b3b42e4393eb326f90e428a96ba3ce7f8f5b722839d0b582d55d18412e7f70dd0d69e50a0ef864615648a49299f734f2d9f51a20828244faa4edb81d1392556ab252f64d791035e77fd64638b29b8357ba4fe86648e4ff95027a33c3ebeb6eb9cf4411e37514edb149ca93b30e01c6e6739268f81cfcfa02cfcebff172cdf8886050a38c6101ee702a1fd47eebfd6b9f9863cdcf781d4aece67f39a5bf56dd9427e7841432a5a4ce3439f8e35ffb18a28d5bbad7400c8769503a69bc0845baeaf9833affb15c83286cb943251665980cba6fbcc95a5070ef0389bcc6c573bca874789f836a0b5d8115ab7557e0d4cb6df6336128b93b29f1deae7df32f2aaef27f95257aacaa5cbe4cabf28ca6f5f174f463e5840a8d835858974b64b5050d7470f37eb161ad99f42ac0bdb79bd7015ffdcf3c8ec28871d3aa950245dec6f35908d2ee508c3010140ee7ae75618b1cbef926bd2a3caccdc8b0a443769422505aa21d0df04f5eaf5a422e9b85cb29a4cb003fbaff32f0020e0b5b6f356661958ca21b249ce3482ff96624d76c4f84f010380c8830100008302cd3080b8407070707070707070707070707070707070707070707070707070707070707070f5f7dea857bc6093764dd2331cb557dfde5df4c0824ed069188cc99d72205605e20280941500000000000000000000000000000000000001c88301d4c08302cd308001c987038d7ea4c6800001c0
 diff --git a/node/bin/src/config/mod.rs b/node/bin/src/config/mod.rs
-index 6d8230b8..b8df6809 100644
+index 6d8230b8..3a578dd2 100644
 --- a/node/bin/src/config/mod.rs
 +++ b/node/bin/src/config/mod.rs
 @@ -1346,6 +1346,10 @@ pub struct RpcConfig {
@@ -1702,11 +1811,12 @@ index 6d8230b8..b8df6809 100644
      /// Default timeout for `eth_sendRawTransactionSync`
      #[config(default_t = 2 * TimeUnit::Seconds)]
      pub send_raw_transaction_sync_timeout: Duration,
-@@ -2735,6 +2739,7 @@ impl From<RpcConfig> for zksync_os_rpc::RpcConfig {
+@@ -2735,6 +2739,8 @@ impl From<RpcConfig> for zksync_os_rpc::RpcConfig {
              max_filter_terms: c.max_filter_terms,
              l2_signer_blacklist: c.l2_signer_blacklist,
              l2_tx_blacklist: c.l2_tx_blacklist,
 +            local_private_payments_genesis: c.local_private_payments_genesis,
++            ordinary_fixture_max_blocks: None,
              stale_filter_ttl: c.stale_filter_ttl,
              send_raw_transaction_sync_timeout: c.send_raw_transaction_sync_timeout,
              gas_price_scale_factor: c.gas_price_scale_factor,

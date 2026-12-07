@@ -1,0 +1,146 @@
+--- a/api/tests/dev_frame_block.rs
++++ b/api/tests/dev_frame_block.rs
+@@ -117,6 +117,8 @@
+         ],
+         vec![EncodedTx::Rlp(birth, owner), EncodedTx::Rlp(next, owner)],
+     ];
++    let mut history = [U256::ZERO; 256];
++    let mut last_after = None;
+     for (i, transactions) in queues.into_iter().enumerate() {
+         if i > 0 {
+             (tree, pre) =
+@@ -124,6 +126,7 @@
+                     .unwrap();
+         }
+         let context = BlockContext {
++            block_hashes: zk_ee::system::metadata::zk_metadata::BlockHashes(history),
+             block_number: i as u64 + 1,
+             timestamp: i as u64 + 2,
+             eip1559_basefee: U256::from(100_000),
+@@ -229,9 +232,8 @@
+             &mut NopTxValidator,
+         )
+         .unwrap();
+-        if let Some(dist) = std::env::var_os("ZKOS_ORDINARY_FRAME_GUEST") {
+-            use crypto::MiniDigest;
+-            use forward_system::run::{generate_proof_input, StorageCommitment};
++        if let Some(dist) = std::env::var_os("ZKOS_PRODUCTION_FRAME_GUEST") {
++            use forward_system::run::StorageCommitment;
+             use zk_ee::common_structs::{DACommitmentScheme, ProofData};
+             let parent = ProofData {
+                 state_root_view: StorageCommitment {
+@@ -245,46 +247,69 @@
+                 .zip(&out.tx_results)
+                 .filter_map(|(tx, res)| res.is_ok().then_some(tx))
+                 .collect();
+-            let (words, guest_forward, _) = generate_proof_input(
++            use forward_system::run::{
++                generate_batch_proof_input, test_impl::InMemoryBatchState, BatchBlockInput,
++            };
++            let batch = generate_batch_proof_input(
++                parent,
++                InMemoryBatchState {
++                    tree: tree.clone(),
++                    preimage_source: pre.clone(),
++                },
++                vec![BatchBlockInput {
++                    block_context: context,
++                    tx_source: TxListSource {
++                        transactions: accepted.into(),
++                    },
++                }],
++                DACommitmentScheme::BlobsZKsyncOS,
+                 config,
+-                context,
+-                parent,
+-                DACommitmentScheme::BlobsZKsyncOS,
+-                tree.clone(),
+-                pre.clone(),
+-                TxListSource {
+-                    transactions: accepted.into(),
+-                },
+-                NoFriProofSidecar,
+-                None,
+-                NoopTxCallback,
+             )
+             .unwrap();
+-            assert!(guest_forward.tx_results.iter().all(Result::is_ok));
+-            assert!(guest_forward
++            assert!(batch.block_outputs[0]
+                 .storage_writes
+                 .iter()
+                 .map(|w| (w.key, w.value))
+                 .eq(out.storage_writes.iter().map(|w| (w.key, w.value))));
+-            let mut expected = crypto::blake2s::Blake2s256::new();
+-            for write in &out.storage_writes {
+-                expected.update(write.key.as_slice());
+-                expected.update(write.value.as_slice());
++            let pi = &batch.batch_public_input;
++            if let Some(last) = last_after {
++                assert_eq!(pi.state_before, last);
+             }
+-            let output = zksync_os_runner::Runner::new(dist.into())
++            last_after = Some(pi.state_after);
++            let expected = pi.hash();
++            let expected_hex = [
++                "c922df3d80eb1518b4270160a93afe34fc763affb4b17a08ae07dd553c9a72ff",
++                "a8380cb774634dc48b8c8eab0797e64ea96baf4797b8b0d0f775fa0811d2c1c9",
++            ];
++            assert_eq!(hex::encode(expected), expected_hex[i]);
++            let folder =
++                std::path::PathBuf::from(std::env::var_os("ZKOS_BATCH_FIXTURE_OUTPUT").unwrap());
++            let words = &batch.prover_input;
++            let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
++            std::fs::write(folder.join(format!("batch-{}.u32le", i + 1)), bytes).unwrap();
++            let statement = format!(
++                "before={} after={} chain={} output={} pi={}",
++                hex::encode(pi.state_before.as_u8_ref()),
++                hex::encode(pi.state_after.as_u8_ref()),
++                hex::encode(pi.chain_config_hash.as_u8_ref()),
++                hex::encode(pi.batch_output.as_u8_ref()),
++                hex::encode(expected)
++            );
++            std::fs::write(folder.join(format!("batch-{}.txt", i + 1)), &statement).unwrap();
++            let result = zksync_os_runner::Runner::new(dist.into())
+                 .with_cycles(500_000_000)
+-                .run(&words);
+-            let bytes: Vec<u8> = output
++                .run(words);
++            let got: Vec<_> = result
+                 .output
+                 .into_iter()
+                 .flat_map(u32::to_le_bytes)
+                 .collect();
+-            assert_eq!(bytes, expected.finalize());
++            assert_eq!(got, expected);
+             eprintln!(
+-                "block {} guest diff {} cycles {:?}",
++                "batch {} {} cycles {:?}",
+                 i + 1,
+-                hex::encode(bytes),
+-                output.block_effective
++                statement,
++                result.block_effective
+             );
+         }
+         if i == 0 {
+@@ -295,6 +320,8 @@
+             ));
+             assert!(out.tx_results[0].is_ok(), "{:?}", out.tx_results[0]);
+         }
++        history.rotate_left(1);
++        history[255] = U256::from_be_bytes(out.header.hash().0);
+         let n = out.tx_results.len();
+         assert!(out.tx_results[n - 2].is_err());
+         let result = out.tx_results[n - 1].as_ref().unwrap();
+--- a/scripts/development/build-private-payment-guest.py
++++ b/scripts/development/build-private-payment-guest.py
+@@ -48,7 +48,7 @@
+            "SHRINCS_SOURCE_PATHS": json.dumps([str(snapshot), str(cargo_home), str(sysroot), str(target)])}
+     subprocess.run(
+         ["cargo", toolchain, "build", "--release", "--locked", "--offline", "--features",
+-         f"proving,for_tests,{feature}", "--bin", program],
++         f"proving,production,multiblock-batch,{feature}", "--bin", program],
+         cwd=snapshot / "zksync_os", env=env, check=True,
+     )
+ destination.mkdir(parents=True, exist_ok=True)
