@@ -6,8 +6,8 @@ if [[ $# != 2 ]]; then
 fi
 os=$(cd "$1" && pwd)
 base_tree=bc32b5ec4c331e075e60a79c8f18b9c15c32837c
-fixture=e43785b315c4d296396fb49df01d52f5cc43e669
-fixture_tree=9e8dfa1ab730887910f79b60f6dcae1a6930363d
+fixture=90a9dbe4ba5800d8a930d8eee138cc9d865255cf
+fixture_tree=39c463d877131bc6c9dd217737227b39c1f6e3f9
 case "$(git -C "$os" write-tree)" in
   "$base_tree"|"$fixture_tree") ;;
   *) echo "Unexpected ordinary OS tree" >&2; exit 1 ;;
@@ -21,9 +21,13 @@ fi
 git init --quiet "$out/os"
 git -C "$out/os" fetch --quiet --no-tags --depth=1 -- "$repository" "$fixture"
 git -C "$out/os" checkout --quiet --detach "$fixture"
+if [[ "$(git -C "$out/os" rev-parse 'HEAD^{tree}')" != "$fixture_tree" ]]; then
+  echo "Unexpected checked-out production fixture tree" >&2
+  exit 1
+fi
 cd "$out/os"
 export PYTHONDONTWRITEBYTECODE=1
-python3 scripts/development/build-private-payment-guest.py --ordinary-block "$out/guest"
+python3 scripts/development/build-private-payment-guest.py --ordinary-block --production-output "$out/guest"
 python3 - "$out/guest" <<'PY'
 from hashlib import sha256
 from pathlib import Path
