@@ -592,3 +592,9 @@ evm_interpreter. These are the same features and dependency edges the previous
 release wrapper built. The audited third-party package identities and libz-sys
 callers are unchanged. The native build checks the resolved commit, tracked
 checkout and seven execution-source file digests.
+
+RustSec subsequently changed the resolution text of RUSTSEC-2026-0387 to
+recommend crypto-bigint 0.7.9 because 0.7.6–0.7.8 were yanked for an unrelated
+breaking change. Its affected ranges, technical description and the reviewed
+0.5.5 call paths are unchanged. The reviewed advisory byte hash now covers
+this update. [RustSec revision](https://github.com/RustSec/advisory-db/commit/8dd68b7c17215d78c6e099d5b13e1443128276df)
