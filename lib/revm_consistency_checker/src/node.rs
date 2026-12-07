@@ -356,6 +356,7 @@ mod tests {
     #[test]
     fn service_replay_preserves_the_block_budget_and_the_next_users_gas_cap() {
         let mut evm = ZkContext::<EmptyDB>::default()
+            .with_db(CacheDB::new(EmptyDB::default()))
             .modify_cfg_chained(|cfg| cfg.spec = ZkSpecId::AtlasV4)
             .modify_block_chained(|block| block.gas_limit = 100_000_000)
             .build_zk();
