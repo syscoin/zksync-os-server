@@ -1,0 +1,2341 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 37ae707..e8f1f11 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3168,6 +3168,13 @@ dependencies = [
+  "unicode-xid",
+ ]
+ 
++[[package]]
++name = "dev-shrincs"
++version = "0.1.0"
++dependencies = [
++ "sha2 0.10.9",
++]
++
+ [[package]]
+ name = "digest"
+ version = "0.9.0"
+@@ -8121,11 +8128,13 @@ dependencies = [
+ name = "system_hooks"
+ version = "0.1.0"
+ dependencies = [
++ "dev-shrincs",
+  "arrayvec",
+  "cycle_marker",
+  "evm_interpreter",
+  "paste",
+  "ruint",
++ "sha2 0.10.9",
+  "strum_macros",
+  "zk_ee",
+ ]
+diff --git a/evm_interpreter/Cargo.toml b/evm_interpreter/Cargo.toml
+index 77f4cb5..bffb1fd 100644
+--- a/evm_interpreter/Cargo.toml
++++ b/evm_interpreter/Cargo.toml
+@@ -23,6 +23,7 @@ strum_macros = { workspace = true }
+ paste = { workspace = true }
+ 
+ [features]
++dev-shrincs-claim = []
+ slh_dsa_precompile = [] # SYSCOIN: fixed verifier enabled only by the production graph
+ eip-7645 = []
+ default = []
+diff --git a/evm_interpreter/src/precompile_addresses.rs b/evm_interpreter/src/precompile_addresses.rs
+index 39e107e..f66491b 100644
+--- a/evm_interpreter/src/precompile_addresses.rs
++++ b/evm_interpreter/src/precompile_addresses.rs
+@@ -12,6 +12,9 @@ pub const P256_VERIFY_PREHASH_HOOK_ADDRESS_LOW: u16 = 0x0100;
+ // SYSCOIN: fixed-parameter SLH-DSA-SHA2-128-24 verifier precompile.
+ pub const SLH_DSA_SHA2_128_24_VERIFY_HOOK_ADDRESS_LOW: u16 = 0x0101;
+ 
++#[cfg(feature = "dev-shrincs-claim")]
++pub const DEV_SHRINCS_CLAIM_ADDRESS_LOW: u16 = 0x0102;
++
+ pub const BLS12_G1ADD_ADDRESS_LOW: u16 = 0x0b;
+ pub const BLS12_G1MSM_ADDRESS_LOW: u16 = 0x0c;
+ pub const BLS12_G2ADD_ADDRESS_LOW: u16 = 0x0d;
+@@ -36,6 +39,8 @@ pub const PRECOMPILE_ADDRESSES_LOWS: &[u16] = &[
+     // SYSCOIN: Include 0x101 only in builds that compile the downstream verifier hook.
+     #[cfg(feature = "slh_dsa_precompile")]
+     SLH_DSA_SHA2_128_24_VERIFY_HOOK_ADDRESS_LOW,
++    #[cfg(feature = "dev-shrincs-claim")]
++    DEV_SHRINCS_CLAIM_ADDRESS_LOW,
+     BLS12_G1ADD_ADDRESS_LOW,
+     BLS12_G1MSM_ADDRESS_LOW,
+     BLS12_G2ADD_ADDRESS_LOW,
+diff --git a/forward_system/Cargo.toml b/forward_system/Cargo.toml
+index 7b704e9..3e90650 100644
+--- a/forward_system/Cargo.toml
++++ b/forward_system/Cargo.toml
+@@ -37,6 +37,7 @@ strum_macros = { workspace = true }
+ paste = { workspace = true }
+ 
+ [features]
++dev-shrincs-claim = ["system_hooks/dev-shrincs-claim"]
+ testing = ["zk_ee/testing", "evm_interpreter/testing", "basic_system/testing", "basic_bootloader/testing"]
+ default = ["testing"]
+ error_origins = ["zk_ee/error_origins"]
+diff --git a/proof_running_system/Cargo.toml b/proof_running_system/Cargo.toml
+index 0001dbe..1643fcd 100644
+--- a/proof_running_system/Cargo.toml
++++ b/proof_running_system/Cargo.toml
+@@ -29,6 +29,7 @@ hex = { workspace = true }
+ fastrand = "2.0.2"
+ 
+ [features]
++dev-shrincs-claim = ["system_hooks/dev-shrincs-claim","global-alloc"]
+ testing = ["zk_ee/testing", "evm_interpreter/testing", "basic_system/testing", "basic_bootloader/testing"]
+ default = ["testing"]
+ proving = ["crypto/proving", "basic_system/proving", "delegation"]
+diff --git a/supporting_crates/dev-shrincs/Cargo.toml b/supporting_crates/dev-shrincs/Cargo.toml
+new file mode 100644
+index 0000000..b1464bd
+--- /dev/null
++++ b/supporting_crates/dev-shrincs/Cargo.toml
+@@ -0,0 +1,12 @@
++[package]
++name = "dev-shrincs"
++version = "0.1.0"
++edition = "2021"
++license = "CC0-1.0"
++publish = false
++
++[dependencies]
++sha2 = { version = "0.10", default-features = false }
++
++[lints.rust]
++unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("blake3"))'] }
+diff --git a/supporting_crates/dev-shrincs/LICENSE b/supporting_crates/dev-shrincs/LICENSE
+new file mode 100644
+index 0000000..0e259d4
+--- /dev/null
++++ b/supporting_crates/dev-shrincs/LICENSE
+@@ -0,0 +1,121 @@
++Creative Commons Legal Code
++
++CC0 1.0 Universal
++
++    CREATIVE COMMONS CORPORATION IS NOT A LAW FIRM AND DOES NOT PROVIDE
++    LEGAL SERVICES. DISTRIBUTION OF THIS DOCUMENT DOES NOT CREATE AN
++    ATTORNEY-CLIENT RELATIONSHIP. CREATIVE COMMONS PROVIDES THIS
++    INFORMATION ON AN "AS-IS" BASIS. CREATIVE COMMONS MAKES NO WARRANTIES
++    REGARDING THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS
++    PROVIDED HEREUNDER, AND DISCLAIMS LIABILITY FOR DAMAGES RESULTING FROM
++    THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS PROVIDED
++    HEREUNDER.
++
++Statement of Purpose
++
++The laws of most jurisdictions throughout the world automatically confer
++exclusive Copyright and Related Rights (defined below) upon the creator
++and subsequent owner(s) (each and all, an "owner") of an original work of
++authorship and/or a database (each, a "Work").
++
++Certain owners wish to permanently relinquish those rights to a Work for
++the purpose of contributing to a commons of creative, cultural and
++scientific works ("Commons") that the public can reliably and without fear
++of later claims of infringement build upon, modify, incorporate in other
++works, reuse and redistribute as freely as possible in any form whatsoever
++and for any purposes, including without limitation commercial purposes.
++These owners may contribute to the Commons to promote the ideal of a free
++culture and the further production of creative, cultural and scientific
++works, or to gain reputation or greater distribution for their Work in
++part through the use and efforts of others.
++
++For these and/or other purposes and motivations, and without any
++expectation of additional consideration or compensation, the person
++associating CC0 with a Work (the "Affirmer"), to the extent that he or she
++is an owner of Copyright and Related Rights in the Work, voluntarily
++elects to apply CC0 to the Work and publicly distribute the Work under its
++terms, with knowledge of his or her Copyright and Related Rights in the
++Work and the meaning and intended legal effect of CC0 on those rights.
++
++1. Copyright and Related Rights. A Work made available under CC0 may be
++protected by copyright and related or neighboring rights ("Copyright and
++Related Rights"). Copyright and Related Rights include, but are not
++limited to, the following:
++
++  i. the right to reproduce, adapt, distribute, perform, display,
++     communicate, and translate a Work;
++ ii. moral rights retained by the original author(s) and/or performer(s);
++iii. publicity and privacy rights pertaining to a person's image or
++     likeness depicted in a Work;
++ iv. rights protecting against unfair competition in regards to a Work,
++     subject to the limitations in paragraph 4(a), below;
++  v. rights protecting the extraction, dissemination, use and reuse of data
++     in a Work;
++ vi. database rights (such as those arising under Directive 96/9/EC of the
++     European Parliament and of the Council of 11 March 1996 on the legal
++     protection of databases, and under any national implementation
++     thereof, including any amended or successor version of such
++     directive); and
++vii. other similar, equivalent or corresponding rights throughout the
++     world based on applicable law or treaty, and any national
++     implementations thereof.
++
++2. Waiver. To the greatest extent permitted by, but not in contravention
++of, applicable law, Affirmer hereby overtly, fully, permanently,
++irrevocably and unconditionally waives, abandons, and surrenders all of
++Affirmer's Copyright and Related Rights and associated claims and causes
++of action, whether now known or unknown (including existing as well as
++future claims and causes of action), in the Work (i) in all territories
++worldwide, (ii) for the maximum duration provided by applicable law or
++treaty (including future time extensions), (iii) in any current or future
++medium and for any number of copies, and (iv) for any purpose whatsoever,
++including without limitation commercial, advertising or promotional
++purposes (the "Waiver"). Affirmer makes the Waiver for the benefit of each
++member of the public at large and to the detriment of Affirmer's heirs and
++successors, fully intending that such Waiver shall not be subject to
++revocation, rescission, cancellation, termination, or any other legal or
++equitable action to disrupt the quiet enjoyment of the Work by the public
++as contemplated by Affirmer's express Statement of Purpose.
++
++3. Public License Fallback. Should any part of the Waiver for any reason
++be judged legally invalid or ineffective under applicable law, then the
++Waiver shall be preserved to the maximum extent permitted taking into
++account Affirmer's express Statement of Purpose. In addition, to the
++extent the Waiver is so judged Affirmer hereby grants to each affected
++person a royalty-free, non transferable, non sublicensable, non exclusive,
++irrevocable and unconditional license to exercise Affirmer's Copyright and
++Related Rights in the Work (i) in all territories worldwide, (ii) for the
++maximum duration provided by applicable law or treaty (including future
++time extensions), (iii) in any current or future medium and for any number
++of copies, and (iv) for any purpose whatsoever, including without
++limitation commercial, advertising or promotional purposes (the
++"License"). The License shall be deemed effective as of the date CC0 was
++applied by Affirmer to the Work. Should any part of the License for any
++reason be judged legally invalid or ineffective under applicable law, such
++partial invalidity or ineffectiveness shall not invalidate the remainder
++of the License, and in such case Affirmer hereby affirms that he or she
++will not (i) exercise any of his or her remaining Copyright and Related
++Rights in the Work or (ii) assert any associated claims and causes of
++action with respect to the Work, in either case contrary to Affirmer's
++express Statement of Purpose.
++
++4. Limitations and Disclaimers.
++
++ a. No trademark or patent rights held by Affirmer are waived, abandoned,
++    surrendered, licensed or otherwise affected by this document.
++ b. Affirmer offers the Work as-is and makes no representations or
++    warranties of any kind concerning the Work, express, implied,
++    statutory or otherwise, including without limitation warranties of
++    title, merchantability, fitness for a particular purpose, non
++    infringement, or the absence of latent or other defects, accuracy, or
++    the present or absence of errors, whether or not discoverable, all to
++    the greatest extent permissible under applicable law.
++ c. Affirmer disclaims responsibility for clearing rights of other persons
++    that may apply to the Work or any use thereof, including without
++    limitation any person's Copyright and Related Rights in the Work.
++    Further, Affirmer disclaims responsibility for obtaining any necessary
++    consents, permissions or other rights required for any use of the
++    Work.
++ d. Affirmer understands and acknowledges that Creative Commons is not a
++    party to this document and has no duty or obligation with respect to
++    this CC0 or use of the Work.
+diff --git a/supporting_crates/dev-shrincs/README.md b/supporting_crates/dev-shrincs/README.md
+new file mode 100644
+index 0000000..991c0fb
+--- /dev/null
++++ b/supporting_crates/dev-shrincs/README.md
+@@ -0,0 +1,7 @@
++# Development SHRINCS claim verifier
++
++This local copy comes from [AppliedPQC/shrincs-rs at 0ba917d9](https://github.com/AppliedPQC/shrincs-rs/tree/0ba917d9f0a9989d033d9fc2a31b97de9e1de35f). It carries the no_std/alloc changes and the eight zero bytes before the counter in H_grind from the corrected guest implementation, aligned with [draft 0dc3bf32](https://github.com/SHRINCS/shrincs-bip/tree/0dc3bf328c2e20527e726a8b09f76b4613740c7e). The feature only exposes the SHA-256 suite. The vendored sources are CC0.
++
++The opt-in dev-shrincs-claim feature registers the native development hook at 0x0102. Its input is a 32-byte public-key alias, a 32-byte already-resolved message, a 48-byte raw SHRINCS public key and one raw draft signature. The key alias must equal SHA256(raw_pk). The signature verifies the supplied 32 bytes with the empty draft context. Stateful and stateless signatures follow the draft discriminator and length checks. Success returns zero bytes. A malformed claim, mismatched alias or failed signature is a typed interface error and produces a failed EVM call.
++
++Account ownership must be established separately. The hook has no account, frame, transaction or rollover state and cannot resolve a zero-message sentinel. Its ordinary-call registration exists for development testing. EIP-8141 protocol addresses require dedicated claim-only dispatch. The local fixed price of 250,000 gas and 100,000,000 native units is a test setting. Production metering requires a worst-case guest bound. This reference uses the guest global allocator, enabled only through the opt-in proof-system feature.
+diff --git a/supporting_crates/dev-shrincs/src/adrs.rs b/supporting_crates/dev-shrincs/src/adrs.rs
+new file mode 100644
+index 0000000..4bbe6ff
+--- /dev/null
++++ b/supporting_crates/dev-shrincs/src/adrs.rs
+@@ -0,0 +1,111 @@
++//! The 22-byte address that makes every hash call a distinct function.
++//!
++//! One buffer, two readings. On the stateless path the leading nine bytes are
++//! a hypertree layer and tree address; on the stateful path they are a node
++//! height and index in the FXMSS tree. The `type` byte then gives meaning to
++//! the twelve-byte payload, and stateless and stateful type values are drawn
++//! from disjoint ranges so the two can never collide.
++//!
++//! The layout is exactly SLH-DSA's compressed address `ADRS_c` of FIPS 205
++//! Figure 18, which is what lets the stateless path reuse SLH-DSA unmodified.
++
++/// Stateless address types.
++pub const SL_WOTS_TW_HASH: u8 = 0;
++pub const SL_WOTS_TW_PK: u8 = 1;
++pub const SL_XMSS_TREE: u8 = 2;
++pub const SL_FORS_TREE: u8 = 3;
++pub const SL_FORS_ROOTS: u8 = 4;
++pub const SL_WOTS_TW_PRF: u8 = 5;
++pub const SL_FORS_PRF: u8 = 6;
++
++/// Stateful address types. Disjoint from the stateless values above.
++pub const SF_WOTS_C_HASH: u8 = 16;
++pub const SF_WOTS_C_PK: u8 = 17;
++pub const SF_FXMSS_TREE: u8 = 18;
++pub const SF_WOTS_C_PRF: u8 = 21;
++pub const SF_WOTS_C_GRIND: u8 = 22;
++
++pub const ADRS_SIZE: usize = 22;
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct Adrs(pub [u8; ADRS_SIZE]);
++
++impl Default for Adrs {
++    fn default() -> Self {
++        Adrs([0u8; ADRS_SIZE])
++    }
++}
++
++impl Adrs {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    pub fn as_bytes(&self) -> &[u8; ADRS_SIZE] {
++        &self.0
++    }
++
++    // --- leading nine bytes, stateless reading ---------------------------
++    pub fn set_layer(&mut self, layer: u8) -> &mut Self {
++        self.0[0] = layer;
++        self
++    }
++    pub fn set_tree_address(&mut self, tree: u64) -> &mut Self {
++        self.0[1..9].copy_from_slice(&tree.to_be_bytes());
++        self
++    }
++
++    // --- leading nine bytes, stateful reading ----------------------------
++    pub fn set_node_height(&mut self, height: u8) -> &mut Self {
++        self.0[0] = height;
++        self
++    }
++    pub fn node_height(&self) -> u8 {
++        self.0[0]
++    }
++    pub fn set_node_index(&mut self, index: u64) -> &mut Self {
++        self.0[1..9].copy_from_slice(&index.to_be_bytes());
++        self
++    }
++
++    // --- type and payload -------------------------------------------------
++    pub fn set_type(&mut self, ty: u8) -> &mut Self {
++        self.0[9] = ty;
++        self
++    }
++    /// Payload bytes 0..4, the keypair index on the stateless path.
++    pub fn set_payload0(&mut self, v: u32) -> &mut Self {
++        self.0[10..14].copy_from_slice(&v.to_be_bytes());
++        self
++    }
++    pub fn zero_payload0(&mut self) -> &mut Self {
++        self.0[10..14].fill(0);
++        self
++    }
++    /// The two structure bytes that bind an FXMSS tree shape into key derivation.
++    pub fn set_structure(&mut self, structure: [u8; 2]) -> &mut Self {
++        self.0[10..12].copy_from_slice(&structure);
++        self
++    }
++    pub fn structure(&self) -> [u8; 2] {
++        [self.0[10], self.0[11]]
++    }
++    /// Payload bytes 4..8: chain index, or tree height.
++    pub fn set_payload1(&mut self, v: u32) -> &mut Self {
++        self.0[14..18].copy_from_slice(&v.to_be_bytes());
++        self
++    }
++    /// Payload bytes 8..12: hash index, or tree index.
++    pub fn set_payload2(&mut self, v: u32) -> &mut Self {
++        self.0[18..22].copy_from_slice(&v.to_be_bytes());
++        self
++    }
++    pub fn zero_payload12(&mut self) -> &mut Self {
++        self.0[14..22].fill(0);
++        self
++    }
++    pub fn zero_payload(&mut self) -> &mut Self {
++        self.0[10..22].fill(0);
++        self
++    }
++}
+diff --git a/supporting_crates/dev-shrincs/src/fxmss.rs b/supporting_crates/dev-shrincs/src/fxmss.rs
+new file mode 100644
+index 0000000..cef8536
+--- /dev/null
++++ b/supporting_crates/dev-shrincs/src/fxmss.rs
+@@ -0,0 +1,197 @@
++//! The stateful tree: a Merkle tree whose shape the signer chooses and the
++//! verifier never learns.
++//!
++//! The root sits at the imaginary height 255, so a leaf at depth `d` has
++//! height `255 - d` and that depth travels in one signature byte. A verifier
++//! reads the byte, checks the authentication path is exactly `depth` siblings,
++//! and climbs; nothing in that walk consults the shape. The shape instead
++//! enters key derivation, through the two structure bytes that `PRF` sees.
++
++use alloc::vec::Vec;
++use crate::adrs::*;
++use crate::hash::{Hash, HashSuite};
++use crate::params::*;
++use crate::wots::{wots_c_pubkey_from_sig, wots_c_pubkey_gen, wots_c_sign};
++use crate::Structure;
++
++/// Shifting a `u64` by 64 or more is undefined in Rust but well defined in the
++/// specification's integer model, where the result is zero. FXMSS depths reach
++/// 255, so every index shift goes through here.
++#[inline]
++fn shr(x: u64, n: u32) -> u64 {
++    if n >= 64 {
++        0
++    } else {
++        x >> n
++    }
++}
++
++/// Is `leaf_index` representable at this depth?
++pub fn index_fits(leaf_index: u64, leaf_depth: u32) -> bool {
++    leaf_depth >= 64 || leaf_index < (1u64 << leaf_depth)
++}
++
++fn is_leaf(structure: [u8; 2], node_depth: u32, node_index: u64) -> bool {
++    let (shape, depth) = (structure[0], structure[1] as u32);
++    match shape {
++        FXMSS_SHAPE_UNBALANCED => node_index == 1 || node_depth == depth,
++        FXMSS_SHAPE_BALANCED => node_depth == depth,
++        _ => false,
++    }
++}
++
++pub(crate) fn fxmss_node<S: HashSuite>(
++    sk_seed: &[u8],
++    node_index: u64,
++    node_height: u8,
++    pk_seed: &[u8],
++    structure: [u8; 2],
++    adrs: &mut Adrs,
++) -> Hash {
++    let node_depth = (FXMSS_HEIGHT - node_height) as u32;
++    if is_leaf(structure, node_depth, node_index) {
++        adrs.set_node_height(node_height).set_node_index(node_index);
++        adrs.zero_payload0().set_structure(structure);
++        return wots_c_pubkey_gen::<S>(sk_seed, pk_seed, adrs);
++    }
++    // Children sit at 2i and 2i+1, so this needs i < 2^63. A node recurses
++    // only above the leaves: in a balanced tree, capped at depth 63, that is
++    // depth 62 or shallower, index below 2^62; an unbalanced tree only ever
++    // uses indexes 0 and 1. `Structure` cannot hold anything else.
++    debug_assert!(
++        node_index < 1 << 63,
++        "FXMSS child index of {node_index} overflows a u64"
++    );
++    let l = fxmss_node::<S>(
++        sk_seed,
++        2 * node_index,
++        node_height - 1,
++        pk_seed,
++        structure,
++        adrs,
++    );
++    let r = fxmss_node::<S>(
++        sk_seed,
++        2 * node_index + 1,
++        node_height - 1,
++        pk_seed,
++        structure,
++        adrs,
++    );
++    adrs.set_node_height(node_height).set_node_index(node_index);
++    adrs.set_type(SF_FXMSS_TREE).zero_payload();
++    S::h(pk_seed, adrs, &l, &r)
++}
++
++pub(crate) fn fxmss_sign<S: HashSuite>(
++    digest: &[u8],
++    sk_seed: &[u8],
++    leaf_index: u64,
++    leaf_height: u8,
++    pk_seed: &[u8],
++    structure: [u8; 2],
++) -> Option<Vec<u8>> {
++    let leaf_depth = (FXMSS_HEIGHT - leaf_height) as u32;
++    let mut adrs = Adrs::new();
++    adrs.set_node_height(leaf_height).set_node_index(leaf_index);
++    adrs.zero_payload0().set_structure(structure);
++    let mut sig = wots_c_sign::<S>(digest, sk_seed, pk_seed, &mut adrs)?;
++    for j in 0..leaf_depth {
++        let sibling = shr(leaf_index, j) ^ 1;
++        let sibling_height = (leaf_height as u32 + j) as u8;
++        sig.extend_from_slice(&fxmss_node::<S>(
++            sk_seed,
++            sibling,
++            sibling_height,
++            pk_seed,
++            structure,
++            &mut adrs,
++        ));
++    }
++    Some(sig)
++}
++
++/// The whole verifier. It is given a leaf index, a height and the signature,
++/// and never the tree shape: one code path covers UXMSS, BXMSS and anything
++/// else a signer builds.
++pub fn fxmss_pubkey_from_sig<S: HashSuite>(
++    leaf_index: u64,
++    leaf_height: u8,
++    sig: &[u8],
++    digest: &[u8],
++    pk_seed: &[u8],
++) -> Option<Hash> {
++    let leaf_depth = (FXMSS_HEIGHT - leaf_height) as u32;
++    let head = 2 + WOTS_C_CHAINS_SIZE;
++    if sig.len() != head + (leaf_depth as usize) * N || !index_fits(leaf_index, leaf_depth) {
++        return None;
++    }
++    let (wots_sig, auth) = sig.split_at(head);
++    let mut adrs = Adrs::new();
++    adrs.set_node_height(leaf_height).set_node_index(leaf_index);
++    let mut node = wots_c_pubkey_from_sig::<S>(wots_sig, digest, pk_seed, &mut adrs)?;
++    adrs.set_type(SF_FXMSS_TREE).zero_payload();
++    for k in 0..leaf_depth {
++        adrs.set_node_height(adrs.node_height() + 1);
++        adrs.set_node_index(shr(leaf_index, k + 1));
++        let sib = &auth[(k as usize) * N..((k as usize) + 1) * N];
++        node = if shr(leaf_index, k) & 1 == 1 {
++            S::h(pk_seed, &adrs, sib, &node)
++        } else {
++            S::h(pk_seed, &adrs, &node, sib)
++        };
++    }
++    Some(node)
++}
++
++/// Which leaf the state counter selects, as `(index, height)`. `None` means
++/// the budget is spent, which sends the signer to the stateless path rather
++/// than failing. A balanced tree is at most 63 deep, so its bound `2^depth`
++/// is a plain `u64` with no width special case, and every leaf is reachable.
++pub fn leaf_select(structure: Structure, state_ctr: u64) -> Option<(u64, u8)> {
++    let (shape, depth) = (structure.0[0], structure.0[1]);
++    if depth == 0 {
++        return None;
++    }
++    match shape {
++        FXMSS_SHAPE_UNBALANCED => {
++            if state_ctr == depth as u64 {
++                Some((0, FXMSS_HEIGHT - depth))
++            } else if state_ctr < depth as u64 {
++                Some((1, FXMSS_HEIGHT - 1 - state_ctr as u8))
++            } else {
++                None
++            }
++        }
++        FXMSS_SHAPE_BALANCED => {
++            (state_ctr < 1u64 << depth).then(|| (state_ctr, FXMSS_HEIGHT - depth))
++        }
++        _ => None,
++    }
++}
++
++// Debug-only as a whole, so release builds, which CI tests with warnings
++// denied, do not see the module's imports go unused.
++#[cfg(all(test, debug_assertions))]
++mod tests {
++    use super::*;
++    use crate::hash::Sha256;
++
++    /// The only way past the assertion is a structure `Structure` refuses to
++    /// hold: a balanced tree deeper than 63, recursing below depth 63. A
++    /// release build would wrap `2 * 2^63` to 0 and alias a subtree that does
++    /// not exist onto node 0; a debug build stops here. Debug-only, since in
++    /// release the call would instead start on 2^36 leaves.
++    #[test]
++    #[should_panic(expected = "overflows a u64")]
++    fn a_child_index_past_u64_is_caught() {
++        fxmss_node::<Sha256>(
++            &[0; 16],
++            1 << 63,
++            FXMSS_HEIGHT - 64,
++            &[0; 16],
++            [FXMSS_SHAPE_BALANCED, 100],
++            &mut Adrs::new(),
++        );
++    }
++}
+diff --git a/supporting_crates/dev-shrincs/src/hash.rs b/supporting_crates/dev-shrincs/src/hash.rs
+new file mode 100644
+index 0000000..56c06b6
+--- /dev/null
++++ b/supporting_crates/dev-shrincs/src/hash.rs
+@@ -0,0 +1,258 @@
++//! The hash layer, and the trait that lets it be swapped.
++//!
++//! # What the draft fixes, and what this abstracts
++//!
++//! SHRINCS specifies SHA-256 and nothing else, deliberately: it is the hash
++//! Bitcoin consensus already has, and reusing it keeps the analysis and the
++//! hardware acceleration that come with it. Everything below is therefore
++//! structured so that [`Sha256`] reproduces the draft byte for byte.
++//!
++//! The trait exists because the *shape* of the construction does not depend on
++//! SHA-256. Every tweakable hash is
++//!
++//! ```text
++//! digest(pk_seed || 0^pad || ADRS || M)[..16]
++//! ```
++//!
++//! and only `digest`, a keyed mode, and the padding width change between
++//! primitives. A suite supplies those three; the nine named functions of the
++//! draft are then derived once, here, and shared.
++//!
++//! # A warning about substitution
++//!
++//! **A scheme instantiated with any suite other than [`Sha256`] is not
++//! SHRINCS.** It will not interoperate, the draft's security argument does not
++//! transfer to it, and the known-answer tests do not apply. The type parameter
++//! is there for experiment and comparison. [`crate::Shrincs256`] is the scheme
++//! the draft describes, and the free functions at the crate root are aliases
++//! for it, so the specified behaviour is what you get by default.
++
++use alloc::vec::Vec;
++use crate::adrs::Adrs;
++use crate::params::N;
++
++pub type Hash = [u8; N];
++
++/// The primitives a hash suite must supply. Everything else is derived.
++pub trait HashSuite {
++    /// Named in error messages and test output, so a mismatch is legible.
++    const NAME: &'static str;
++
++    /// Zero bytes placed after `pk_seed` so that the seed fills a whole
++    /// compression input and its state can be precomputed once per key.
++    ///
++    /// SHA-256 uses 48, bringing the 16-byte seed to one 64-byte block. A
++    /// primitive with no block structure worth exploiting can use 0; that
++    /// changes the encoding, and so changes the scheme, which is the point of
++    /// making it explicit.
++    const SEED_PAD: usize;
++
++    /// The unkeyed digest, over the concatenation of `parts`.
++    fn digest(parts: &[&[u8]]) -> [u8; 32];
++
++    /// The keyed digest. SHA-256 uses HMAC because the draft says so; a
++    /// primitive with a native keyed mode should use that instead.
++    fn mac(key: &[u8], parts: &[&[u8]]) -> [u8; 32];
++
++    // --- derived: the nine named functions of the draft -------------------
++
++    /// The tweakable hash. `F`, `H`, `T_sl`, `T_sf` and `T_k` are all this
++    /// function, separated only by the address handed to them.
++    fn t(pk_seed: &[u8], adrs: &Adrs, m: &[&[u8]]) -> Hash {
++        const ZEROS: [u8; 64] = [0u8; 64];
++        let mut parts: Vec<&[u8]> = Vec::with_capacity(3 + m.len());
++        parts.push(pk_seed);
++        parts.push(&ZEROS[..Self::SEED_PAD]);
++        parts.push(adrs.as_bytes());
++        parts.extend_from_slice(m);
++        truncate(Self::digest(&parts))
++    }
++
++    /// One step of a Winternitz chain.
++    fn f(pk_seed: &[u8], adrs: &Adrs, m: &[u8]) -> Hash {
++        Self::t(pk_seed, adrs, &[m])
++    }
++
++    /// Combines two Merkle children.
++    fn h(pk_seed: &[u8], adrs: &Adrs, left: &[u8], right: &[u8]) -> Hash {
++        Self::t(pk_seed, adrs, &[left, right])
++    }
++
++    /// Reads only the first ten address bytes, so the whole input fits a
++    /// single further compression. Grinding runs this up to 2^16 times per
++    /// signature, which is why it is the one function that does not take the
++    /// full address.
++    fn h_grind(pk_seed: &[u8], adrs: &Adrs, digest: &[u8], counter: u16) -> Hash {
++        const ZEROS: [u8; 64] = [0u8; 64];
++        truncate(Self::digest(&[
++            pk_seed,
++            &ZEROS[..Self::SEED_PAD],
++            &adrs.as_bytes()[..10],
++            digest,
++            &[0u8; 8],
++            &counter.to_be_bytes(),
++        ]))
++    }
++
++    /// Derives a chain or FORS secret. Consumes the whole 22-byte address,
++    /// which is how an FXMSS tree shape reaches every secret it owns.
++    fn prf(pk_seed: &[u8], sk_seed: &[u8], adrs: &Adrs) -> Hash {
++        const ZEROS: [u8; 64] = [0u8; 64];
++        truncate(Self::digest(&[
++            pk_seed,
++            &ZEROS[..Self::SEED_PAD],
++            adrs.as_bytes(),
++            sk_seed,
++        ]))
++    }
++
++    /// Message randomiser for the stateless path.
++    fn prf_msg_sl(sk_prf: &[u8], opt_rand: &[u8], m: &[&[u8]]) -> Hash {
++        let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + m.len());
++        parts.push(opt_rand);
++        parts.extend_from_slice(m);
++        truncate(Self::mac(sk_prf, &parts))
++    }
++
++    /// Message randomiser for the stateful path. The key is padded with 0xFF
++    /// so that it cannot coincide with the stateless key above.
++    fn prf_msg_sf(sk_prf: &[u8], pk_seed: &[u8], adrs: &Adrs, m: &[&[u8]]) -> Hash {
++        let mut key = [0xFFu8; 64];
++        key[..sk_prf.len()].copy_from_slice(sk_prf);
++        let mut parts: Vec<&[u8]> = Vec::with_capacity(2 + m.len());
++        parts.push(pk_seed);
++        parts.push(&adrs.as_bytes()[..9]);
++        parts.extend_from_slice(m);
++        truncate(Self::mac(&key, &parts))
++    }
++
++    /// Stateless message digest, MGF1 over the digest of the inputs, to
++    /// `out_len` bytes.
++    ///
++    /// It takes its own root as a parameter; the caller passes the *stateful*
++    /// root inside `m`. That asymmetry is the cross-binding, and it is why
++    /// neither component can be used alone.
++    ///
++    /// The draft writes this as a single further digest with four zero bytes
++    /// appended, which is exactly MGF1's first block, so for any `out_len` up
++    /// to 32 the two coincide. Writing it as MGF1 is what lets the standard
++    /// FIPS 205 parameter sets run through the same code: SLH-DSA-SHA2-128f
++    /// needs m = 34, and so a second block.
++    fn h_msg_sl(r: &[u8], pk_seed: &[u8], sl_root: &[u8], m: &[&[u8]], out_len: usize) -> Vec<u8> {
++        let mut inner: Vec<&[u8]> = vec![r, pk_seed, sl_root];
++        inner.extend_from_slice(m);
++        let inner = Self::digest(&inner);
++        let mut out = Vec::with_capacity(out_len.next_multiple_of(32));
++        let mut counter: u32 = 0;
++        while out.len() < out_len {
++            out.extend_from_slice(&Self::digest(&[r, pk_seed, &inner, &counter.to_be_bytes()]));
++            counter += 1;
++        }
++        out.truncate(out_len);
++        out
++    }
++
++    /// Stateful message digest, binding the leaf position through the first
++    /// nine address bytes, and the stateless root through `m`.
++    fn h_msg_sf(r: &[u8], pk_seed: &[u8], sf_root: &[u8], adrs: &Adrs, m: &[&[u8]]) -> [u8; 32] {
++        let a9 = &adrs.as_bytes()[..9];
++        let mut inner: Vec<&[u8]> = vec![r, pk_seed, sf_root, a9];
++        inner.extend_from_slice(m);
++        let inner = Self::digest(&inner);
++        Self::digest(&[r, pk_seed, &inner, a9])
++    }
++}
++
++fn truncate(d: [u8; 32]) -> Hash {
++    let mut out = [0u8; N];
++    out.copy_from_slice(&d[..N]);
++    out
++}
++
++/// SHA-256: the suite the draft specifies, and the only one that is SHRINCS.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct Sha256;
++
++impl HashSuite for Sha256 {
++    const NAME: &'static str = "SHA-256";
++    const SEED_PAD: usize = 48;
++
++    fn digest(parts: &[&[u8]]) -> [u8; 32] {
++        use sha2::{Digest, Sha256 as S};
++        let mut h = S::new();
++        for p in parts {
++            h.update(p);
++        }
++        h.finalize().into()
++    }
++
++    /// HMAC-SHA256, as the draft writes it out.
++    fn mac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
++        debug_assert!(key.len() <= 64);
++        let mut padded = [0u8; 64];
++        padded[..key.len()].copy_from_slice(key);
++        let mut ipad = [0x36u8; 64];
++        let mut opad = [0x5cu8; 64];
++        for i in 0..64 {
++            ipad[i] ^= padded[i];
++            opad[i] ^= padded[i];
++        }
++        let mut inner: Vec<&[u8]> = Vec::with_capacity(1 + parts.len());
++        inner.push(&ipad);
++        inner.extend_from_slice(parts);
++        let inner = Self::digest(&inner);
++        Self::digest(&[&opad, &inner])
++    }
++}
++
++/// BLAKE3. **Not SHRINCS**, and not interoperable with it.
++///
++/// Provided so the cost of the construction can be measured against a
++/// different primitive. Two choices here are this crate's, not the draft's:
++/// `SEED_PAD` is zero, because BLAKE3 has no 64-byte block boundary to align
++/// a cached seed to, and `mac` uses BLAKE3's native keyed mode over a digest
++/// of the key rather than HMAC.
++#[cfg(feature = "blake3")]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct Blake3;
++
++#[cfg(feature = "blake3")]
++impl HashSuite for Blake3 {
++    const NAME: &'static str = "BLAKE3";
++    const SEED_PAD: usize = 0;
++
++    fn digest(parts: &[&[u8]]) -> [u8; 32] {
++        let mut h = blake3::Hasher::new();
++        for p in parts {
++            h.update(p);
++        }
++        *h.finalize().as_bytes()
++    }
++
++    fn mac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
++        let k = Self::digest(&[key]);
++        let mut h = blake3::Hasher::new_keyed(&k);
++        for p in parts {
++            h.update(p);
++        }
++        *h.finalize().as_bytes()
++    }
++}
++
++/// Reads `out_len` big-endian fields of `b` bits each from `x`.
++/// Independent of the hash suite.
++pub fn base_2b(x: &[u8], b: usize, out_len: usize) -> Vec<u32> {
++    debug_assert!(x.len() >= (out_len * b).div_ceil(8));
++    let mut out = Vec::with_capacity(out_len);
++    let (mut j, mut acc, mut bits) = (0usize, 0u64, 0usize);
++    for _ in 0..out_len {
++        while bits < b {
++            acc = (acc << 8) | x[j] as u64;
++            j += 1;
++            bits += 8;
++        }
++        bits -= b;
++        out.push(((acc >> bits) & ((1u64 << b) - 1)) as u32);
++    }
++    out
++}
+diff --git a/supporting_crates/dev-shrincs/src/lib.rs b/supporting_crates/dev-shrincs/src/lib.rs
+new file mode 100644
+index 0000000..24ed736
+--- /dev/null
++++ b/supporting_crates/dev-shrincs/src/lib.rs
+@@ -0,0 +1,400 @@
++//! SHRINCS: a semi-stateful hash-based signature scheme.
++//!
++//! A reference implementation of the draft BIP posted to bitcoin-dev on
++//! 27 August 2026, <https://github.com/SHRINCS/shrincs-bip>.
++//!
++//! **Not for production.** The draft says so of itself, and so does this: the
++//! scheme has no security proof yet, and this code has had no audit. It is
++//! written to be read beside the specification.
++//!
++//! # The shape of the scheme
++//!
++//! One 48-byte public key carries two signing paths.
++//!
++//! * The **stateful** path signs with a WOTS+C leaf of an FXMSS tree, from 548
++//!   bytes. It needs a counter that must never repeat.
++//! * The **stateless** fallback is SLH-DSA under a non-standard parameter set,
++//!   a fixed 5,777 bytes, and needs no state at all.
++//!
++//! Either verifies against the same key, so losing the counter costs signature
++//! size rather than funds. The two are cross-bound: each path's message digest
++//! carries the other path's root, so neither component can be lifted out and
++//! used alone.
++//!
++//! ```
++//! use shrincs::{keygen, sign, verify, Structure};
++//! let seed = [7u8; 48];
++//! let (sk, pk) = keygen(&seed, Structure::balanced(3).unwrap()).unwrap();
++//!
++//! // stateful, with the counter the caller is responsible for advancing
++//! let sig = sign(b"hello", b"", &sk, Some(0), None).unwrap();
++//! assert_eq!(sig.len(), 580);
++//! assert!(verify(b"hello", &sig, b"", &pk));
++//!
++//! // no counter available: the fallback signs instead, and still verifies
++//! let fb = sign(b"hello", b"", &sk, None, None).unwrap();
++//! assert_eq!(fb.len(), 5777);
++//! assert!(verify(b"hello", &fb, b"", &pk));
++//! ```
++
++#![no_std]
++#[macro_use]
++extern crate alloc;
++use alloc::string::String;
++use alloc::vec::Vec;
++pub mod adrs;
++pub mod fxmss;
++pub mod hash;
++pub mod params;
++pub mod stateless;
++pub mod wots;
++
++use adrs::Adrs;
++use hash::HashSuite;
++use params::*;
++
++/// The deepest balanced tree accepted. At this depth every quantity on the
++/// stateful path, leaf index, counter and budget alike, fits a `u64`. At depth
++/// 64 the budget `2^64` would not, so a `u64` counter could reach only
++/// `2^64 - 1` of the leaves; the draft leaves that invariant emergent
++/// (SHRINCS/shrincs-bip#58) and this crate makes it a rule.
++pub const BXMSS_MAX_DEPTH: u8 = 63;
++
++/// The default ceiling on stateful-tree work, counted in WOTS+C leaves.
++///
++/// Key generation computes every leaf of the stateful tree, and each stateful
++/// signature recomputes the authentication path, which touches all of them
++/// again: a balanced tree of depth `d` costs `2^d` either way. `2^16` is about
++/// 24 seconds on the machine the README measures. The ceiling exists so that a
++/// structure from an untrusted or corrupted source fails at once instead of
++/// running for days. Raise it with [`Shrincs::keygen_with_limit`] and
++/// [`Shrincs::sign_with_limit`] for a deeper tree you mean to pay for.
++pub const DEFAULT_MAX_LEAVES: u64 = 1 << 16;
++
++/// The shape of the stateful tree, chosen once at key generation.
++///
++/// Only well-formed shapes have a value of this type: there is none for a
++/// balanced tree deeper than [`BXMSS_MAX_DEPTH`], nor for a shape byte the
++/// draft does not define.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct Structure(pub(crate) [u8; 2]);
++
++impl Structure {
++    /// A left-leaning tree. Budget `depth + 1`; the early signatures are the
++    /// smallest the scheme can produce and they grow as the key is reused.
++    /// Every depth is valid, since its leaf indexes are only ever 0 and 1.
++    pub fn unbalanced(depth: u8) -> Self {
++        Structure([FXMSS_SHAPE_UNBALANCED, depth])
++    }
++    /// A balanced tree. Budget `2^depth`, every signature the same size.
++    /// `None` above [`BXMSS_MAX_DEPTH`].
++    pub fn balanced(depth: u8) -> Option<Self> {
++        (depth <= BXMSS_MAX_DEPTH).then_some(Structure([FXMSS_SHAPE_BALANCED, depth]))
++    }
++    /// Reads the two structure bytes a secret key carries. `None` for a shape
++    /// byte the draft does not define, or a balanced tree too deep to accept.
++    pub fn from_bytes(bytes: [u8; 2]) -> Option<Self> {
++        match bytes[0] {
++            FXMSS_SHAPE_UNBALANCED => Some(Self::unbalanced(bytes[1])),
++            FXMSS_SHAPE_BALANCED => Self::balanced(bytes[1]),
++            _ => None,
++        }
++    }
++    pub fn to_bytes(self) -> [u8; 2] {
++        self.0
++    }
++    pub fn depth(&self) -> u8 {
++        self.0[1]
++    }
++    /// How many WOTS+C leaves the tree has. Key generation computes all of
++    /// them, and so, near enough, does each stateful signature; this is the
++    /// work either one costs.
++    pub fn leaves(&self) -> u64 {
++        match self.0[0] {
++            FXMSS_SHAPE_UNBALANCED => self.0[1] as u64 + 1,
++            // Balanced, and no deeper than BXMSS_MAX_DEPTH by construction.
++            _ => 1u64 << self.0[1],
++        }
++    }
++    /// How many stateful signatures this shape allows before the fallback
++    /// takes over. Every leaf counts except in a depth-zero tree, whose one
++    /// leaf would sit at height 255, the byte that marks a fallback signature.
++    pub fn budget(&self) -> u64 {
++        if self.0[1] == 0 {
++            0
++        } else {
++            self.leaves()
++        }
++    }
++}
++
++pub type SecretKey = [u8; SECKEY_SIZE];
++pub type PublicKey = [u8; PUBKEY_SIZE];
++
++/// The scheme, over a choice of hash suite.
++///
++/// [`Shrincs256`] is the one the draft specifies. Any other instantiation is a
++/// different scheme: it will not interoperate, the draft's security argument
++/// does not carry over, and the known-answer tests do not apply.
++pub struct Shrincs<S: HashSuite>(core::marker::PhantomData<S>);
++
++/// SHRINCS as specified: SHA-256 throughout.
++pub type Shrincs256 = Shrincs<hash::Sha256>;
++
++impl<S: HashSuite> Shrincs<S> {
++    /// Which hash suite this instantiation uses, for error messages and tests.
++    pub const HASH: &'static str = S::NAME;
++
++    /// Produces `pk_seed || sl_root || sf_root`. Truncating the public key's
++    /// last 16 bytes leaves a valid SLH-DSA public key for the fallback.
++    ///
++    /// `None` when the stateful tree has more than [`DEFAULT_MAX_LEAVES`]
++    /// leaves; see [`Self::keygen_with_limit`].
++    pub fn keygen(seed: &[u8; SEED_SIZE], structure: Structure) -> Option<(SecretKey, PublicKey)> {
++        Self::keygen_with_limit(seed, structure, DEFAULT_MAX_LEAVES)
++    }
++
++    /// [`Self::keygen`] under an explicit ceiling on the stateful tree's
++    /// leaves. The ceiling is checked before any hashing, so a refusal costs
++    /// nothing.
++    pub fn keygen_with_limit(
++        seed: &[u8; SEED_SIZE],
++        structure: Structure,
++        max_leaves: u64,
++    ) -> Option<(SecretKey, PublicKey)> {
++        if structure.leaves() > max_leaves {
++            return None;
++        }
++        let (sk_seed, sk_prf, pk_seed) = (&seed[0..16], &seed[16..32], &seed[32..48]);
++        let mut adrs = Adrs::new();
++        adrs.set_layer((SPHX_LAYER_COUNT - 1) as u8);
++        let sl_root = stateless::xmss_node::<S>(sk_seed, 0, SHRINCS_SL.h_prime, pk_seed, &mut adrs);
++        let sf_root = fxmss::fxmss_node::<S>(
++            sk_seed,
++            0,
++            FXMSS_HEIGHT,
++            pk_seed,
++            structure.0,
++            &mut Adrs::new(),
++        );
++
++        let mut sk = [0u8; SECKEY_SIZE];
++        sk[0..16].copy_from_slice(sk_seed);
++        sk[16..32].copy_from_slice(sk_prf);
++        sk[32..48].copy_from_slice(pk_seed);
++        sk[48..64].copy_from_slice(&sl_root);
++        sk[64..66].copy_from_slice(&structure.0);
++        sk[66..82].copy_from_slice(&sf_root);
++
++        let mut pk = [0u8; PUBKEY_SIZE];
++        pk[0..16].copy_from_slice(pk_seed);
++        pk[16..32].copy_from_slice(&sl_root);
++        pk[32..48].copy_from_slice(&sf_root);
++        Some((sk, pk))
++    }
++
++    /// Signs with the stateful path when `state_ctr` names an unused leaf, and
++    /// with the stateless fallback otherwise. Exhausting the budget is not an
++    /// error: it takes the same branch as having no counter at all.
++    ///
++    /// `None` for a context of 256 bytes or more, for a secret key whose
++    /// structure bytes name no valid shape, and for a stateful signature over
++    /// a tree with more than [`DEFAULT_MAX_LEAVES`] leaves; see
++    /// [`Self::sign_with_limit`].
++    ///
++    /// **The caller owns the counter.** Signing twice under one value hands an
++    /// observer of both signatures the ability to forge. Persist it before
++    /// releasing the signature, never restore it from a backup, and never sign
++    /// concurrently with it.
++    pub fn sign(
++        message: &[u8],
++        ctx: &[u8],
++        sk: &SecretKey,
++        state_ctr: Option<u64>,
++        opt_rand: Option<&[u8]>,
++    ) -> Option<Vec<u8>> {
++        Self::sign_with_limit(message, ctx, sk, state_ctr, opt_rand, DEFAULT_MAX_LEAVES)
++    }
++
++    /// [`Self::sign`] under an explicit ceiling on the stateful tree's leaves,
++    /// for a key made by [`Self::keygen_with_limit`] above the default. The
++    /// ceiling binds only the stateful path; the fallback never touches the
++    /// tree.
++    pub fn sign_with_limit(
++        message: &[u8],
++        ctx: &[u8],
++        sk: &SecretKey,
++        state_ctr: Option<u64>,
++        opt_rand: Option<&[u8]>,
++        max_leaves: u64,
++    ) -> Option<Vec<u8>> {
++        if ctx.len() >= 256 {
++            return None;
++        }
++        let (sk_seed, sk_prf, pk_seed) = (&sk[0..16], &sk[16..32], &sk[32..48]);
++        let (sl_root, sf_root) = (&sk[48..64], &sk[66..82]);
++        // `keygen` writes only well-formed structures, so a key carrying any
++        // other is corrupt or crafted. It is refused rather than walked: an
++        // over-deep balanced tree would run for years.
++        let structure = Structure::from_bytes([sk[64], sk[65]])?;
++
++        let leaf = state_ctr.and_then(|c| fxmss::leaf_select(structure, c));
++        let Some((leaf_index, leaf_height)) = leaf else {
++            let mut out = Vec::with_capacity(SL_SIGNATURE_SIZE);
++            out.push(FXMSS_HEIGHT);
++            out.extend_from_slice(&stateless::slh_dsa_sign::<S>(
++                &[sf_root, message],
++                ctx,
++                sk_seed,
++                sk_prf,
++                pk_seed,
++                sl_root,
++                opt_rand,
++                &SHRINCS_SL,
++            ));
++            return Some(out);
++        };
++        if structure.leaves() > max_leaves {
++            return None;
++        }
++
++        let prefix = [0u8, ctx.len() as u8];
++        let bound: [&[u8]; 4] = [&prefix, ctx, sl_root, message];
++        let mut adrs = Adrs::new();
++        adrs.set_node_height(leaf_height).set_node_index(leaf_index);
++        let r = S::prf_msg_sf(sk_prf, pk_seed, &adrs, &bound);
++        let digest = S::h_msg_sf(&r, pk_seed, sf_root, &adrs, &bound);
++        let fxmss_sig = fxmss::fxmss_sign::<S>(
++            &digest,
++            sk_seed,
++            leaf_index,
++            leaf_height,
++            pk_seed,
++            structure.0,
++        )?;
++
++        let leaf_depth = (FXMSS_HEIGHT - leaf_height) as usize;
++        let index_len = leaf_depth.min(64).div_ceil(8);
++        let mut out = Vec::with_capacity(1 + N + index_len + fxmss_sig.len());
++        out.push(leaf_height);
++        out.extend_from_slice(&r);
++        out.extend_from_slice(&leaf_index.to_be_bytes()[8 - index_len..]);
++        out.extend_from_slice(&fxmss_sig);
++        Some(out)
++    }
++
++    /// Accepts a signature from either path. The first byte is the
++    /// discriminator: 255 is the fallback, anything below it is the leaf
++    /// height of a stateful signature. Depth zero cannot sign, which is what
++    /// frees 255 as a tag.
++    pub fn verify(message: &[u8], sig: &[u8], ctx: &[u8], pk: &PublicKey) -> bool {
++        if ctx.len() >= 256 || sig.is_empty() {
++            return false;
++        }
++        let (pk_seed, sl_root, sf_root) = (&pk[0..16], &pk[16..32], &pk[32..48]);
++        let indicator = sig[0];
++
++        if indicator == FXMSS_HEIGHT {
++            return stateless::slh_dsa_verify::<S>(
++                &[sf_root, message],
++                &sig[1..],
++                ctx,
++                pk_seed,
++                sl_root,
++                &SHRINCS_SL,
++            );
++        }
++        if !(SF_SIGNATURE_SIZE_MIN..=SF_SIGNATURE_SIZE_MAX).contains(&sig.len()) {
++            return false;
++        }
++        let leaf_height = indicator;
++        let leaf_depth = (FXMSS_HEIGHT - leaf_height) as u32;
++        let index_len = (leaf_depth as usize).min(64).div_ceil(8);
++        if sig.len() < 1 + N + index_len {
++            return false;
++        }
++        let r = &sig[1..1 + N];
++        let mut idx = [0u8; 8];
++        idx[8 - index_len..].copy_from_slice(&sig[1 + N..1 + N + index_len]);
++        let leaf_index = u64::from_be_bytes(idx);
++        if !fxmss::index_fits(leaf_index, leaf_depth) {
++            return false;
++        }
++
++        let prefix = [0u8, ctx.len() as u8];
++        let bound: [&[u8]; 4] = [&prefix, ctx, sl_root, message];
++        let mut adrs = Adrs::new();
++        adrs.set_node_height(leaf_height).set_node_index(leaf_index);
++        let digest = S::h_msg_sf(r, pk_seed, sf_root, &adrs, &bound);
++
++        match fxmss::fxmss_pubkey_from_sig::<S>(
++            leaf_index,
++            leaf_height,
++            &sig[1 + N + index_len..],
++            &digest,
++            pk_seed,
++        ) {
++            Some(root) => root == sf_root,
++            None => false,
++        }
++    }
++}
++
++// The scheme as specified. These are the entry points to reach for; anything
++// generic over a suite is an experiment, not SHRINCS.
++
++/// Key generation for SHRINCS as specified. `None` above
++/// [`DEFAULT_MAX_LEAVES`]; see [`Shrincs::keygen_with_limit`].
++pub fn keygen(seed: &[u8; SEED_SIZE], structure: Structure) -> Option<(SecretKey, PublicKey)> {
++    Shrincs256::keygen(seed, structure)
++}
++
++/// Signing for SHRINCS as specified. See [`Shrincs::sign`] for the counter rules.
++pub fn sign(
++    message: &[u8],
++    ctx: &[u8],
++    sk: &SecretKey,
++    state_ctr: Option<u64>,
++    opt_rand: Option<&[u8]>,
++) -> Option<Vec<u8>> {
++    Shrincs256::sign(message, ctx, sk, state_ctr, opt_rand)
++}
++
++/// Verification for SHRINCS as specified.
++pub fn verify(message: &[u8], sig: &[u8], ctx: &[u8], pk: &PublicKey) -> bool {
++    Shrincs256::verify(message, sig, ctx, pk)
++}
++
++/// Re-derives every size the draft states, from the defining equations.
++/// A test calls this, so a mistyped constant fails the suite rather than
++/// silently producing a scheme that is not SHRINCS.
++pub fn verify_parameter_consistency() -> Result<(), String> {
++    let check = |name: &str, got: usize, want: usize| {
++        if got == want {
++            Ok(())
++        } else {
++            Err(format!("{name}: computed {got}, draft says {want}"))
++        }
++    };
++    check("WOTS_C_CONSTANT_SUM", WOTS_C_CONSTANT_SUM, 240)?;
++    check("WOTS_C_CHAINS_SIZE", WOTS_C_CHAINS_SIZE, 512)?;
++    check("WOTS_TW_CHAIN_COUNT", WOTS_TW_CHAIN_COUNT, 35)?;
++    check("WOTS_TW_CHAINS_SIZE", WOTS_TW_CHAINS_SIZE, 560)?;
++    check("WOTS_TW_CHECKSUM_MAX", WOTS_TW_CHECKSUM_MAX, 480)?;
++    check("FORS_DIGEST_SIZE", FORS_DIGEST_SIZE, 17)?;
++    check("FORS_SIGNATURE_SIZE", FORS_SIGNATURE_SIZE, 2240)?;
++    check("SPHX_XMSS_SIGNATURE_SIZE", SPHX_XMSS_SIGNATURE_SIZE, 704)?;
++    check("HYPERTREE_SIGNATURE_SIZE", HYPERTREE_SIGNATURE_SIZE, 3520)?;
++    check("SPHX_SIGNATURE_SIZE", SPHX_SIGNATURE_SIZE, 5776)?;
++    check("SPHX_TREE_INDEX_BITS", SPHX_TREE_INDEX_BITS, 36)?;
++    check("SL_SIGNATURE_SIZE", SL_SIGNATURE_SIZE, 5777)?;
++    check("SF_SIGNATURE_SIZE_MIN", SF_SIGNATURE_SIZE_MIN, 548)?;
++    check("SF_SIGNATURE_SIZE_MAX", SF_SIGNATURE_SIZE_MAX, 4619)?;
++    check("FXMSS_SIGNATURE_SIZE_MIN", FXMSS_SIGNATURE_SIZE_MIN, 530)?;
++    check("FXMSS_SIGNATURE_SIZE_MAX", FXMSS_SIGNATURE_SIZE_MAX, 4594)?;
++    // The verifier's chain work is the same constant for every message; that
++    // is the property the constant-sum encoding exists to buy.
++    let total = WOTS_C_CHAIN_COUNT * ((1 << WOTS_C_CHAIN_BITS) - 1);
++    check("verifier chain steps", total - WOTS_C_CONSTANT_SUM, 240)?;
++    Ok(())
++}
+diff --git a/supporting_crates/dev-shrincs/src/params.rs b/supporting_crates/dev-shrincs/src/params.rs
+new file mode 100644
+index 0000000..6167c44
+--- /dev/null
++++ b/supporting_crates/dev-shrincs/src/params.rs
+@@ -0,0 +1,134 @@
++//! Constants of the SHRINCS draft.
++//!
++//! Every value here is either quoted from the draft's constant table or
++//! derived from the defining equation beside it; `verify_parameter_consistency`
++//! in `lib.rs` re-derives the derived ones and fails the test suite on drift.
++
++/// Security parameter: every internal hash output is truncated to this width.
++pub const N: usize = 16;
++
++// --- stateful path: WOTS+C ------------------------------------------------
++pub const WOTS_C_CHAIN_BITS: usize = 4;
++pub const WOTS_C_CHAIN_COUNT: usize = 32;
++pub const WOTS_C_CHAINS_SIZE: usize = WOTS_C_CHAIN_COUNT * N; // 512
++/// `ceil(count * (2^bits - 1) / 2)`: the most likely index sum, and the target.
++pub const WOTS_C_CONSTANT_SUM: usize =
++    (WOTS_C_CHAIN_COUNT * ((1 << WOTS_C_CHAIN_BITS) - 1)).div_ceil(2); // 240
++
++// --- stateful path: FXMSS -------------------------------------------------
++/// The imaginary height of the FXMSS root. A leaf at depth `d` has height
++/// `FXMSS_HEIGHT - d`, which is why the depth fits in one byte.
++pub const FXMSS_HEIGHT: u8 = 255;
++pub const FXMSS_SHAPE_UNBALANCED: u8 = 0;
++pub const FXMSS_SHAPE_BALANCED: u8 = 1;
++
++// --- stateless path: WOTS-TW ---------------------------------------------
++pub const WOTS_TW_CHAIN_BITS: usize = 4;
++pub const WOTS_TW_CHAIN_COUNT1: usize = 128_usize.div_ceil(WOTS_TW_CHAIN_BITS); // 32
++pub const WOTS_TW_CHECKSUM_MAX: usize = WOTS_TW_CHAIN_COUNT1 * ((1 << WOTS_TW_CHAIN_BITS) - 1); // 480
++pub const WOTS_TW_CHAIN_COUNT2: usize = 3;
++pub const WOTS_TW_CHAIN_COUNT: usize = WOTS_TW_CHAIN_COUNT1 + WOTS_TW_CHAIN_COUNT2; // 35
++pub const WOTS_TW_CHAINS_SIZE: usize = WOTS_TW_CHAIN_COUNT * N; // 560
++
++// --- stateless path: the SLH-DSA parameter set SHRINCS chooses ------------
++pub const SPHX_LAYER_COUNT: usize = 5; // d
++pub const SPHX_XMSS_HEIGHT: usize = 9; // h'
++pub const SPHX_FORS_HEIGHT: usize = 13; // a
++pub const SPHX_FORS_COUNT: usize = 10; // k
++/// `h - h'`, the bits of digest that pick a bottom-layer XMSS tree.
++pub const SPHX_TREE_INDEX_BITS: usize = SPHX_XMSS_HEIGHT * (SPHX_LAYER_COUNT - 1); // 36
++pub const FORS_DIGEST_SIZE: usize = (SPHX_FORS_COUNT * SPHX_FORS_HEIGHT).div_ceil(8); // 17
++pub const FORS_SIGNATURE_SIZE: usize = SPHX_FORS_COUNT * (SPHX_FORS_HEIGHT + 1) * N; // 2240
++pub const SPHX_XMSS_SIGNATURE_SIZE: usize = WOTS_TW_CHAINS_SIZE + SPHX_XMSS_HEIGHT * N; // 704
++pub const HYPERTREE_SIGNATURE_SIZE: usize = SPHX_LAYER_COUNT * SPHX_XMSS_SIGNATURE_SIZE; // 3520
++pub const SPHX_SIGNATURE_SIZE: usize = N + FORS_SIGNATURE_SIZE + HYPERTREE_SIGNATURE_SIZE; // 5776
++
++// --- serialised sizes -----------------------------------------------------
++pub const PUBKEY_SIZE: usize = 3 * N; // 48
++pub const SECKEY_SIZE: usize = 5 * N + 2; // 82
++pub const SEED_SIZE: usize = 3 * N; // 48
++/// One leading discriminator byte on top of the SLH-DSA signature.
++pub const SL_SIGNATURE_SIZE: usize = 1 + SPHX_SIGNATURE_SIZE; // 5777
++pub const FXMSS_SIGNATURE_SIZE_MIN: usize = 2 + WOTS_C_CHAINS_SIZE + N; // 530
++pub const FXMSS_SIGNATURE_SIZE_MAX: usize = 2 + WOTS_C_CHAINS_SIZE + 255 * N; // 4594
++pub const SF_SIGNATURE_SIZE_MIN: usize = 1 + N + 1 + FXMSS_SIGNATURE_SIZE_MIN; // 548
++pub const SF_SIGNATURE_SIZE_MAX: usize = 1 + N + 8 + FXMSS_SIGNATURE_SIZE_MAX; // 4619
++
++/// The parameters of an SLH-DSA instantiation.
++///
++/// SHRINCS's stateless component is FIPS 205 under a non-standard set, which
++/// is the draft's central reuse claim. Making the set a value rather than a
++/// constant lets the same code be instantiated at the *standard* sets too, and
++/// so be checked against NIST's own test vectors. See `tests/acvp.rs`.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct SlhParams {
++    pub name: &'static str,
++    /// Hypertree layers, `d`.
++    pub d: usize,
++    /// Height of one XMSS tree, `h'`.
++    pub h_prime: usize,
++    /// FORS tree height, `a`.
++    pub a: usize,
++    /// FORS tree count, `k`.
++    pub k: usize,
++}
++
++impl SlhParams {
++    /// Total hypertree height, `h = d * h'`.
++    pub const fn h(&self) -> usize {
++        self.d * self.h_prime
++    }
++    /// Digest bytes feeding FORS: `ceil(k*a/8)`.
++    pub const fn fors_digest_size(&self) -> usize {
++        (self.k * self.a).div_ceil(8)
++    }
++    /// Bits of digest that select a bottom-layer XMSS tree, `h - h'`.
++    pub const fn tree_index_bits(&self) -> usize {
++        self.h() - self.h_prime
++    }
++    /// The message digest length `m`, in bytes.
++    pub const fn m(&self) -> usize {
++        self.fors_digest_size() + self.tree_index_bits().div_ceil(8) + self.h_prime.div_ceil(8)
++    }
++    pub const fn fors_signature_size(&self) -> usize {
++        self.k * (self.a + 1) * N
++    }
++    pub const fn xmss_signature_size(&self) -> usize {
++        WOTS_TW_CHAINS_SIZE + self.h_prime * N
++    }
++    pub const fn signature_size(&self) -> usize {
++        N + self.fors_signature_size() + self.d * self.xmss_signature_size()
++    }
++    /// Signature budget, `2^h`.
++    pub const fn budget_log2(&self) -> usize {
++        self.h()
++    }
++}
++
++/// The set SHRINCS chooses for its fallback: 2^40 signatures, 5,776 bytes.
++pub const SHRINCS_SL: SlhParams = SlhParams {
++    name: "SHRINCS-SL",
++    d: SPHX_LAYER_COUNT,
++    h_prime: SPHX_XMSS_HEIGHT,
++    a: SPHX_FORS_HEIGHT,
++    k: SPHX_FORS_COUNT,
++};
++
++/// SLH-DSA-SHA2-128s, FIPS 205 Table 2. Not used by SHRINCS; present so that
++/// the shared machinery can be checked against NIST's vectors.
++pub const SLH_DSA_SHA2_128S: SlhParams = SlhParams {
++    name: "SLH-DSA-SHA2-128s",
++    d: 7,
++    h_prime: 9,
++    a: 12,
++    k: 14,
++};
++
++/// SLH-DSA-SHA2-128f, FIPS 205 Table 2.
++pub const SLH_DSA_SHA2_128F: SlhParams = SlhParams {
++    name: "SLH-DSA-SHA2-128f",
++    d: 22,
++    h_prime: 3,
++    a: 6,
++    k: 33,
++};
+diff --git a/supporting_crates/dev-shrincs/src/stateless.rs b/supporting_crates/dev-shrincs/src/stateless.rs
+new file mode 100644
+index 0000000..d44b11c
+--- /dev/null
++++ b/supporting_crates/dev-shrincs/src/stateless.rs
+@@ -0,0 +1,322 @@
++//! The stateless fallback: SLH-DSA under a non-standard parameter set.
++//!
++//! This is FIPS 205 unmodified apart from the parameters and the caller
++//! supplying the randomiser, which is the point: the fallback inherits the
++//! standard's analysis rather than asking for a new one.
++
++use alloc::vec::Vec;
++use crate::adrs::*;
++use crate::hash::{base_2b, Hash, HashSuite};
++use crate::params::*;
++use crate::wots::*;
++
++// ------------------------------- XMSS ------------------------------------
++
++pub fn xmss_node<S: HashSuite>(
++    sk_seed: &[u8],
++    node_index: u32,
++    node_height: usize,
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++) -> Hash {
++    if node_height == 0 {
++        adrs.set_payload0(node_index);
++        return wots_tw_pubkey_gen::<S>(sk_seed, pk_seed, adrs);
++    }
++    let l = xmss_node::<S>(sk_seed, 2 * node_index, node_height - 1, pk_seed, adrs);
++    let r = xmss_node::<S>(sk_seed, 2 * node_index + 1, node_height - 1, pk_seed, adrs);
++    adrs.set_type(SL_XMSS_TREE).zero_payload0();
++    adrs.set_payload1(node_height as u32)
++        .set_payload2(node_index);
++    S::h(pk_seed, adrs, &l, &r)
++}
++
++pub fn xmss_sign<S: HashSuite>(
++    message: &[u8],
++    sk_seed: &[u8],
++    keypair: u32,
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++    p: &SlhParams,
++) -> Vec<u8> {
++    adrs.set_payload0(keypair);
++    let mut sig = wots_tw_sign::<S>(message, sk_seed, pk_seed, adrs);
++    for j in 0..p.h_prime {
++        let sibling = (keypair >> j) ^ 1;
++        sig.extend_from_slice(&xmss_node::<S>(sk_seed, sibling, j, pk_seed, adrs));
++    }
++    sig
++}
++
++pub fn xmss_pubkey_from_sig<S: HashSuite>(
++    keypair: u32,
++    sig: &[u8],
++    message: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++    p: &SlhParams,
++) -> Hash {
++    let (wots_sig, auth) = sig.split_at(WOTS_TW_CHAINS_SIZE);
++    adrs.set_payload0(keypair);
++    let mut node = wots_tw_pubkey_from_sig::<S>(wots_sig, message, pk_seed, adrs);
++    adrs.set_type(SL_XMSS_TREE).zero_payload0();
++    for k in 0..p.h_prime {
++        adrs.set_payload1((k + 1) as u32)
++            .set_payload2(keypair >> (k + 1));
++        let sib = &auth[k * N..(k + 1) * N];
++        node = if (keypair >> k) & 1 == 1 {
++            S::h(pk_seed, adrs, sib, &node)
++        } else {
++            S::h(pk_seed, adrs, &node, sib)
++        };
++    }
++    node
++}
++
++// ----------------------------- hypertree ---------------------------------
++
++pub fn hypertree_sign<S: HashSuite>(
++    message: &[u8],
++    sk_seed: &[u8],
++    pk_seed: &[u8],
++    mut tree: u64,
++    mut leaf: u32,
++    p: &SlhParams,
++) -> Vec<u8> {
++    let mut adrs = Adrs::new();
++    let mut sig = Vec::with_capacity(p.d * p.xmss_signature_size());
++    let mut msg: Vec<u8> = message.to_vec();
++    for j in 0..p.d {
++        adrs.set_layer(j as u8).set_tree_address(tree);
++        let layer = xmss_sign::<S>(&msg, sk_seed, leaf, pk_seed, &mut adrs, p);
++        if j < p.d - 1 {
++            msg = xmss_pubkey_from_sig::<S>(leaf, &layer, &msg, pk_seed, &mut adrs, p).to_vec();
++            leaf = (tree % (1 << p.h_prime)) as u32;
++            tree >>= p.h_prime;
++        }
++        sig.extend_from_slice(&layer);
++    }
++    sig
++}
++
++pub fn hypertree_verify<S: HashSuite>(
++    message: &[u8],
++    sig: &[u8],
++    pk_seed: &[u8],
++    mut tree: u64,
++    mut leaf: u32,
++    sl_root: &[u8],
++    p: &SlhParams,
++) -> bool {
++    let mut adrs = Adrs::new();
++    let mut msg: Vec<u8> = message.to_vec();
++    for j in 0..p.d {
++        adrs.set_layer(j as u8).set_tree_address(tree);
++        let layer = &sig[j * p.xmss_signature_size()..(j + 1) * p.xmss_signature_size()];
++        msg = xmss_pubkey_from_sig::<S>(leaf, layer, &msg, pk_seed, &mut adrs, p).to_vec();
++        if j < p.d - 1 {
++            leaf = (tree % (1 << p.h_prime)) as u32;
++            tree >>= p.h_prime;
++        }
++    }
++    msg == sl_root
++}
++
++// -------------------------------- FORS -----------------------------------
++
++fn fors_sk_gen<S: HashSuite>(
++    sk_seed: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++    node_index: u32,
++) -> Hash {
++    adrs.set_type(SL_FORS_PRF)
++        .set_payload1(0)
++        .set_payload2(node_index);
++    S::prf(pk_seed, sk_seed, adrs)
++}
++
++fn fors_node<S: HashSuite>(
++    sk_seed: &[u8],
++    node_index: u32,
++    node_height: usize,
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++) -> Hash {
++    if node_height == 0 {
++        let pre = fors_sk_gen::<S>(sk_seed, pk_seed, adrs, node_index);
++        adrs.set_type(SL_FORS_TREE)
++            .set_payload1(0)
++            .set_payload2(node_index);
++        return S::f(pk_seed, adrs, &pre);
++    }
++    let l = fors_node::<S>(sk_seed, 2 * node_index, node_height - 1, pk_seed, adrs);
++    let r = fors_node::<S>(sk_seed, 2 * node_index + 1, node_height - 1, pk_seed, adrs);
++    adrs.set_type(SL_FORS_TREE)
++        .set_payload1(node_height as u32)
++        .set_payload2(node_index);
++    S::h(pk_seed, adrs, &l, &r)
++}
++
++pub fn fors_sign<S: HashSuite>(
++    digest: &[u8],
++    sk_seed: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++    p: &SlhParams,
++) -> Vec<u8> {
++    let idx = base_2b(digest, p.a, p.k);
++    let mut sig = Vec::with_capacity(p.fors_signature_size());
++    for (i, &index) in idx.iter().enumerate() {
++        let leaf = (i as u32) * (1 << p.a) + index;
++        sig.extend_from_slice(&fors_sk_gen::<S>(sk_seed, pk_seed, adrs, leaf));
++        for j in 0..p.a {
++            let sib = (i as u32) * (1 << (p.a - j)) + ((index >> j) ^ 1);
++            sig.extend_from_slice(&fors_node::<S>(sk_seed, sib, j, pk_seed, adrs));
++        }
++    }
++    sig
++}
++
++pub fn fors_pubkey_from_sig<S: HashSuite>(
++    sig: &[u8],
++    digest: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++    p: &SlhParams,
++) -> Hash {
++    let idx = base_2b(digest, p.a, p.k);
++    let mut offset = 0usize;
++    let mut roots = Vec::with_capacity(p.k * N);
++    for (i, &index) in idx.iter().enumerate() {
++        let pre = &sig[offset..offset + N];
++        offset += N;
++        let tree_index = (i as u32) * (1 << p.a) + index;
++        adrs.set_type(SL_FORS_TREE)
++            .set_payload1(0)
++            .set_payload2(tree_index);
++        let mut node = S::f(pk_seed, adrs, pre);
++        for j in 0..p.a {
++            adrs.set_payload1((j + 1) as u32)
++                .set_payload2(tree_index >> (j + 1));
++            let sib = &sig[offset..offset + N];
++            offset += N;
++            node = if (index >> j) & 1 == 1 {
++                S::h(pk_seed, adrs, sib, &node)
++            } else {
++                S::h(pk_seed, adrs, &node, sib)
++            };
++        }
++        roots.extend_from_slice(&node);
++    }
++    adrs.set_type(SL_FORS_ROOTS).zero_payload12();
++    S::t(pk_seed, adrs, &[&roots])
++}
++
++// ------------------------------ SLH-DSA ----------------------------------
++
++fn digest_message<S: HashSuite>(
++    r: &[u8],
++    pk_seed: &[u8],
++    sl_root: &[u8],
++    m: &[&[u8]],
++    p: &SlhParams,
++) -> (Vec<u8>, u64, u32) {
++    let digest = S::h_msg_sl(r, pk_seed, sl_root, m, p.m());
++    let fors_digest = digest[..p.fors_digest_size()].to_vec();
++    let mut off = p.fors_digest_size();
++    let tlen = p.tree_index_bits().div_ceil(8);
++    let tree_bytes = &digest[off..off + tlen];
++    off += tlen;
++    let llen = p.h_prime.div_ceil(8);
++    let leaf_bytes = &digest[off..off + llen];
++    let to_int = |b: &[u8]| b.iter().fold(0u128, |a, &x| (a << 8) | x as u128);
++    let tree = (to_int(tree_bytes) % (1u128 << p.tree_index_bits())) as u64;
++    let leaf = (to_int(leaf_bytes) % (1u128 << p.h_prime)) as u32;
++    (fors_digest, tree, leaf)
++}
++
++/// Signs `message` with the context prefix FIPS 205 puts on external calls.
++#[allow(clippy::too_many_arguments)]
++pub fn slh_dsa_sign<S: HashSuite>(
++    message: &[&[u8]],
++    ctx: &[u8],
++    sk_seed: &[u8],
++    sk_prf: &[u8],
++    pk_seed: &[u8],
++    sl_root: &[u8],
++    opt_rand: Option<&[u8]>,
++    p: &SlhParams,
++) -> Vec<u8> {
++    assert!(ctx.len() < 256);
++    let prefix = [0u8, ctx.len() as u8];
++    let mut m: Vec<&[u8]> = vec![&prefix, ctx];
++    m.extend_from_slice(message);
++    slh_dsa_sign_internal::<S>(&m, sk_seed, sk_prf, pk_seed, sl_root, opt_rand, p)
++}
++
++/// The internal form: signs exactly the bytes given, with no context prefix.
++/// This is what FIPS 205 calls `slh_sign_internal`, and what NIST's ACVP
++/// vectors exercise.
++#[allow(clippy::too_many_arguments)]
++pub fn slh_dsa_sign_internal<S: HashSuite>(
++    m: &[&[u8]],
++    sk_seed: &[u8],
++    sk_prf: &[u8],
++    pk_seed: &[u8],
++    sl_root: &[u8],
++    opt_rand: Option<&[u8]>,
++    p: &SlhParams,
++) -> Vec<u8> {
++    let r = S::prf_msg_sl(sk_prf, opt_rand.unwrap_or(pk_seed), m);
++    let (fors_digest, tree, leaf) = digest_message::<S>(&r, pk_seed, sl_root, m, p);
++    let mut adrs = Adrs::new();
++    adrs.set_tree_address(tree).set_payload0(leaf);
++    let fors_sig = fors_sign::<S>(&fors_digest, sk_seed, pk_seed, &mut adrs, p);
++    let fors_pk = fors_pubkey_from_sig::<S>(&fors_sig, &fors_digest, pk_seed, &mut adrs, p);
++    let ht = hypertree_sign::<S>(&fors_pk, sk_seed, pk_seed, tree, leaf, p);
++    let mut out = Vec::with_capacity(p.signature_size());
++    out.extend_from_slice(&r);
++    out.extend_from_slice(&fors_sig);
++    out.extend_from_slice(&ht);
++    out
++}
++
++/// Verifies a signature made with the context prefix.
++pub fn slh_dsa_verify<S: HashSuite>(
++    message: &[&[u8]],
++    sig: &[u8],
++    ctx: &[u8],
++    pk_seed: &[u8],
++    sl_root: &[u8],
++    p: &SlhParams,
++) -> bool {
++    if ctx.len() >= 256 {
++        return false;
++    }
++    let prefix = [0u8, ctx.len() as u8];
++    let mut m: Vec<&[u8]> = vec![&prefix, ctx];
++    m.extend_from_slice(message);
++    slh_dsa_verify_internal::<S>(&m, sig, pk_seed, sl_root, p)
++}
++
++/// The internal form, matching FIPS 205 `slh_verify_internal`.
++pub fn slh_dsa_verify_internal<S: HashSuite>(
++    m: &[&[u8]],
++    sig: &[u8],
++    pk_seed: &[u8],
++    sl_root: &[u8],
++    p: &SlhParams,
++) -> bool {
++    if sig.len() != p.signature_size() {
++        return false;
++    }
++    let r = &sig[..N];
++    let fors_sig = &sig[N..N + p.fors_signature_size()];
++    let ht = &sig[N + p.fors_signature_size()..];
++    let (fors_digest, tree, leaf) = digest_message::<S>(r, pk_seed, sl_root, m, p);
++    let mut adrs = Adrs::new();
++    adrs.set_tree_address(tree).set_payload0(leaf);
++    let fors_pk = fors_pubkey_from_sig::<S>(fors_sig, &fors_digest, pk_seed, &mut adrs, p);
++    hypertree_verify::<S>(&fors_pk, ht, pk_seed, tree, leaf, sl_root, p)
++}
+diff --git a/supporting_crates/dev-shrincs/src/wots.rs b/supporting_crates/dev-shrincs/src/wots.rs
+new file mode 100644
+index 0000000..fd28ae9
+--- /dev/null
++++ b/supporting_crates/dev-shrincs/src/wots.rs
+@@ -0,0 +1,354 @@
++//! The two one-time signatures, over their one real difference.
++//!
++//! A Winternitz signature is the same machinery either way: derive a secret per
++//! chain, walk each chain to the index the digest dictates, and let the
++//! verifier walk the rest. What separates WOTS-TW from WOTS+C is only how the
++//! digest becomes those indexes, and that is what [`WotsVariant`] captures.
++//!
++//! * [`WotsTw`] appends three checksum chains, so raising a message index
++//!   forces a checksum index down, which would mean inverting a chain.
++//! * [`WotsC`] appends nothing and instead admits only index vectors summing
++//!   to [`WOTS_C_CONSTANT_SUM`], found by grinding a counter that the signature
++//!   then carries. Raising one index requires lowering another, and the number
++//!   of chain steps a verifier walks becomes fixed at `32*15 - 240 = 240` for
++//!   every message, which is what lets consensus price the worst case.
++//!
++//! The spec-named functions below are thin wrappers over the shared core, so
++//! the code still reads beside the draft while the walking logic exists once.
++
++use alloc::vec::Vec;
++use crate::adrs::*;
++use crate::hash::{base_2b, Hash, HashSuite};
++use crate::params::*;
++
++fn chain<S: HashSuite>(
++    node: Hash,
++    start: u32,
++    steps: u32,
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++    ty: u8,
++) -> Hash {
++    adrs.set_type(ty);
++    let mut node = node;
++    for j in start..start + steps {
++        adrs.set_payload2(j);
++        node = S::f(pk_seed, adrs, &node);
++    }
++    node
++}
++
++/// What distinguishes one Winternitz variant from another.
++pub trait WotsVariant {
++    const CHAIN_COUNT: usize;
++    const CHAIN_BITS: usize;
++    /// Address types for chain steps, for compressing the chain ends, and for
++    /// deriving the chain secrets.
++    const T_HASH: u8;
++    const T_PK: u8;
++    const T_PRF: u8;
++    /// Bytes the signature carries ahead of the chain values.
++    const PREFIX: usize;
++
++    fn chains_size() -> usize {
++        Self::CHAIN_COUNT * N
++    }
++    fn max_index() -> u32 {
++        (1 << Self::CHAIN_BITS) - 1
++    }
++
++    /// Derives the secret for chain `i`.
++    ///
++    /// `structure` is read by the caller once, before any chain is walked. It
++    /// has to be: WOTS+C clears the payload after each derivation, so by the
++    /// second chain the address no longer carries it.
++    fn secret<S: HashSuite>(
++        sk_seed: &[u8],
++        pk_seed: &[u8],
++        adrs: &mut Adrs,
++        i: u32,
++        structure: [u8; 2],
++    ) -> Hash;
++
++    /// Signer side: the chain indexes, and the prefix a verifier needs to
++    /// recover them. `None` only where a variant can fail to encode.
++    fn encode_sign<S: HashSuite>(
++        pk_seed: &[u8],
++        digest: &[u8],
++        adrs: &mut Adrs,
++    ) -> Option<(Vec<u8>, Vec<u32>)>;
++
++    /// Verifier side: the same indexes, from the digest and that prefix.
++    fn encode_verify<S: HashSuite>(
++        pk_seed: &[u8],
++        digest: &[u8],
++        adrs: &mut Adrs,
++        prefix: &[u8],
++    ) -> Option<Vec<u32>>;
++
++    /// Puts the address into the state chain iteration expects before
++    /// verification walks it. Only WOTS+C needs this: its signer left tree
++    /// structure bytes in the payload and iterated the chains after clearing
++    /// them. WOTS-TW must *not* clear it, because the caller put the XMSS
++    /// keypair index in that field and the chain hashes depend on it.
++    fn prepare_verify(_adrs: &mut Adrs) {}
++}
++
++// ------------------------- the shared machinery -------------------------
++
++/// Walks every chain to its end. The public key is the compression of those
++/// ends, which is what a Merkle leaf holds.
++pub fn pubkey_gen<S: HashSuite, V: WotsVariant>(
++    sk_seed: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++) -> Hash {
++    let structure = adrs.structure();
++    let mut chains = Vec::with_capacity(V::chains_size());
++    for i in 0..V::CHAIN_COUNT {
++        let sk = V::secret::<S>(sk_seed, pk_seed, adrs, i as u32, structure);
++        chains.extend_from_slice(&chain::<S>(sk, 0, V::max_index(), pk_seed, adrs, V::T_HASH));
++    }
++    adrs.set_type(V::T_PK).zero_payload12();
++    S::t(pk_seed, adrs, &[&chains])
++}
++
++/// Walks each chain to the index the digest dictates, stopping there.
++pub fn sign<S: HashSuite, V: WotsVariant>(
++    digest: &[u8],
++    sk_seed: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++) -> Option<Vec<u8>> {
++    let structure = adrs.structure();
++    let (prefix, idx) = V::encode_sign::<S>(pk_seed, digest, adrs)?;
++    debug_assert_eq!(prefix.len(), V::PREFIX);
++    let mut sig = Vec::with_capacity(V::PREFIX + V::chains_size());
++    sig.extend_from_slice(&prefix);
++    for (i, &index) in idx.iter().enumerate() {
++        let sk = V::secret::<S>(sk_seed, pk_seed, adrs, i as u32, structure);
++        sig.extend_from_slice(&chain::<S>(sk, 0, index, pk_seed, adrs, V::T_HASH));
++    }
++    Some(sig)
++}
++
++/// Finishes each chain from where the signature stopped. Reaching the same
++/// ends as `pubkey_gen` is what verification means here.
++pub fn pubkey_from_sig<S: HashSuite, V: WotsVariant>(
++    sig: &[u8],
++    digest: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++) -> Option<Hash> {
++    if sig.len() < V::PREFIX + V::chains_size() {
++        return None;
++    }
++    let (prefix, values) = sig.split_at(V::PREFIX);
++    let idx = V::encode_verify::<S>(pk_seed, digest, adrs, prefix)?;
++    let mut chains = Vec::with_capacity(V::chains_size());
++    V::prepare_verify(adrs);
++    for (i, &index) in idx.iter().enumerate() {
++        adrs.set_payload1(i as u32);
++        let mut node = [0u8; N];
++        node.copy_from_slice(&values[i * N..(i + 1) * N]);
++        let steps = V::max_index() - index;
++        chains.extend_from_slice(&chain::<S>(node, index, steps, pk_seed, adrs, V::T_HASH));
++    }
++    adrs.set_type(V::T_PK).zero_payload12();
++    Some(S::t(pk_seed, adrs, &[&chains]))
++}
++
++// =============================== WOTS-TW ================================
++
++/// The checksum variant, used inside the stateless fallback.
++pub struct WotsTw;
++
++/// 32 message indexes followed by 3 checksum indexes.
++pub fn wots_tw_message_to_indexes(message: &[u8]) -> Vec<u32> {
++    let mut idx = base_2b(message, WOTS_TW_CHAIN_BITS, WOTS_TW_CHAIN_COUNT1);
++    let mut checksum = WOTS_TW_CHECKSUM_MAX - idx.iter().map(|&x| x as usize).sum::<usize>();
++    let mut csum = [0u32; WOTS_TW_CHAIN_COUNT2];
++    for i in 0..WOTS_TW_CHAIN_COUNT2 {
++        csum[WOTS_TW_CHAIN_COUNT2 - 1 - i] = (checksum % (1 << WOTS_TW_CHAIN_BITS)) as u32;
++        checksum >>= WOTS_TW_CHAIN_BITS;
++    }
++    idx.extend_from_slice(&csum);
++    idx
++}
++
++impl WotsVariant for WotsTw {
++    const CHAIN_COUNT: usize = WOTS_TW_CHAIN_COUNT;
++    const CHAIN_BITS: usize = WOTS_TW_CHAIN_BITS;
++    const T_HASH: u8 = SL_WOTS_TW_HASH;
++    const T_PK: u8 = SL_WOTS_TW_PK;
++    const T_PRF: u8 = SL_WOTS_TW_PRF;
++    const PREFIX: usize = 0;
++
++    fn secret<S: HashSuite>(
++        sk_seed: &[u8],
++        pk_seed: &[u8],
++        adrs: &mut Adrs,
++        i: u32,
++        _structure: [u8; 2],
++    ) -> Hash {
++        adrs.set_type(Self::T_PRF).set_payload1(i).set_payload2(0);
++        S::prf(pk_seed, sk_seed, adrs)
++    }
++
++    fn encode_sign<S: HashSuite>(
++        _pk_seed: &[u8],
++        digest: &[u8],
++        _adrs: &mut Adrs,
++    ) -> Option<(Vec<u8>, Vec<u32>)> {
++        Some((Vec::new(), wots_tw_message_to_indexes(digest)))
++    }
++
++    fn encode_verify<S: HashSuite>(
++        _pk_seed: &[u8],
++        digest: &[u8],
++        _adrs: &mut Adrs,
++        _prefix: &[u8],
++    ) -> Option<Vec<u32>> {
++        Some(wots_tw_message_to_indexes(digest))
++    }
++}
++
++pub fn wots_tw_pubkey_gen<S: HashSuite>(sk_seed: &[u8], pk_seed: &[u8], adrs: &mut Adrs) -> Hash {
++    pubkey_gen::<S, WotsTw>(sk_seed, pk_seed, adrs)
++}
++
++pub fn wots_tw_sign<S: HashSuite>(
++    message: &[u8],
++    sk_seed: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++) -> Vec<u8> {
++    sign::<S, WotsTw>(message, sk_seed, pk_seed, adrs).expect("WOTS-TW encoding cannot fail")
++}
++
++pub fn wots_tw_pubkey_from_sig<S: HashSuite>(
++    sig: &[u8],
++    message: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++) -> Hash {
++    pubkey_from_sig::<S, WotsTw>(sig, message, pk_seed, adrs).expect("WOTS-TW encoding cannot fail")
++}
++
++// =============================== WOTS+C =================================
++
++/// The constant-sum variant, used by the stateful path.
++pub struct WotsC;
++
++/// Searches the 16-bit counter for a digest whose 32 chain indexes sum to
++/// `WOTS_C_CONSTANT_SUM`. Succeeds after about 66 attempts on average; the
++/// draft's parameters put the chance of exhausting all 2^16 below 2^-1450.
++pub fn wots_c_grind<S: HashSuite>(
++    pk_seed: &[u8],
++    digest: &[u8],
++    adrs: &mut Adrs,
++) -> Option<(u16, Vec<u32>)> {
++    adrs.set_type(SF_WOTS_C_GRIND);
++    for i in 0..=u16::MAX {
++        let hashed = S::h_grind(pk_seed, adrs, digest, i);
++        let idx = base_2b(&hashed, WOTS_C_CHAIN_BITS, WOTS_C_CHAIN_COUNT);
++        if idx.iter().map(|&x| x as usize).sum::<usize>() == WOTS_C_CONSTANT_SUM {
++            return Some((i, idx));
++        }
++    }
++    None
++}
++
++/// Recomputes the indexes a counter claims, and rejects any that miss the sum.
++pub fn wots_c_map_digest<S: HashSuite>(
++    pk_seed: &[u8],
++    digest: &[u8],
++    adrs: &mut Adrs,
++    counter: u16,
++) -> Option<Vec<u32>> {
++    adrs.set_type(SF_WOTS_C_GRIND);
++    let idx = base_2b(
++        &S::h_grind(pk_seed, adrs, digest, counter),
++        WOTS_C_CHAIN_BITS,
++        WOTS_C_CHAIN_COUNT,
++    );
++    (idx.iter().map(|&x| x as usize).sum::<usize>() == WOTS_C_CONSTANT_SUM).then_some(idx)
++}
++
++impl WotsVariant for WotsC {
++    const CHAIN_COUNT: usize = WOTS_C_CHAIN_COUNT;
++    const CHAIN_BITS: usize = WOTS_C_CHAIN_BITS;
++    const T_HASH: u8 = SF_WOTS_C_HASH;
++    const T_PK: u8 = SF_WOTS_C_PK;
++    const T_PRF: u8 = SF_WOTS_C_PRF;
++    /// The two-byte grinding counter.
++    const PREFIX: usize = 2;
++
++    /// Note the structure bytes going in and the payload being cleared after.
++    /// The address `PRF` sees carries the tree shape; the address the chain
++    /// iteration sees does not, which is why a verifier never needs the shape.
++    fn secret<S: HashSuite>(
++        sk_seed: &[u8],
++        pk_seed: &[u8],
++        adrs: &mut Adrs,
++        i: u32,
++        structure: [u8; 2],
++    ) -> Hash {
++        adrs.set_type(Self::T_PRF)
++            .set_structure(structure)
++            .set_payload1(i)
++            .set_payload2(0);
++        let sk = S::prf(pk_seed, sk_seed, adrs);
++        adrs.zero_payload0();
++        sk
++    }
++
++    fn encode_sign<S: HashSuite>(
++        pk_seed: &[u8],
++        digest: &[u8],
++        adrs: &mut Adrs,
++    ) -> Option<(Vec<u8>, Vec<u32>)> {
++        let (counter, idx) = wots_c_grind::<S>(pk_seed, digest, adrs)?;
++        Some((counter.to_be_bytes().to_vec(), idx))
++    }
++
++    fn encode_verify<S: HashSuite>(
++        pk_seed: &[u8],
++        digest: &[u8],
++        adrs: &mut Adrs,
++        prefix: &[u8],
++    ) -> Option<Vec<u32>> {
++        wots_c_map_digest::<S>(
++            pk_seed,
++            digest,
++            adrs,
++            u16::from_be_bytes([prefix[0], prefix[1]]),
++        )
++    }
++
++    fn prepare_verify(adrs: &mut Adrs) {
++        adrs.zero_payload0();
++    }
++}
++
++pub fn wots_c_pubkey_gen<S: HashSuite>(sk_seed: &[u8], pk_seed: &[u8], adrs: &mut Adrs) -> Hash {
++    pubkey_gen::<S, WotsC>(sk_seed, pk_seed, adrs)
++}
++
++pub fn wots_c_sign<S: HashSuite>(
++    digest: &[u8],
++    sk_seed: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++) -> Option<Vec<u8>> {
++    sign::<S, WotsC>(digest, sk_seed, pk_seed, adrs)
++}
++
++pub fn wots_c_pubkey_from_sig<S: HashSuite>(
++    sig: &[u8],
++    digest: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++) -> Option<Hash> {
++    pubkey_from_sig::<S, WotsC>(sig, digest, pk_seed, adrs)
++}
+diff --git a/system_hooks/Cargo.toml b/system_hooks/Cargo.toml
+index c25afd6..ada5836 100644
+--- a/system_hooks/Cargo.toml
++++ b/system_hooks/Cargo.toml
+@@ -10,6 +10,8 @@ keywords.workspace = true
+ categories.workspace = true
+ 
+ [dependencies]
++dev-shrincs = { path = "../supporting_crates/dev-shrincs", optional = true }
++sha2 = { version = "0.10", default-features = false, optional = true }
+ zk_ee = { path = "../zk_ee", default-features = false }
+ ruint = { workspace = true, default-features = false }
+ arrayvec = { workspace = true, default-features = false }
+@@ -20,6 +22,7 @@ strum_macros = { workspace = true }
+ paste = { workspace = true }
+ 
+ [features]
++dev-shrincs-claim = ["evm_interpreter/dev-shrincs-claim","dep:dev-shrincs","dep:sha2"]
+ slh_dsa_precompile = ["evm_interpreter/slh_dsa_precompile"] # SYSCOIN: precompile 0x101
+ cycle_marker = ["cycle_marker/log_to_file"]
+ delegation = ["zk_ee/delegation", "evm_interpreter/delegation"]
+diff --git a/system_hooks/src/call_hooks/dev_shrincs_claim.rs b/system_hooks/src/call_hooks/dev_shrincs_claim.rs
+new file mode 100644
+index 0000000..b834d9f
+--- /dev/null
++++ b/system_hooks/src/call_hooks/dev_shrincs_claim.rs
+@@ -0,0 +1,42 @@
++use evm_interpreter::ERGS_PER_GAS;
++use sha2::{Digest, Sha256};
++use zk_ee::common_traits::TryExtend;
++use zk_ee::system::{
++    base_system_functions::SystemFunction, errors::subsystem::SubsystemError, Computational, Ergs,
++    Resources,
++};
++use zk_ee::{define_subsystem, interface_error};
++
++define_subsystem!(DevShrincsClaim, interface ClaimError { InvalidEncoding, KeyMismatch, InvalidSignature });
++
++pub struct DevShrincsClaim;
++
++impl<R: Resources> SystemFunction<R, DevShrincsClaimErrors> for DevShrincsClaim {
++    fn execute<D: TryExtend<u8> + ?Sized, A: core::alloc::Allocator + Clone>(
++        input: &[u8],
++        _: &mut D,
++        resources: &mut R,
++        _: A,
++    ) -> Result<(), SubsystemError<DevShrincsClaimErrors>> {
++        // Development-only fixed charge. Activation requires worst-case guest metering.
++        resources.charge(&R::from_ergs_and_native(
++            Ergs(250_000 * ERGS_PER_GAS),
++            R::Native::from_computational(100_000_000),
++        ))?;
++        let (header, signature) = input
++            .split_at_checked(112)
++            .ok_or_else(|| interface_error!(ClaimError::InvalidEncoding))?;
++        let (key, rest) = header.split_at(32);
++        let (digest, raw_key) = rest.split_at(32);
++        let pk: &[u8; 48] = raw_key
++            .try_into()
++            .map_err(|_| interface_error!(ClaimError::InvalidEncoding))?;
++        if &Sha256::digest(pk)[..] != key {
++            return Err(interface_error!(ClaimError::KeyMismatch));
++        }
++        if !dev_shrincs::verify(digest, signature, b"", pk) {
++            return Err(interface_error!(ClaimError::InvalidSignature));
++        }
++        Ok(())
++    }
++}
+diff --git a/system_hooks/src/call_hooks/mod.rs b/system_hooks/src/call_hooks/mod.rs
+index 2c4c228..42a0637 100644
+--- a/system_hooks/src/call_hooks/mod.rs
++++ b/system_hooks/src/call_hooks/mod.rs
+@@ -2,6 +2,8 @@ pub mod contract_deployer_temp;
+ #[cfg(feature = "fri_precompile")]
+ pub mod fri_precompile;
+ pub mod l1_messenger;
++#[cfg(feature = "dev-shrincs-claim")]
++pub mod dev_shrincs_claim;
+ pub mod precompiles;
+ pub mod set_bytecode_on_address;
+ // TODO: temporary solution, should be removed before the release
+diff --git a/system_hooks/src/lib.rs b/system_hooks/src/lib.rs
+index 91cddd1..6773607 100644
+--- a/system_hooks/src/lib.rs
++++ b/system_hooks/src/lib.rs
+@@ -231,6 +231,14 @@ where
+         >(hooks, P256_VERIFY_PREHASH_HOOK_ADDRESS_LOW)?;
+     }
+ 
++    #[cfg(feature = "dev-shrincs-claim")]
++    add_precompile::<
++        _,
++        _,
++        call_hooks::dev_shrincs_claim::DevShrincsClaim,
++        call_hooks::dev_shrincs_claim::DevShrincsClaimErrors,
++    >(hooks, DEV_SHRINCS_CLAIM_ADDRESS_LOW)?;
++
+     #[cfg(feature = "slh_dsa_precompile")]
+     {
+         // SYSCOIN: fixed-parameter SLH-DSA-SHA2-128-24 verifier at 0x101.
+diff --git a/tests/fuzzer/Cargo.lock b/tests/fuzzer/Cargo.lock
+index 7b1910b..94097dc 100644
+--- a/tests/fuzzer/Cargo.lock
++++ b/tests/fuzzer/Cargo.lock
+@@ -3239,6 +3239,13 @@ dependencies = [
+  "unicode-xid",
+ ]
+ 
++[[package]]
++name = "dev-shrincs"
++version = "0.1.0"
++dependencies = [
++ "sha2 0.10.9",
++]
++
+ [[package]]
+ name = "digest"
+ version = "0.9.0"
+@@ -8402,11 +8409,13 @@ dependencies = [
+ name = "system_hooks"
+ version = "0.1.0"
+ dependencies = [
++ "dev-shrincs",
+  "arrayvec",
+  "cycle_marker",
+  "evm_interpreter",
+  "paste",
+  "ruint",
++ "sha2 0.10.9",
+  "strum_macros",
+  "zk_ee",
+ ]
+diff --git a/tests/instances/precompiles/Cargo.toml b/tests/instances/precompiles/Cargo.toml
+index e847efd..50074b8 100644
+--- a/tests/instances/precompiles/Cargo.toml
++++ b/tests/instances/precompiles/Cargo.toml
+@@ -18,5 +18,6 @@ forward_system = { path = "../../../forward_system" }
+ sha2 = "0.10" # SYSCOIN: authenticate the checked SLH-DSA KAT fixture.
+ 
+ [features]
++dev-shrincs-claim = ["forward_system/dev-shrincs-claim"]
+ cycle_marker = ["rig/cycle_marker"]
+ default = []
+diff --git a/tests/instances/precompiles/fixtures/shrincs/fallback.hex b/tests/instances/precompiles/fixtures/shrincs/fallback.hex
+new file mode 100644
+index 0000000..a1a246e
+--- /dev/null
++++ b/tests/instances/precompiles/fixtures/shrincs/fallback.hex
+@@ -0,0 +1 @@
++636e3b6c802c1fb8dadc63301aa955b3528ac378dcc0244ca167957a130a99a5ef3444356fd3f525c49696237810c6346ba6ebb74bcd60f93858728db47742685d6a311f5d076f61003cafcae80118a5be661ea3ea0c57918aee73968f6b9049a6ca74bc25e60d41ac7bc52f023139c4ffd2254aba5ff184808c0c495b312afcba2de61767e0808c571decf2340090827a70de5e1ac7942223e7e0d886be50a2c54f77dddc65c04639c17ab058222a0b62d97a53e6151a0ca035d91ca17acbce4e99accd7568435191ec3cdc09a5471a1a88fceaeca0984f319d1e185812b3e03bbfbea3f1cfea43276c051bb083bf97be69a31ebcf7d9393bf29a390aba469cd4c342d7180a3a6d095fd84088fe88b32845d57ffd567b772a7984661e952aabc7875c0f7849679d117c6e22ed378bf0d63f8319aada9695240c09bab267b52321c432df4e31d38b581b3dfa744900478914ea5e110d6ec472239774320b3af7cbed3bdd36579ff085780a96f10a6c296dedee80e691809a3e8d73ae083e1708369e9f271592820e8794fb989c10ff19ecdb41804eaf34594c589b1948881f5b65c8cbb047694d15e4adce024a483278572da85d2357310287db9dcce52a0bb9641e1864bd7f3d011d6fe49bf78e0dda62a3ae52ec9bdcfff66d6d4f922b7c357d7a091b612db3bbd860625fffae56c8bb7899e4e2abea90794fe9186077e9b8ee53152930cf671fc9312bbe006849d7e0aade9c9911c97c3f2e54c751fef0912a75829d410a3faa32128e4cac60c88b87611ad0512432539e0adfb3ac38e6434dacab2f189730eab23f1e857a1eecf4c151db071aae620588f05c4fe22c4da9c415c78c82514a71a343d7e5d5b1572d06551933726abc1afe625b6553c3cf3a1efadd08ff26665441e51db5766ab267994f3fb3f525f00688bf5a6110bb960f8b4dd5bec7d5e493f489a2779b54cc134ba5b1319085707ea003d2b81bc609ec3ebb3fe190d66ac4baa38c63374fc6568661e740ebab59b66256da6845bb69d3541af0b4f711b3608c408c4917882511be5a4f4185e82d2217957165ea776ddf7efc1839098156c80148e2b284c0f9733b4103781393653d5fc4d91d79e7ae0e56556bdd47e1ec5ea4ec74a0d5d92a63b4d3fa64cf1e63fdae277f50ae20bd8728de2d552e2a5f02342e65e934f5815fd7838b3368e2eefe48cc729dda49ce204e47e7a46958901a663b8f0826495c373025e26ce6428f23e3ff07d0278017ad202f2c8ff1bec78601e44adcd58fcd7c22a08f2c977cee45fda7ac2c875751a1bea76dd83b1b9070da071bd22c3c1627193b6f0b3e0e2ea120ec34fcb7abe5205731b0fdd75b6be0b57d973339219b72eb69c2baa5df46cbe305d73fb028174a7d837d49a5474eb4e9699fe59eedeac58557c3d493e53c49f25aae0197610e949f4f1ed066acfefe8411dbf6777113abaa9cfc2968a728ba890daebc1654d40ce6a2d1109e74d2d2e0fd688941477e1f4a87cb0112672df2333fb73992a4b61c5efd0aac89f66e34b3034af21bc551f17acf088ba2861fe6effa4182c1a3399e4da1a72b9f686c64a559c3029a87d90f72e0a2578da8ef0685b80fbcc9374eef8a052e401e611ee04553be4a7be1bbe64befe16574d7b254679039de454a5d417d6b5922ad7932830a5aeae4417837229016bdeba16b971afcd7ccf695099540a4d2ea29dee9d3471739560db5c39e004745412dae6a6d82d543b58c2d308d563cb87805d0eb316c16ed4d6e547e9fc51e6eaeca3db2eb7e42f917425bb449e521e80e52a6c3b00fb299b1e5864be971f49cc8ee52b5a66b094c759c5ab9d7cee1e59087d812fec877a974e852e09a56acac4c2e34fe5bcbc016ab769dc5fff435360562cdeb845d50a8960548263194296753e5ebc2e3d03bc3f4243d98812c4ab250716ef1d7566547069c92fe0a4ef44bb95ba5101754098fcc33d4b5c76e004d3ed40744080937fe29f55d05213ea666c92da852eceeb60188775b7c0689d2ea95540ecefccbd51785a9d3af25225b0d0465597767ef79905dcdfb3a70cc44d191c5b7bb3c62ca9d18409be9924503d54d4f98bd5fc80d7e86c252fbbf36b687296bddf0d157915377b7bd52388735d14cf95eb7f466845729f90ac9dcbeeeadcb8fa7cff7a367416b88fe73f934265f7d05a183845e0771fa87f3c946c4b30945d0b5521c2e7e629af841f5852aeeefc8f88b22b303920c4836759db07ee97212ba4f40bda8dcdc8c01132f6f03edab7e240925873b32d81f14e244900a3ba55792beb68404a21bc7992074715952e8c74bad26ea21a0c0ea81e7e4f63d7eb3ef7e46eb6804a1e2a1a05fb68c02c7ff95681d0bf173c0429fbe5653ccfb8506e74b6e577881949c62c5dae7d6cc7e3cc1a8944d47a7e7f859cfb24aa6ac60688ece2f88fca65b0b01cf2aa2765487314406baae52273d13f742389a6bf9cb93b7bdae059b8d0f3fba96aeaf474da931b522a543ec097f2889c6b1365cc57eebb016c722a0b90970a665cf25bec3e9b80203c333ec9b0452962af57f1e249726ee9d94581d8038c7c37b261528923a1be3b5eb0c6f39391e6eab158043854d13a0bcd32bcf377576ce98664d0af35be8373d2a7640f64287a2d8aa611da9fc1038deab3616860cbec3305084d166962f762533e78cc22360d7e4dce5f5cb31bd244336a8945e32b0cf3978f5b3a057c880938bca9fa0289264087b3f40cd3b308c6affaa05e66d02307b767d928a22c2cd34edea39ffbfcb80ec79f12ec88a8044db341e08f651519f6ab5bd4ad4f3b7921c5487f65a8e53a156f7331d93b2d41875da39cf0bbe646663975aa77f301b982c78ae21b090866082ba937cf318721d89b1be59429309cbaf7451cc9441c45a677ae3a4a970059b2f34c0918d34b483e99dc4b7f6ea72cd069dc028a1110dd681518b5c78cf5c194359ba16514971fe787bd386f7e93f32006578e97b98418c74f85db9b6cedc7f885dd94fd217726a4a77935c915ace4e835ea988a3940c1d3911a76d1e412ab002f10c0319793665517e8648b07638b705e4433990b55489ce74331acc88030a3ace6e8dd8a4747ea7f7c14cb97f4d922a5acd18ef3f8359ac7e98d8ad8725f5f196fe02e60f42b1aab420e0cd2cdcfc0c55f182b8c394b7576b6f252be67040939a0387cd3e2c2dc8270609720f7f41364ac4fa9377767105704a230e7d2e0ecbaafaca8967ba604567b239ed1c532c0118d3046bba1b63deb1e67eecaacb35d1417a57d84f3a7051059354b7183ab00055ccc10fe768aa65dc7dbccfc503a5a3a32ed7013412ea67804febc61d03b9afcab58840e82eed59df577194be4c333a0112b75dea0ae78c1caed4491e2f9471e235cde1a1271015f1e70d153d069d62571f5b2f425ab7f638965c6008affb5aa70af45f8e0e6eee4266831748b39b88beaf81bb554a91261faff63d309fc5ca24cebdadabba6ef6143c8fcedaf7ebce2df2767a9286b8b2d8d143e9cd6724edf8e8a33071a33719a530884208def0c7be842898915e7da525c7a073729203688186256899481050f27837a348471280b4aa918bcfe83855e1746b2a75b2f166b2c3159b683685da8f4ec6ac451495ad6e84702e0a36c7169d96610121fbe51dbadd6db8a4cf3e11c219aa81ebdab96a0bcca22d6146ef9137863b201c4326ff9419194bf48fdb81c462b5d3f1eea4960884fd9fd266020b10f408a4d4f5b4831f2a3deac6f07301aca8ddd7910e1892f47ce9e4c22114cfff123142c1288f3cc11e347b3915543e4f4d800be53e35faed864c6af39cd27af46a5045b134ad8fc7eb932919f75efe43f933ae34560eee7748489f1c4a7140571a8a44b729ad0b05116bfa24743bee3703b1f1181be678779087947f76a6504f330e638c6de8b95a78f4d626a0febbc96a7e1b6b7aa83ad61c1d2a75787a77064d4d3a9eaa31f3da016ec8bdff26f5f551731dd3f34f25328e80973f1eb8bb422b9936efa7bfdbd37415d000239c6f35fd5a0c25b5f6eaa68da1a2824e8eeb55a9e575f894c8075623f3eb6126daad6bf719ca7ccdf56b328fc58e22b8ae6c2ecb14302d5e7c4f1f52f0d891f91197c0daf602cac32374a5d07bb03ceab816bb296479fa8b0cd8081d6170ccc8a852fd2e3d4712dc80ea634345064e4b45bfa072f09dedaf87bb20a93e47c5662670a9056ff014e2d9b38bfb33e570ea6a69d507ff359b087d613149aa4d51e77980d4f6bb374dbf22e8bbb89216bb7ec3b072744380b7a9caa773ca6a4383e858faa81f02dd6b5b31caaf624ab6dab2a71015a3c01b744bc11fce7be742c607a37362d87b310fbfb8cf83a875556da9144010d73d6cdb4ca27876fe46441688d4d596d91b4f2a05ad2ab60421383e97a5635f1594312bdec31276cc7742fff8fa709567453831785711f4bcd394740c35f82898b9d3994590da8d1557526a02d4d3a3f1021bad9debf64eaaf4d5d97736b442ef6755860bb01ba176b2d36d897f3eec4fb251386ea4e4e9deb2de540daca1ed08c8c4bce9471e9dfe8c6fcb668e0824e53559fa7c646f4de5aa6489ebeb26dab21e2532178d8c5ff7fb016a98d0be4f86f46ba48b501871d5acbf8b8fcea32d31685cdedaffdfc839e5601adf9e05bf765dccae45a404ae421004244826ca71422ff6827d08780c914a8d7bbf79617b377416ff3c2593dfffc3a57469c50d742b84e52bbc48c3e0f6c7a202f72e2f82a3549da122631e030bd50f847bd36771a64d05a506782a6ed888dc0774bfb31473e4fb88e24038a7909f15c777a765da4b73b7c06d8215987ad82e49ee2986959052ccc92e1dd50a80de44fd94c202311b2d1e155ddc65b9253e5d63159bda70f0c826525ff3dec4a5b593446ea59d87b9e66247b1612295e3397f5b578b681e7c7a035e6ff24dd230e9df77377589615e15a70a535627db0a21eba708c1ec4333fa61416caa789997b6e4af4499939987f1fb81fa0cf46227fd955cd70b6cfbc2b1beb6d0437c9f6e18350745876805f9134d1a30e68cdd214ce77a0b46a56f02c207239734cbdcff749dbd1f912424f37e8d1902ce749c02a9efb3e71d4a7855bce6c5a3249f14174646be2a786902bf1b5615a11c8d0bf95b0a90f96a9a8b9854ba5b9b533fdc43fe1de40ac1e0258c3d3e6778868ad91ba9e148680f822e9d1bd916e1d8d061f74571bf1411001b577863ac0b9faaf07c987c90f638420651feb606938dcd70301da34a34d0666328f971c1c6377ed0a402b1d3a54400a3924d422a598e0199dbbab4677d98fe3e34adf70b4f80048dd6ab817bd3c07c823d1252712491c138a7d685fa914b79be6b3c5b9f53465b4b599613638bbff1a5478307218748678a23b86ae50abdeed779aa0df2617993485be4948f51fc98c018161e70720c38321587d7b25d84a55a302d2640ea2e4fff5cdcebc4043bae9e6c27e03db0f253b3e0249b1dd7cfa9f1ab39ba5a76917e1850241c4a4b9ad93dafd52939b450b7e1fa62ff70f67fd7a05173f36c43cae329ed631e927f8676601d12ea1b31ea3e43384b36a094c1128d4922fa3c68f8b0a19d5af250a14c1329584c83362fd6fae088b5659f8e5b3de65c2408d35e356b0a429c301d6b6f7d46b0626ba5ae8e9a28ac8353844b67ee25874bde36c30eba32bcafae2d9e947e43a45152b249e3d927aaef2452306b1d4ace27abbda16d39ec5b43d87eef372c7003ea8408e819fa475a4cfd084ff7ab389f3650c1cbf26ded4907d066e93540212aaeb7069fb4e2518ffd81d602f6d80f97d77bee8ccec6ae128e87361fc66e17d68aa1d2988ed28345f2dcccc2188af83d3838e048529de48be95ee593474d01c32e4bb0e0290175f6bc175125fae812f8b91b90c588a75791dbdaaabb18d830c2b6252eec641f4f12f37c2c25fe444e9b754c149fba4e223f3aec2e76845577c5186921b5d017d56068f17927e4955c50ffcfda9314d106a561c61f0795daa4affdd1de4c4be67571b201fb0beb333f9f3c1cf0715b9f9a0d176937e5235d8610a7540017dc85f88ccadfa2c280eaabeeb711e688d10096ffe7253c9cb6d6da212ea84726d51299781e43e562ea3779da48a5ebd098b78021aa5976fb204f0e231a372ef19eba632d21659fdb615f8be7924fbfaf15c3b23463ae98d0c7b68b142fa389ab535a677b700afa91eb14d8c341cec69b4e7f8c8bfc031a620d4588ddd9ac824306ed7e28d83b9d8d1a723c5906caddcc6a467ce8c444118a926279dc37a00c5b80a0c321c333f0a9b7525cae842088ecab7c18a6ab34070ef18130e3fda42afdacef0745d610041df4155eed0ee93ad9d26218ae3bf6e48628c59d122a85397a5c5881a5caf37a226d7afb52839baa15cc94c5a453731a10409bbda48aceccc088199674206a1610cdc1e7739b6c7abe30cd7c541447ac3eb92c611302f5c38f079edf6c94d049c222ddba8d672ab4b7ba4d2f04edada532912ba874ed42597302058866e8ee2582495e107bf73aa7176d15fd649a8981c0d004f4eef14fa43a861966878185774667f43bb4c1341c0c81a08be8c7bac58d1e907cd18e2db77dee17309bc85d9798f9e3decae1104d8aee4467356b56296cf09c4f8cc502ccc6eef377752fb1c5ce5b20e16aa215cf7a7b9b506a0c00944345696094f603f0239dc333cfe3601906b1ee2016b9ffdce9b869ac3a958490b61e84a2228c567eeb15a3aa35fddb39d11f1ea7ed193d95ff59a039e3b5f0b45e4fa51ad823f6836a9af0202583a9e69a6522801351a7f3dec3b83835565be6a020eda45f18b20796686fef53c6eed4e515a4d38cdc6f4fb9ed68ed8c04a4abc964a3334a7c008e4b6083d03ba79a42191082170c31d8e49e9037703d075c05e161b69cfb17cc3a5f06406eaba7859676665479b1ccc6f765a51840c87cdd703e2a3ac302235bba59ba537d4f543c2617aba33c5769eba87e260c39c2fe540a1e5c4a69f007781b13abc76c7b712f94b0c2c93ddecf3ce14ca24e7c8caea816aca716710abdcc963857c051d325d5049714112623120403fcb2d58efe23df52d8c909868324567d0e984c646256e6eeaa30128d6e9804453661291b5a63b43a0cb7925bda0def559f7a18e495bafa17a4f94a6a7e63bb809dd119aac16896f420bee4afe8b512f2759a84e7247b94cd2167e1064c7abe45d937375dabc4fe5f0aa1773e265ed4b8486fbf21ad8e9bc7847bd62b9412ced8b58e1445be675eef43a6a74f4a3a185a056b89ddbeef3b6abe32279ff591720f7b273fdcb9857fa9f3ea06b98d348810b0966101d627206fd44f477fb1aa2d8b712e6414dd522b529a1562c6dcfd1d5651c18a823430b58d4ad84a6dace54f7074aff5fc0bc5d8874790c22ff6e98525326fa366138a1b3939c747a5b52b7f73b3b5aa3a526b3411a71f7d5e9ba9f7d9f5ec3c333d11cbcccff5ec54e11498aafb654f2013c598025b273e28429113a35a0867c79b1f82148a7444623d30f0e06a8e5c4ade897e959ffdae04663469a1b4d66e6d277715c2ef2a176f35eae526dcdff47fd1c67cbb7abb4a798981fe3a9492eb4aabe34d582d5315e88c705a36693e11bba91bb14a55d82a4f9b60f89b7408c9e2912ae278aa7f6ac997fe976eb41ffc672f44e6b17ec04d0c495048f7e220316098221c84c9a14fd0e55625f752cbbe8a8ddd0fe1152122cbaaa5570085a9638d9649b40e4ac40f1848e1bf7e1f410cea28197face876d3c5e91c88909c1d9adf4464ea04b2d4b6b08f04268aaa39ba44e2fa423f03915764df63130abc882006d9cc46cb73ba036bd1bdc746fb7dff3982fff90ce04b1e8b7a1a64136bb732c5bd22f6ed80c87457612d8c84efbc36745d5963a7e70566079434146d3b24155f0277fb3bdd2e26ab7fbe6c0deca131713f6b3bc65999eb2f1f4f0953992de0d7a76f9b82c01dc576df510e9d79aaa1b00b84869eb1d90f87f1f3c3895078fa427f1bd9e61eca3e41a6ac61010abc2e9a75b2b26b207431e8375638347f7c7667633ccb90ef5dc000b575d40b5c0517fd633c3ff7d0427eed6be41f0c90a4e3c1f61d2752eb6f4597d4dc179f540d29fee34fd1b8c6734036eca08591488e44430242f53301f792ae251f85ff11ff68345738a6eadec445d7bf33152bff205a07410c44cf7dc3d6730c2f87d7aa6ce7952f56cd0b5875f016e65856e7c0a21a6d94799d153cf6565925d06cc329fbb8f43c46cf2e5b0a3c95e18ba0f9476551b779bec022
+diff --git a/tests/instances/precompiles/fixtures/shrincs/shrincs.hex b/tests/instances/precompiles/fixtures/shrincs/shrincs.hex
+new file mode 100644
+index 0000000..5801a97
+--- /dev/null
++++ b/tests/instances/precompiles/fixtures/shrincs/shrincs.hex
+@@ -0,0 +1 @@
++636e3b6c802c1fb8dadc63301aa955b3528ac378dcc0244ca167957a130a99a5ef3444356fd3f525c49696237810c6346ba6ebb74bcd60f93858728db47742685d6a311f5d076f61003cafcae80118a5be661ea3ea0c57918aee73968f6b9049a6ca74bc25e60d41ac7bc52f023139c4feb11941e00787388118adc5e5d62b487a010093b90dc246ff22944ee9f74702352ccf7b1f0c319ed9067d16f5e4cc46735de8ce3a57d39787b9388aabfb0a8c3bb9d0393dc39e0c20a497629a2ed8b41a097f5d90de3d1df60bc83f532ef5ca22eaaf7f27f2edb9d4d96568be7955a2e08419ba6dc380317c3c2cb98ca79dd2a4d0353d99995ac9328a9bdba6e7e39e401fb5f3f4cbfa0d1c2cd6bcb5e0bcc8ec57e4c5c2daa106965b34125b9650a3b21c908e7a9caf623d7da5bacb707790bb1e8c449c4b4077b0fbed941ae1eb6bbb58d77a91a3889f78eb7a485064c4cdd0adf136d7ad5cb960976ebc46f740216b6822fb8a07ca51f008989ce6b7eac069e21e613734bc8aaae9b4d0f878c8b109a61a9f6c5481372cf7d8a2a3e26f75a6838260d0b1600289955a5b03bbedeb6e4608f9f7c806b7cfa0760e2c29d27caba5b2d65c5c7d1f02b45217a5ff38d7bf7f2e92283277337349d123c8404a52367ebfecae7380917f6117b3b37972100540a2a0c105965f320de3da4c8be6b16843e7ea8a40d8847150618dc97922246dcc4b078689f77fe1b050dd7e3256cc26f66ed39789ca4daef94dfac04c89e551e43fc080dfa0f01c0cde88c7e7ab145de5cfd5118b601af828f7924a3a49a2d3930631988806e532e4bacfb563d77ceca1e09878623a2c1c919e1f8220ef774ade7ea0a3b21141796bc6fe9473a516fee42013c2d7bea2332bf4d16646968b4e916b6562505d4e5c565b981fb207b3b4ccef2c
+diff --git a/tests/instances/precompiles/src/lib.rs b/tests/instances/precompiles/src/lib.rs
+index bb1c994..8ed025f 100644
+--- a/tests/instances/precompiles/src/lib.rs
++++ b/tests/instances/precompiles/src/lib.rs
+@@ -7027,3 +7027,67 @@ fn test_regression_p256_is_warm() {
+         rig::zksync_os_interface::types::ExecutionResult::Success { .. }
+     ));
+ }
++
++#[cfg(feature = "dev-shrincs-claim")]
++#[test]
++fn dev_shrincs_claim_direct_calls() {
++    use rig::zksync_os_interface::types::ExecutionResult;
++    let mut tester = TestingFramework::new().without_revm_consistency_check();
++    let wallet = tester.random_signer();
++    tester = tester
++        .with_balance(wallet.address(), U256::from(1_000_000_000_000_000_u64))
++        .with_block_context(BlockContext {
++            native_price: U256::ZERO,
++            eip1559_basefee: U256::from(25_000),
++            ..Default::default()
++        });
++    let target = address!("0000000000000000000000000000000000000102");
++    let mut cases = vec![];
++    for fixture in [
++        include_str!("../fixtures/shrincs/shrincs.hex"),
++        include_str!("../fixtures/shrincs/fallback.hex"),
++    ] {
++        let valid = hex::decode(fixture.trim()).unwrap();
++        cases.push((valid.clone(), true));
++        for i in [0, 32, 64, valid.len() - 1] {
++            let mut changed = valid.clone();
++            changed[i] ^= 1;
++            cases.push((changed, false));
++        }
++        cases.push((valid[..valid.len() - 1].to_vec(), false));
++        cases.push((valid[..111].to_vec(), false));
++        let mut long = valid;
++        long.push(0);
++        cases.push((long, false));
++    }
++    let txs = cases
++        .iter()
++        .enumerate()
++        .map(|(nonce, (input, _))| {
++            ZKsyncTxEnvelope::from_eth_tx(
++                TxLegacy {
++                    chain_id: 37u64.into(),
++                    nonce: nonce as u64,
++                    gas_price: 25_000,
++                    gas_limit: 500_000,
++                    to: TxKind::Call(target),
++                    value: Default::default(),
++                    input: input.clone().into(),
++                },
++                wallet.clone(),
++            )
++        })
++        .collect();
++    let result = tester.execute_block(txs);
++    assert_eq!(result.tx_results.len(), cases.len());
++    for (tx, (_, valid)) in result.tx_results.iter().zip(cases) {
++        let execution = &tx.as_ref().unwrap().execution_result;
++        match (valid, execution) {
++            (true, ExecutionResult::Success(_)) => {
++                assert!(tx.as_ref().unwrap().as_returned_bytes().is_empty())
++            }
++            (false, ExecutionResult::Revert(_)) => (),
++            other => panic!("unexpected claim result {other:?}"),
++        }
++    }
++}
+diff --git a/zksync_os/Cargo.lock b/zksync_os/Cargo.lock
+index 8e4e69b..7c984cb 100644
+--- a/zksync_os/Cargo.lock
++++ b/zksync_os/Cargo.lock
+@@ -875,6 +875,13 @@ dependencies = [
+  "syn 1.0.109",
+ ]
+ 
++[[package]]
++name = "dev-shrincs"
++version = "0.1.0"
++dependencies = [
++ "sha2",
++]
++
+ [[package]]
+ name = "digest"
+ version = "0.9.0"
+@@ -2163,11 +2170,13 @@ dependencies = [
+ name = "system_hooks"
+ version = "0.1.0"
+ dependencies = [
++ "dev-shrincs",
+  "arrayvec",
+  "cycle_marker",
+  "evm_interpreter",
+  "paste",
+  "ruint",
++ "sha2",
+  "strum_macros",
+  "zk_ee",
+ ]
+diff --git a/zksync_os/Cargo.toml b/zksync_os/Cargo.toml
+index 3ca671f..29eb525 100644
+--- a/zksync_os/Cargo.toml
++++ b/zksync_os/Cargo.toml
+@@ -45,6 +45,7 @@ panic = "abort"
+ debug = false
+ 
+ [features]
++dev-shrincs-claim = ["proof_running_system/dev-shrincs-claim"]
+ scalloc = ["proof_running_system/scalloc"]
+ print_debug_info = ["proof_running_system/error_origins", "proof_running_system/global-alloc"]
+ proving = ["crypto/proving", "proof_running_system/proving"]
