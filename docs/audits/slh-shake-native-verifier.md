@@ -14,6 +14,36 @@ charges fees and enforces the account's key state. The candidate provides only
 signature verification. Release activation requires a matching guest, verification
 key and settlement qualification.
 
+## First funding from Ethereum
+
+An Ethereum account can pay for a deposit to a different zkSYS account. Its L1
+signature authorizes the deposit. Subsequent zkSYS spends must be authorized by
+the destination account's PQ key. The current native ingress converts the
+beneficiary to a 20-byte address and submits empty L2 calldata. The ERC-20
+ingress also forwards a 20-byte beneficiary. Neither path transports a full
+birth commitment today. [Native ingress](https://github.com/syscoin/zksys-bridge/blob/20ceaab28220dce7c6b6a0d8fb53054adc180eb9/solidity/contracts/NativeIngressRouter.sol#L145-L186) · [ERC-20 ingress](https://github.com/syscoin/zksys-bridge/blob/20ceaab28220dce7c6b6a0d8fb53054adc180eb9/solidity/contracts/IngressRouter.sol#L283-L321)
+
+For a bridge-funded native account, the proposed first deposit authenticates
+the destination chain, account policy, signature suite and full 32-byte birth
+commitment. The destination verifies the derived address and installs the birth
+binding atomically with crediting the funds. Future deposits check the same
+immutable binding and preserve the current key and nonce. A conflicting deposit
+needs a recoverable principal refund even when a separate sponsor pays for gas.
+The fast and canonical paths must agree on the beneficiary and deliver each
+deposit once. These are integration requirements for the bridge and zkOS.
+
+## Contract signatures
+
+A contract calling `0x0102` supplies a public key and a digest. A successful
+result establishes that the key signed the digest. To authorize a permit for a
+particular account, the application also needs that account's authorization
+for the key or an authenticated claim bound to the permit. A contract cannot
+infer ownership of a stable 20-byte account from the verifier's boolean result.
+Ethereum's existing `ECRECOVER` interface uses secp256k1. Draft EIP-8151 proposes
+restricting its results for migrated accounts. Draft EIP-8141 discusses a
+possible future way to reference a previously verified claim inside the same
+transaction. [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151) · [EIP-8141](https://eips.ethereum.org/EIPS/eip-8141#ecrecover-from-claims)
+
 ## Reproduce the candidate
 
 From the server repository, specify a fresh checkout path:
