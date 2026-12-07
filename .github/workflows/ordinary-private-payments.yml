@@ -1,0 +1,48 @@
+name: Ordinary private payment server
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ordinary-private-payments.yml'
+      - 'scripts/prepare-ordinary-private-server.sh'
+      - 'scripts/test-ordinary-private-rpc.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ordinary-private-rpc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      ZKSYNC_USE_CUDA_STUBS: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install server prerequisites and restore the Rust cache
+        uses: ./.github/actions/runner-setup
+        with:
+          enable_cache: 'true'
+          save_cache: 'true'
+          cache_shared_key: ordinary-private-rpc-v1
+      - name: Verify the exact development checkout
+        run: bash scripts/prepare-ordinary-private-server.sh "$RUNNER_TEMP/ordinary-server"
+      - name: Compile the private fixture and run its wire regression
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          GATEWAY_DIR: ${{ runner.temp }}/ordinary-wrapper
+        run: |
+          cd "$RUNNER_TEMP/ordinary-server"
+          scripts/cargo-with-patched-zksync-os.sh ordinary -- build --locked -p zksync_os_server --example ordinary_private_fixture
+          scripts/cargo-with-patched-zksync-os.sh ordinary -- test --locked -p zksync_os_types --features reth real_private_birth_retains_witness_sender_and_id
+      - name: Submit signed calls, check fee budgets and reopen RocksDB
+        run: |
+          manifest=$(cd "$RUNNER_TEMP/ordinary-server" && cargo metadata --locked --format-version 1 | jq -er '.packages[] | select(.name == "forward_system") | .manifest_path')
+          fixtures=$(dirname "$(dirname "$manifest")")
+          test "$(git -C "$fixtures" rev-parse HEAD)" = 02496c417a239c86ccaac35d41b7290e78d29dbd
+          test "$(git -C "$fixtures" rev-parse 'HEAD^{tree}')" = bc32b5ec4c331e075e60a79c8f18b9c15c32837c
+          python3 scripts/test-ordinary-private-rpc.py "$GITHUB_WORKSPACE/target/debug/examples/ordinary_private_fixture" "$fixtures/api/tests/fixtures"

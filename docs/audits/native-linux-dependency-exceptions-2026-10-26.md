@@ -627,3 +627,7 @@ serde_json 1.0.157. Independently rebuilt guest binaries and text sections
 match their earlier SHA-256 digests on x86-64 Linux and arm64 macOS.
 The opt-in hook builds in a separate OS checkout and adds no crypto-bigint
 caller to the native Linux server graph.
+
+## Ordinary private development server on December 7
+
+Compared development head `64e6ae3ab996be0e6bae158d9207560cb42d64cc` with #402 at `ea7e4b6ee4b11acee2ee043e01c576da773cd115`. Its new preparation script applies the execution changes in a dedicated checkout. The default server sources, Cargo manifests and lock, compiler settings, native-library configuration and public V32 applicator are identical to #402. The private overlays add SHA-256 payment authentication and reuse the existing RocksDB replay layer. They add no calls to crypto-bigint, curve25519-dalek, or libz-sys. The locked all-feature Linux metadata and lockfile fingerprints match the previous review. Only the outer source fingerprint changes to include the new patches, fixture scripts and hosted job. Existing advisory dispositions and backend checks retain their previous scope.
