@@ -164,6 +164,12 @@ while its regeneration marker is present.
 
 ## Crypto-bigint applicability boundary
 
+On December 4 the advisory updated its recommended upgrade to 0.7.9 after
+0.7.6 through 0.7.8 were yanked for an unrelated breaking change. The advisory
+retains the same affected operations, impact, and patched range. The locked
+0.5.5 source and native callers reviewed below are unchanged.
+[RustSec revision](https://github.com/RustSec/advisory-db/commit/8dd68b7c17215d78c6e099d5b13e1443128276df)
+
 `crypto-bigint 0.5.5` is used by the signing dependency graph. That rules out an
 unused-dependency rationale, but does not establish that a routine described by
 RUSTSEC-2026-0387 processes a private signing value in this version.
