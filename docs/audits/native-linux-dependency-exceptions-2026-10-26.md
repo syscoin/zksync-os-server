@@ -573,3 +573,18 @@ package identities, features and other dependency edges agree with the previous
 graph. The existing `libz-sys` scope validator passes the new graph. The lock and
 advisory dispositions are unchanged. The guarded Linux scanners still need to
 pass on the resulting head.
+
+## 2026-12-07 serde_json parsing fixes
+
+The native server workspace now requires serde_json 1.0.157. The release fixes
+validation of raw JSON values constructed from maps and restores the depth limit
+when parsing nested JSON values. Both advisories applied to the previously
+locked 1.0.150. The all-features Linux graph enables the raw-value feature.
+
+Comparing locked metadata for x86_64-unknown-linux-gnu against server
+`58c4e54d39bc2edb0ad36faf1bd7b1e054e96f3e` found one new dependency edge.
+serde_json uses foldhash 0.2.0, which was already in the graph. All other
+package versions, Git revisions, dependency edges and resolved features match
+the previous review. This change adds no advisory exceptions.
+
+[RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html) · [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)
