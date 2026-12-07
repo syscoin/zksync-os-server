@@ -94,22 +94,3 @@ adaptation, accepts both fixtures, and rejects modified message, `R`, FORS,
 hypertree WOTS/authentication, short, and long cases. It is intentionally not a
 mandatory default workspace test because the independent source checkout must
 be supplied by the operator.
-
-### SLH-DSA-SHAKE-128-24 verifier
-
-`src/pali/SLHDSASHAKE12824Verifier.sol` calls the zkSYS SHAKE hook at
-`0x102`. The adapter uses the same public key, message and signature layout
-as the SHA2 adapter. It accepts only a successful 32-byte response equal to
-one. A network without the SHAKE hook therefore rejects signatures.
-
-Deploy a separate `PaliSLHDSAValidatorModule` with the SHAKE adapter address
-and its expected runtime code hash. Its constructor binds both immutably.
-Existing SHA2 installations retain their own adapter and native hook at
-`0x101`.
-
-To reproduce the candidate OS tree, run
-`scripts/prepare-slh-shake-os.sh /path/to/new/checkout` from the server
-repository root. The script checks the canonical V32 tree before applying the
-SHAKE patch and verifies the resulting Git tree. Activating this hook requires a
-guest built from the candidate, its matching verification key, and settlement
-qualification before Pali selects the SHAKE validator for that chain.
