@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::time::Instant;
 use zksync_os_types::{PubdataMode, SystemTxType, ZkTransaction};
 
@@ -73,13 +73,9 @@ const MAX_FUTURE_TIMESTAMP_SKEW: Duration = Duration::from_secs(5 * 60);
 pub fn deadline_from_block_timestamp(
     block_timestamp: u64,
     batch_timeout: Duration,
+    now_unix: u64,
 ) -> (Instant, u64) {
     let deadline_unix = block_timestamp.saturating_add(batch_timeout.as_secs());
-
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock before UNIX epoch")
-        .as_secs();
 
     if deadline_unix <= now_unix {
         // Deadline already passed (e.g. replaying old blocks after a restart).
@@ -108,6 +104,7 @@ pub fn deadline_from_block_timestamp(
 mod tests {
     use super::*;
     use alloy::primitives::{B256, U256};
+    use std::time::{SystemTime, UNIX_EPOCH};
     use zksync_os_contract_interface::InteropRoot;
     use zksync_os_types::SystemTxEnvelope;
 
@@ -193,6 +190,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn historical_settlement_clock_uses_the_same_one_day_ceiling() {
+        let first = 1_790_888_107;
+        let day = 86_400;
+        assert_eq!(
+            deadline_from_block_timestamp(first, ROOT_ONLY_MAX_AGE, first + 1).1,
+            first + day
+        );
+        let before = Instant::now();
+        let (expired, timestamp) =
+            deadline_from_block_timestamp(first, ROOT_ONLY_MAX_AGE, first + day + 1);
+        assert!(expired >= before && expired <= Instant::now());
+        assert_eq!(timestamp, first + day + 1);
+    }
+
     fn now_unix() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -203,7 +215,8 @@ mod tests {
     #[test]
     fn past_deadline_seals_immediately() {
         let now = Instant::now();
-        let (deadline, unix_deadline) = deadline_from_block_timestamp(1, Duration::from_secs(300));
+        let (deadline, unix_deadline) =
+            deadline_from_block_timestamp(1, Duration::from_secs(300), now_unix());
 
         assert!(deadline <= now + Duration::from_secs(1));
         assert!(unix_deadline >= now_unix().saturating_sub(1));
@@ -213,7 +226,8 @@ mod tests {
     fn current_timestamp_uses_configured_timeout() {
         let now = Instant::now();
         let timeout = Duration::from_secs(300);
-        let (deadline, unix_deadline) = deadline_from_block_timestamp(now_unix(), timeout);
+        let (deadline, unix_deadline) =
+            deadline_from_block_timestamp(now_unix(), timeout, now_unix());
 
         assert!(deadline >= now);
         assert!(deadline <= now + timeout + Duration::from_secs(1));
@@ -225,7 +239,8 @@ mod tests {
         let now = Instant::now();
         let timeout = Duration::from_secs(300);
         let future_timestamp = now_unix().saturating_add(60);
-        let (deadline, unix_deadline) = deadline_from_block_timestamp(future_timestamp, timeout);
+        let (deadline, unix_deadline) =
+            deadline_from_block_timestamp(future_timestamp, timeout, now_unix());
 
         assert!(deadline >= now + timeout);
         assert!(deadline <= now + timeout + Duration::from_secs(61));
@@ -237,7 +252,8 @@ mod tests {
         let now = Instant::now();
         let timeout = Duration::from_secs(300);
         let future_timestamp = now_unix().saturating_add(10 * 365 * 24 * 60 * 60);
-        let (deadline, unix_deadline) = deadline_from_block_timestamp(future_timestamp, timeout);
+        let (deadline, unix_deadline) =
+            deadline_from_block_timestamp(future_timestamp, timeout, now_unix());
 
         let max_delay = timeout + MAX_FUTURE_TIMESTAMP_SKEW;
         assert!(deadline >= now);
@@ -249,7 +265,8 @@ mod tests {
     fn extreme_future_timestamp_does_not_panic() {
         let now = Instant::now();
         let timeout = Duration::from_secs(300);
-        let (deadline, unix_deadline) = deadline_from_block_timestamp(u64::MAX, timeout);
+        let (deadline, unix_deadline) =
+            deadline_from_block_timestamp(u64::MAX, timeout, now_unix());
 
         let max_delay = timeout + MAX_FUTURE_TIMESTAMP_SKEW;
         assert!(deadline >= now);

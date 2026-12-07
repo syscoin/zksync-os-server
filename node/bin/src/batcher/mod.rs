@@ -72,6 +72,7 @@ pub struct Batcher<ReadState> {
     pub compact_edge_da_commit_target: Address,
     pub pubdata_limit_bytes: u64,
     pub batcher_config: BatcherConfig,
+    pub block_timestamp_offset_seconds: i64,
     pub pubdata_mode: PubdataMode,
     pub committed_batch_provider: CommittedBatchProvider,
     pub read_state: ReadState,
@@ -514,7 +515,11 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                                 self.batcher_config.batch_timeout,
                             ) {
                                 let (instant, unix_deadline) =
-                                    deadline_from_block_timestamp(first_block_timestamp, timeout);
+                                    deadline_from_block_timestamp(
+                                        first_block_timestamp,
+                                        timeout,
+                                        zksync_os_sequencer::execution::block_context_provider::unix_timestamp_seconds(self.block_timestamp_offset_seconds),
+                                    );
                                 // A wall-clock correction between blocks must not postpone an armed timer.
                                 if deadline.as_ref().is_none_or(|timer| instant < timer.deadline()) {
                                     tracing::info!(
