@@ -2113,10 +2113,10 @@ index c53469f..b92d58a 100644
 +}
 diff --git a/scripts/development/build-private-payment-guest.py b/scripts/development/build-private-payment-guest.py
 new file mode 100644
-index 0000000..b47b29f
+index 0000000..d060bc5
 --- /dev/null
 +++ b/scripts/development/build-private-payment-guest.py
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,67 @@
 +"""Build the separate, development-only RV32 executable into a runner directory."""
 +import argparse
 +from hashlib import sha256
@@ -2150,6 +2150,10 @@ index 0000000..b47b29f
 +# Keep path-specific arguments out of Cargo's crate disambiguators. Cargo
 +# hashes RUSTFLAGS when deriving local crate identities, before rustc remaps
 +# paths. Inject just the remapping options at the compiler boundary instead.
++# The manifest schema includes a base revision for staged development overlays.
++# Capture it before compilation, then report whether its tree is the actual input.
++branch = output(["git", "branch", "--show-current"])
++revision = output(["git", "rev-parse", "HEAD"])
 +with guest_source(repo) as (tree, snapshot):
 +    wrapper = snapshot / "scripts/development/remap-guest-rustc.py"
 +    # Cargo does not invalidate artifacts when a RUSTC_WRAPPER changes in place.
@@ -2176,8 +2180,6 @@ index 0000000..b47b29f
 +    name = f"app.{kind}"
 +    digest = sha256((destination / name).read_bytes()).hexdigest()
 +    manifest.extend([f"[{kind}]", f'path = "{name}"', f'sha256 = "{digest}"'])
-+branch = output(["git", "branch", "--show-current"])
-+revision = output(["git", "rev-parse", "HEAD"])
 +dirty = tree != output(["git", "rev-parse", revision + "^{tree}"])
 +manifest.extend(["[build]", 'profile = "release"', "git_branch = " + json.dumps(branch),
 +                 f'git_commit = "{revision}"', f'source_tree = "{tree}"', f'is_dirty = {str(dirty).lower()}'])
@@ -2231,10 +2233,10 @@ index 0000000..3c19b66
 +        yield tree, root
 diff --git a/scripts/development/private-payment-node.py b/scripts/development/private-payment-node.py
 new file mode 100644
-index 0000000..54d858c
+index 0000000..4ac55ec
 --- /dev/null
 +++ b/scripts/development/private-payment-node.py
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,338 @@
 +#!/usr/bin/env python3
 +"""Serve one private 31337 payment ledger on numeric loopback (Python 3.11+, POSIX).
 +
@@ -2264,7 +2266,6 @@ index 0000000..54d858c
 +import subprocess
 +import socket
 +import threading
-+import tempfile
 +import urllib.parse
 +
 +PROFILE = "shrincs-private-v1"
@@ -2505,6 +2506,8 @@ index 0000000..54d858c
 +        request_id = None
 +        try:
 +            q = parse(data)
++            if isinstance(q, dict) and "params" not in q:
++                q["params"] = {}
 +            exact(q, ("jsonrpc", "id", "method", "params"), BadEnvelope)
 +            require(q["jsonrpc"] == "2.0" and type(q["id"]) in (str, int) and isinstance(q["method"], str),
 +                    "invalid RPC envelope", BadEnvelope)
@@ -2544,12 +2547,18 @@ index 0000000..54d858c
 +    args.datadir.mkdir(mode=0o700, parents=True, exist_ok=True)
 +    with (args.datadir / "writer.lock").open("a") as lock, contextlib.ExitStack() as resources:
 +        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-+        with tempfile.TemporaryDirectory() as tmp:
-+            executable = Path(tmp) / "payment-ledger"
-+            shutil.copyfile(args.native, executable)
-+            require(digest(executable) == genesis["native_sha256"], "native digest mismatch")
-+            executable.chmod(0o700)
-+            native = resources.enter_context(contextlib.closing(Native(executable)))
++        # Mach-O can fault in signed pages after exec returns. Retain one
++        # digest-checked image in the private datadir for the child's lifetime.
++        executable = args.datadir / "payment-ledger"
++        require(digest(args.native) == genesis["native_sha256"], "native digest mismatch")
++        if not executable.exists():
++            staged = args.datadir / "payment-ledger.next"
++            shutil.copyfile(args.native, staged)
++            require(digest(staged) == genesis["native_sha256"], "native digest mismatch")
++            staged.chmod(0o700)
++            staged.replace(executable)
++        require(digest(executable) == genesis["native_sha256"], "stored native digest mismatch")
++        native = resources.enter_context(contextlib.closing(Native(executable)))
 +        with contextlib.closing(sqlite3.connect(args.datadir / "chain.sqlite")) as db:
 +            node = Node(db, native, genesis)
 +            with http.server.HTTPServer(("127.0.0.1", args.port), Handler) as server:
@@ -2769,7 +2778,7 @@ index 0000000..3dddcd9
 +    exercise(args.native, args.guest, "1028897001028897", False)
 +    print("Native payment, reverted action and durable replay passed.")
 diff --git a/scripts/security/dependency-review.json b/scripts/security/dependency-review.json
-index 5f96514..387146e 100644
+index 5f96514..9bb0578 100644
 --- a/scripts/security/dependency-review.json
 +++ b/scripts/security/dependency-review.json
 @@ -6,15 +6,16 @@
@@ -2788,7 +2797,7 @@ index 5f96514..387146e 100644
 -      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
 -      "graph_sha256": "bb9dcd948be2e782fe969bdda334c0429b01c4f8d597fca9f257985b912c98da",
 +      "lock_sha256": "787ddb79875451b6f3bcbc47bd561701f0e4f5c4383e4a65c47fb518f1c805f7",
-+      "source_sha256": "3491470ebe3dd6e50ec9939f818138b89e52cec62ac31077a97d807c830c3da5",
++      "source_sha256": "8c637c996fe4d528078037394a8cd8fe39fd83d78ceb59d324039029c3eb094f",
 +      "graph_sha256": "db7625ae5052909bd0b6cc7f7b820848e1c141bb01827192a8b6ba5ed88090b7",
        "packages": {
          "crypto-bigint": {
@@ -2810,7 +2819,7 @@ index 5f96514..387146e 100644
 -      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
 -      "graph_sha256": "0f9bb52f8a2ff9e5299dde4c6bb908133926441679e726b02f25715e4e5b8c17",
 +      "lock_sha256": "c843c4b5ebdfebae74c505f212acd883c45529b813ec437bd87760bcf8f86c22",
-+      "source_sha256": "3491470ebe3dd6e50ec9939f818138b89e52cec62ac31077a97d807c830c3da5",
++      "source_sha256": "8c637c996fe4d528078037394a8cd8fe39fd83d78ceb59d324039029c3eb094f",
 +      "graph_sha256": "05f3932221a546d79d51f74d1ccd3379c42048948cfee70223a80ae0a92f96ff",
        "packages": {
          "crypto-bigint": {

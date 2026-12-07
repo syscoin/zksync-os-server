@@ -51,6 +51,13 @@ jobs:
           CARGO_TARGET_DIR="$RUNNER_TEMP/rebuild-target" python3 "$RUNNER_TEMP/rebuild-os/scripts/development/build-private-payment-guest.py" "$RUNNER_TEMP/rebuilt-payment"
           cmp "$SHRINCS_PRIVATE_PAYMENT_GUEST/app.bin" "$RUNNER_TEMP/rebuilt-payment/app.bin"
           cmp "$SHRINCS_PRIVATE_PAYMENT_GUEST/app.text" "$RUNNER_TEMP/rebuilt-payment/app.text"
+          (
+            cd "$SHRINCS_PRIVATE_PAYMENT_GUEST"
+            sha256sum --strict --check <<'HASHES'
+          c023a3a416fa65b0aaf9c84ee4c3622838e1f8ad5744d063f9a7b06ee48e3034  app.bin
+          d88e22a9af55834d2b82da46bd614041d24de0d7d95ccd35e18536d2adbe4342  app.text
+          HASHES
+          )
           rustc -vV
           cat "$RUNNER_TEMP/rebuilt-payment/manifest.toml"
           python3 scripts/development/build-private-payment-guest.py --direct-hook "$OVERRIDE_ZKSYNC_OS_PATH/dist/for_tests"
