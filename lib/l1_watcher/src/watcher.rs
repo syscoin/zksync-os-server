@@ -10,6 +10,7 @@ use zksync_os_provider::NodeProvider;
 enum BlockBoundary {
     Confirmed { confirmations: BlockNumber },
     Finalized,
+    RequiredFinalized,
 }
 
 /// Boxed async closure that turns a starting point `S` into a concrete start block and the
@@ -79,6 +80,20 @@ impl<S, P: ProcessRawEvents> StartResolver<S, P> {
             block_boundary: BlockBoundary::Finalized,
             resolve_start: Box::new(move |start| Box::pin(resolve_start(start))),
         }
+    }
+
+    pub(crate) fn new_required_finalized<Fut>(
+        config: L1WatcherConfig,
+        provider: NodeProvider,
+        address: ValueOrArray<Address>,
+        resolve_start: impl FnOnce(S) -> Fut + Send + Sync + 'static,
+    ) -> Self
+    where
+        Fut: Future<Output = anyhow::Result<(BlockNumber, P)>> + Send + 'static,
+    {
+        let mut resolver = Self::new_finalized(config, provider, address, None, resolve_start);
+        resolver.block_boundary = BlockBoundary::RequiredFinalized;
+        resolver
     }
 
     /// Resolves the starting point into a concrete start block and processor, producing a
@@ -167,6 +182,9 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         let mut headers = match self.block_boundary {
             BlockBoundary::Confirmed { .. } => self.provider.latest_header_watcher().await,
             BlockBoundary::Finalized => self.provider.finalized_header_watcher().await,
+            BlockBoundary::RequiredFinalized => {
+                self.provider.required_finalized_header_watcher().await
+            }
         };
 
         loop {
@@ -181,7 +199,7 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
                         BlockBoundary::Confirmed { confirmations } => {
                             number.saturating_sub(confirmations)
                         }
-                        BlockBoundary::Finalized => number,
+                        BlockBoundary::Finalized | BlockBoundary::RequiredFinalized => number,
                     }
                 }
             };
@@ -247,7 +265,12 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         if let Some(topic1) = self.processor.topic1_filter() {
             filter = filter.topic1(topic1);
         }
-        let new_logs = self.provider.get_logs(&filter).await?;
+        let new_logs = if self.block_boundary == BlockBoundary::RequiredFinalized {
+            // The shared cache can still hold logs from the previous latest head after a reorg.
+            self.provider.root().get_logs(&filter).await?
+        } else {
+            self.provider.get_logs(&filter).await?
+        };
 
         if new_logs.is_empty() {
             tracing::trace!(
