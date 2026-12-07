@@ -57,11 +57,10 @@ impl InteropWatcher {
             Ok((start_block, processor))
         };
 
-        Ok(StartResolver::new(
+        Ok(StartResolver::new_required_finalized(
             config,
             provider,
             message_root.into(),
-            None,
             resolve_start,
         ))
     }

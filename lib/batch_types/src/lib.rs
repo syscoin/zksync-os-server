@@ -6,6 +6,9 @@ pub use batch_signature::{
 mod block_merkle_tree_data;
 pub use block_merkle_tree_data::BlockMerkleTreeData;
 
+mod syscoin_poda;
+pub use syscoin_poda::SyscoinPodaBlobs;
+
 mod batch_info;
 pub mod batcher_model;
 

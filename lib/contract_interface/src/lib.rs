@@ -293,7 +293,8 @@ alloy::sol! {
         EMPTY_NO_DA,
         PUBDATA_KECCAK256,
         BLOBS_AND_PUBDATA_KECCAK256,
-        BLOBS_ZKSYNC_OS
+        BLOBS_ZKSYNC_OS,
+        SYSCOIN_PODA
     }
 
     // Taken from `IExecutor.sol`
