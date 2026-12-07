@@ -2,16 +2,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 use zksync_os_types::{PubdataMode, SystemTxType, ZkTransaction};
 
+// The pinned committer accepts first-block timestamps for at least three days.
+// Sealing idle imports by day one leaves two days for commit submission on that schedule.
+const ROOT_ONLY_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
 pub(super) struct BatchDeadlineAnchor {
     first_block_timestamp: Option<u64>,
-    has_settlement_work: bool,
+    defer_imports: bool,
+    timeout: Option<Duration>,
+    armed: bool,
 }
 
 impl BatchDeadlineAnchor {
     pub(super) fn new(pubdata_mode: PubdataMode) -> Self {
         Self {
             first_block_timestamp: None,
-            has_settlement_work: pubdata_mode != PubdataMode::RelayedL2Calldata,
+            defer_imports: pubdata_mode == PubdataMode::RelayedL2Calldata,
+            timeout: None,
+            armed: false,
         }
     }
 
@@ -20,18 +28,34 @@ impl BatchDeadlineAnchor {
         timestamp: u64,
         transactions: &[ZkTransaction],
         caught_up: bool,
-    ) -> Option<u64> {
+        batch_timeout: Duration,
+    ) -> Option<(u64, Duration)> {
         let first_timestamp = *self.first_block_timestamp.get_or_insert(timestamp);
         // Executing an edge batch on Gateway can emit the next root for the edge to import.
-        // Keep that root visible to interop callers without settling it merely because time passed.
-        self.has_settlement_work |= transactions.is_empty()
-            || transactions.iter().any(|tx| {
-                !matches!(
+        // Use the longer deadline while imports are the only reason to settle.
+        let only_imports = self.defer_imports
+            && !transactions.is_empty()
+            && transactions.iter().all(|tx| {
+                matches!(
                     tx.as_system_tx_type(),
                     Some(SystemTxType::ImportInteropRoots(_))
                 )
             });
-        (caught_up && self.has_settlement_work).then_some(first_timestamp)
+        let timeout = self.timeout.get_or_insert(if only_imports {
+            ROOT_ONLY_MAX_AGE
+        } else {
+            batch_timeout
+        });
+        // Reconstruct the earliest timeout even before replay reaches the persisted tip.
+        if !only_imports && batch_timeout < *timeout {
+            *timeout = batch_timeout;
+            self.armed = false;
+        }
+        if !caught_up || self.armed {
+            return None;
+        }
+        self.armed = true;
+        Some((first_timestamp, *timeout))
     }
 }
 
@@ -99,34 +123,73 @@ mod tests {
         .into()
     }
 
-    #[test]
-    fn gateway_imports_do_not_arm_timeout_until_other_work_arrives() {
-        let mut anchor = BatchDeadlineAnchor::new(PubdataMode::RelayedL2Calldata);
-        // The catch-up frontier can be a persisted root-only block after a restart.
-        assert_eq!(anchor.observe_block(100, &[import_root(1)], false), None);
-        assert_eq!(anchor.observe_block(101, &[import_root(2)], true), None);
-        assert_eq!(anchor.observe_block(102, &[import_root(3)], true), None);
+    const NORMAL: Duration = Duration::from_secs(120);
 
+    #[test]
+    fn idle_imports_arm_once_at_the_replayed_first_block() {
+        let mut anchor = BatchDeadlineAnchor::new(PubdataMode::RelayedL2Calldata);
+        assert_eq!(
+            anchor.observe_block(100, &[import_root(1)], false, NORMAL),
+            None
+        );
+        assert_eq!(
+            anchor.observe_block(101, &[import_root(2)], true, NORMAL),
+            Some((100, ROOT_ONLY_MAX_AGE))
+        );
+        assert_eq!(
+            anchor.observe_block(102, &[import_root(3)], true, NORMAL),
+            None
+        );
         let migration = SystemTxEnvelope::set_sl_chain_id(57001, 1).into();
         assert_eq!(
-            anchor.observe_block(103, &[import_root(4), migration], true),
-            Some(100)
+            anchor.observe_block(103, &[import_root(4), migration], true, NORMAL),
+            Some((100, NORMAL))
         );
+        assert_eq!(
+            anchor.observe_block(104, &[import_root(5)], true, NORMAL),
+            None
+        );
+    }
+
+    #[test]
+    fn work_never_postpones_an_existing_deadline() {
+        let mut anchor = BatchDeadlineAnchor::new(PubdataMode::RelayedL2Calldata);
+        let slow = ROOT_ONLY_MAX_AGE + Duration::from_secs(1);
+        assert_eq!(
+            anchor.observe_block(100, &[import_root(1)], true, slow),
+            Some((100, ROOT_ONLY_MAX_AGE))
+        );
+        assert_eq!(anchor.observe_block(102, &[], true, slow), None);
+    }
+
+    #[test]
+    fn replay_preserves_an_idle_deadline_after_slow_work_arrives() {
+        let mut anchor = BatchDeadlineAnchor::new(PubdataMode::RelayedL2Calldata);
+        let slow = ROOT_ONLY_MAX_AGE + Duration::from_secs(1);
+        assert_eq!(
+            anchor.observe_block(100, &[import_root(1)], false, slow),
+            None
+        );
+        assert_eq!(anchor.observe_block(101, &[], false, slow), None);
+        assert_eq!(
+            anchor.observe_block(102, &[import_root(2)], true, slow),
+            Some((100, ROOT_ONLY_MAX_AGE))
+        );
+        assert_eq!(anchor.observe_block(103, &[], true, slow), None);
     }
 
     #[test]
     fn direct_settlement_and_empty_gateway_blocks_keep_their_timeout() {
         let mut direct = BatchDeadlineAnchor::new(PubdataMode::Blobs);
         assert_eq!(
-            direct.observe_block(100, &[import_root(1)], true),
-            Some(100)
+            direct.observe_block(100, &[import_root(1)], true, NORMAL),
+            Some((100, NORMAL))
         );
-
         let mut gateway = BatchDeadlineAnchor::new(PubdataMode::RelayedL2Calldata);
-        assert_eq!(gateway.observe_block(100, &[], false), None);
+        assert_eq!(gateway.observe_block(100, &[], false, NORMAL), None);
         assert_eq!(
-            gateway.observe_block(101, &[import_root(1)], true),
-            Some(100)
+            gateway.observe_block(101, &[import_root(1)], true, NORMAL),
+            Some((100, NORMAL))
         );
     }
 

@@ -507,23 +507,21 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                                 "Adding block to a pending batch."
                             );
 
-                            // The first block anchors the deadline across restarts. Resource and
-                            // interop boundaries still apply while the timer is disarmed.
-                            if deadline.is_none()
-                                && let Some(first_block_timestamp) = deadline_anchor.observe_block(
-                                    block.record.block_context.timestamp,
-                                    &block.record.transactions,
-                                    block_number >= self.startup_config.last_persisted_block,
-                                )
-                            {
-                                let (instant, unix_deadline) = deadline_from_block_timestamp(
-                                    first_block_timestamp,
-                                    self.batcher_config.batch_timeout,
-                                );
-                                tracing::info!(
-                                    "Armed batch deadline for batch {batch_number} from first block timestamp {first_block_timestamp}, sealing at unix={unix_deadline}"
-                                );
-                                deadline = Some(Box::pin(tokio::time::sleep_until(instant)));
+                            if let Some((first_block_timestamp, timeout)) = deadline_anchor.observe_block(
+                                block.record.block_context.timestamp,
+                                &block.record.transactions,
+                                block_number >= self.startup_config.last_persisted_block,
+                                self.batcher_config.batch_timeout,
+                            ) {
+                                let (instant, unix_deadline) =
+                                    deadline_from_block_timestamp(first_block_timestamp, timeout);
+                                // A wall-clock correction between blocks must not postpone an armed timer.
+                                if deadline.as_ref().is_none_or(|timer| instant < timer.deadline()) {
+                                    tracing::info!(
+                                        "Armed batch deadline for batch {batch_number} from first block timestamp {first_block_timestamp}, sealing at unix={unix_deadline}"
+                                    );
+                                    deadline = Some(Box::pin(tokio::time::sleep_until(instant)));
+                                }
                             }
 
                             // ---------- accumulate batch data ----------
