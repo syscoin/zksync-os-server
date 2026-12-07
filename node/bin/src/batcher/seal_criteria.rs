@@ -238,6 +238,124 @@ mod tests {
         )
     }
 
+    fn root_record(number: u64) -> ReplayRecord {
+        use zksync_os_types::{InteropRoot, SystemTxEnvelope};
+
+        let mut record = dummy_replay_record();
+        record.protocol_version = ProtocolSemanticVersion::new(0, 33, 3);
+        record.block_context.timestamp = number;
+        let root = InteropRoot {
+            chainId: U256::from(31337),
+            blockOrBatchNumber: U256::from(number),
+            timestamp: U256::from(number),
+            sides: vec![B256::from(U256::from(number))],
+        };
+        record.transactions =
+            vec![SystemTxEnvelope::import_interop_roots(vec![root], number).into()];
+        record
+    }
+
+    #[test]
+    fn direct_imports_keep_the_first_blocks_bounded_deadline() {
+        use super::super::batch_deadline_policy::BatchDeadline;
+        use std::time::Duration;
+
+        let timeout = Duration::from_secs(60);
+        let mut live = BatchDeadline::default();
+        let records = [root_record(50), root_record(150), root_record(86_449)];
+        for record in records {
+            assert_eq!(live.observe(&record, timeout, true), 86_450);
+            assert_eq!(
+                BatchDeadline::default().observe(&record, timeout, false),
+                record.block_context.timestamp + 60
+            );
+        }
+
+        let mut legacy = root_record(50);
+        legacy.protocol_version = ProtocolSemanticVersion::new(0, 32, 0);
+        assert_eq!(
+            BatchDeadline::default().observe(&legacy, timeout, true),
+            110
+        );
+    }
+
+    fn l1_request<T: zksync_os_types::L1TxType>() -> zksync_os_types::L1Envelope<T> {
+        use zksync_os_types::{L1Envelope, L1Tx};
+        L1Envelope {
+            inner: L1Tx {
+                hash: B256::ZERO,
+                initiator: Address::ZERO,
+                to: Address::ZERO,
+                gas_limit: 100_000,
+                gas_per_pubdata_byte_limit: 800,
+                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: 0,
+                nonce: 0,
+                value: U256::ZERO,
+                to_mint: U256::ZERO,
+                refund_recipient: Address::ZERO,
+                input: Default::default(),
+                factory_deps: vec![],
+                marker: Default::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn ordinary_work_wakes_an_idle_batch_from_its_original_timestamp() {
+        use super::super::batch_deadline_policy::BatchDeadline;
+        use alloy::consensus::{SignableTransaction, TxLegacy};
+        use alloy::primitives::Signature;
+        use std::time::Duration;
+        use zksync_os_types::{L1PriorityTxType, L2Envelope, SystemTxEnvelope, ZkEnvelope};
+
+        let timeout = Duration::from_secs(60);
+        let paid = ZkEnvelope::L2(L2Envelope::Legacy(
+            TxLegacy::default().into_signed(Signature::new(U256::ONE, U256::ONE, false)),
+        ))
+        .try_into_recovered()
+        .unwrap();
+        let priority = l1_request::<L1PriorityTxType>().into();
+        let fee = SystemTxEnvelope::set_interop_fee(U256::ONE, 1).into();
+        let mut cases = vec![];
+        for tx in [paid, priority, fee] {
+            let mut mixed = root_record(500);
+            mixed.transactions.push(tx);
+            cases.push(mixed);
+        }
+        let mut forced = root_record(500);
+        forced.force_preimages.push((B256::ZERO, vec![0]));
+        cases.push(forced);
+        let mut empty = root_record(500);
+        empty.transactions.clear();
+        cases.push(empty);
+
+        for work in cases {
+            let mut deadline = BatchDeadline::default();
+            assert_eq!(deadline.observe(&root_record(50), timeout, true), 86_450);
+            assert_eq!(deadline.observe(&work, timeout, true), 110);
+            assert_eq!(deadline.observe(&root_record(510), timeout, true), 110);
+        }
+    }
+
+    #[test]
+    fn resource_and_upgrade_boundaries_still_split_imports() {
+        let output = dummy_block_output(BlockPubdata::Length(5));
+        let mut pending = BatchInfoAccumulator::new(100, 1000, 2);
+        let first = root_record(50);
+        let second = root_record(51);
+        pending.add(&output, &first);
+        assert!(!pending.clone().add(&output, &second).should_seal());
+        let mut newer = second.clone();
+        newer.protocol_version = ProtocolSemanticVersion::new(0, 33, 4);
+        assert!(pending.clone().add(&output, &newer).should_seal());
+        let mut upgrade = second.clone();
+        upgrade.transactions = vec![l1_request::<zksync_os_types::UpgradeTxType>().into()];
+        assert!(pending.clone().add(&output, &upgrade).should_seal());
+        pending.add(&output, &second);
+        assert!(pending.add(&output, &root_record(52)).should_seal());
+    }
+
     #[test]
     fn accumulator_tracks_pubdata_used_not_pubdata_length() {
         let mut accumulator = BatchInfoAccumulator::new(100, 20, 100);

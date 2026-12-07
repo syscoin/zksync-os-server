@@ -1,4 +1,4 @@
-use crate::batcher::batch_deadline_policy::deadline_from_block_timestamp;
+use crate::batcher::batch_deadline_policy::{BatchDeadline, deadline_instant};
 use crate::batcher::seal_criteria::BatchInfoAccumulator;
 use crate::config::BatcherConfig;
 use crate::prover_block::ProverBlock;
@@ -214,11 +214,8 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
         prev_batch_info: &StoredBatchInfo,
         state_reporter: &ComponentStateReporter,
     ) -> anyhow::Result<Option<BatchForSigning<ProverInput>>> {
-        // Armed once we reach `last_persisted_block`, using the first block's timestamp.
-        let mut deadline: Option<Pin<Box<Sleep>>> = None;
-        // Captured from the very first block added to the batch, even during catch-up replay.
-        // This is the stable anchor for the deadline: it does not shift when the server restarts.
-        let mut first_block_timestamp: Option<u64> = None;
+        let mut deadline = BatchDeadline::default();
+        let mut timer: Option<(u64, Pin<Box<Sleep>>)> = None;
 
         let batch_number = prev_batch_info.batch_number + 1;
         let mut blocks = vec![];
@@ -233,10 +230,10 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
             tokio::select! {
                 /* ---------- check for timeout ---------- */
                 _ = async {
-                    if let Some(d) = &mut deadline {
-                        d.as_mut().await
+                    if let Some((_, sleep)) = &mut timer {
+                        sleep.as_mut().await
                     }
-                }, if deadline.is_some() => {
+                }, if timer.is_some() => {
                     BATCHER_METRICS.seal_reason[&"timeout"].inc();
                     tracing::debug!(batch_number, "Timeout reached, sealing the batch.");
                     break;
@@ -282,27 +279,19 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                                 "Adding block to a pending batch."
                             );
 
-                            // Always record the first block's timestamp as the stable deadline
-                            // anchor. This must happen before the last_persisted_block check so
-                            // that restarts do not shift the reference block forward to the
-                            // catch-up frontier.
-                            let first_block_timestamp = first_block_timestamp
-                                .get_or_insert(block.record.block_context.timestamp);
-
-                            // Arm the timer only once catch-up replay is complete. The deadline
-                            // itself is derived from first_block_timestamp — not from the block
-                            // that trips this condition — so it remains stable across restarts.
-                            if deadline.is_none()
-                                && block_number >= self.startup_config.last_persisted_block
+                            // Reconstruct the same absolute deadline during replay. Allow it to
+                            // fire only after the persisted frontier is reached.
+                            let unix_deadline = deadline.observe(
+                                &block.record,
+                                self.batcher_config.batch_timeout,
+                                self.batcher_config.direct_poda_rehearsal.is_some(),
+                            );
+                            if block_number >= self.startup_config.last_persisted_block
+                                && timer.as_ref().is_none_or(|(armed, _)| *armed != unix_deadline)
                             {
-                                let (instant, unix_deadline) = deadline_from_block_timestamp(
-                                    *first_block_timestamp,
-                                    self.batcher_config.batch_timeout,
-                                );
-                                tracing::info!(
-                                    "Armed batch deadline for batch {batch_number} from first block timestamp {first_block_timestamp}, sealing at unix={unix_deadline}"
-                                );
-                                deadline = Some(Box::pin(tokio::time::sleep_until(instant)));
+                                tracing::info!(batch_number, unix_deadline, "Armed batch deadline");
+                                let sleep = tokio::time::sleep_until(deadline_instant(unix_deadline));
+                                timer = Some((unix_deadline, Box::pin(sleep)));
                             }
 
                             // ---------- accumulate batch data ----------
