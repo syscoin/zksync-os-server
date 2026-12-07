@@ -31,6 +31,7 @@ use zksync_os_l1_watcher::CommittedBatchProvider;
 use zksync_os_merkle_tree::{MerkleTree, RocksDBWrapper};
 use zksync_os_observability::{ComponentStateReporter, GenericComponentState};
 use zksync_os_pipeline::{PeekableReceiver, PipelineComponent};
+use zksync_os_sequencer::execution::block_context_provider::unix_timestamp_seconds;
 use zksync_os_storage_api::{ReadStateHistory, TreeBlock};
 use zksync_os_types::{ProvingVersion, PubdataMode};
 
@@ -518,7 +519,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                                     deadline_from_block_timestamp(
                                         first_block_timestamp,
                                         timeout,
-                                        zksync_os_sequencer::execution::block_context_provider::unix_timestamp_seconds(self.block_timestamp_offset_seconds),
+                                        unix_timestamp_seconds(self.block_timestamp_offset_seconds),
                                     );
                                 // A wall-clock correction between blocks must not postpone an armed timer.
                                 if deadline.as_ref().is_none_or(|timer| instant < timer.deadline()) {
