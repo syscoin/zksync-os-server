@@ -172,6 +172,8 @@ pub struct RpcConfig {
     // SYSCOIN: exact L2 transaction hashes to reject, used for known
     // REVM-divergent transactions without permanently blacklisting signers.
     pub l2_tx_blacklist: HashSet<B256>,
+    pub local_private_payments_genesis: Option<B256>,
+    pub ordinary_fixture_max_blocks: Option<u64>,
 
     /// Default timeout for `eth_sendRawTransactionSync`
     pub send_raw_transaction_sync_timeout: Duration,

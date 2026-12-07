@@ -1,3 +1,5 @@
+mod private_payment;
+pub use private_payment::PrivatePayment;
 mod encode;
 pub use encode::*;
 mod l1;
@@ -52,6 +54,13 @@ impl ZkEnvelope {
             Self::System(system_tx) => Ok(ZkTransaction::from(system_tx)),
             Self::Upgrade(upgrade_tx) => Ok(ZkTransaction::from(upgrade_tx)),
             Self::L1(l1_tx) => Ok(ZkTransaction::from(l1_tx)),
+            Self::L2(L2Envelope::PrivatePayment(payment)) => {
+                let sender = payment.claimed_sender();
+                Ok(ZkTransaction::from(L2Transaction::new_unchecked(
+                    L2Envelope::PrivatePayment(payment),
+                    sender,
+                )))
+            }
             Self::L2(l2_tx) => Ok(ZkTransaction::from(SignerRecoverable::try_into_recovered(
                 l2_tx,
             )?)),
@@ -91,8 +100,11 @@ impl<'de> serde_with::DeserializeAs<'de, ZkTransaction> for Eip2718 {
         deserializer: D,
     ) -> Result<ZkTransaction, D::Error> {
         let bytes = Bytes::deserialize(deserializer)?;
-        let envelope =
-            ZkEnvelope::decode_2718(&mut bytes.as_ref()).map_err(serde::de::Error::custom)?;
+        let mut remaining = bytes.as_ref();
+        let envelope = ZkEnvelope::decode_2718(&mut remaining).map_err(serde::de::Error::custom)?;
+        if bytes.first() == Some(&6) && !remaining.is_empty() {
+            return Err(serde::de::Error::custom("trailing private payment bytes"));
+        }
         envelope
             .try_into_recovered()
             .map_err(serde::de::Error::custom)
@@ -113,11 +125,17 @@ impl<Context> bincode::Decode<Context> for ZkTransaction {
         decoder: &mut D,
     ) -> Result<Self, bincode::error::DecodeError> {
         let bytes = Vec::<u8>::decode(decoder)?;
-        let envelope = ZkEnvelope::decode_2718(&mut bytes.as_slice()).map_err(|_| {
+        let mut remaining = bytes.as_slice();
+        let envelope = ZkEnvelope::decode_2718(&mut remaining).map_err(|_| {
             bincode::error::DecodeError::OtherString(
                 "Failed to decode 2718 transaction".to_string(),
             )
         })?;
+        if bytes.first() == Some(&6) && !remaining.is_empty() {
+            return Err(bincode::error::DecodeError::Other(
+                "trailing private payment bytes",
+            ));
+        }
         let recovered = envelope.try_into_recovered().map_err(|_| {
             bincode::error::DecodeError::OtherString(
                 "Failed to recover transaction's signer".to_string(),

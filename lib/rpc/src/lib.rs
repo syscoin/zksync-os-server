@@ -16,6 +16,7 @@ mod eth_pubsub_impl;
 mod interop_commitment_tree;
 mod metrics;
 mod ots_impl;
+mod private_payments;
 mod result;
 mod rpc_storage;
 mod simulate;
@@ -113,6 +114,19 @@ pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
     metrics::register_task_monitor();
 
     let mut rpc = RpcModule::new(());
+    if let Some(genesis) = config.local_private_payments_genesis {
+        anyhow::ensure!(
+            chain_id == 31337
+                && listener.local_addr()?.ip().is_loopback()
+                && tx_forwarder.is_none(),
+            "private payments require a local 31337 main node"
+        );
+        let guest = alloy::primitives::b256!(
+            "2888ad5ded852452e9764dc733300c97e66c6c5cd7d101c4e3fc8c225f5d945a"
+        );
+        private_payments::checked_genesis(&storage, genesis)?;
+        private_payments::register(&mut rpc, storage.clone(), genesis, guest, || true)?;
+    }
     // SYSCOIN: All optional policy VM workers and heavy RPC handlers share this budget.
     let blocking_rpcs_semaphore = Arc::new(Semaphore::new(
         config.max_concurrent_blocking_rpcs.max(1) as usize,
@@ -303,4 +317,84 @@ pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
     });
 
     Ok(())
+}
+
+/// Normal Ethereum submission and receipt handlers used by the settlement-free local fixture.
+pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
+    config: RpcConfig,
+    storage: S,
+    pool: M,
+) -> anyhow::Result<RpcModule<()>> {
+    let genesis = config
+        .local_private_payments_genesis
+        .ok_or_else(|| anyhow::anyhow!("missing pinned fixture genesis"))?;
+    anyhow::ensure!(
+        config
+            .address
+            .parse::<std::net::SocketAddr>()?
+            .ip()
+            .is_loopback(),
+        "expected loopback"
+    );
+    private_payments::checked_genesis(&storage, genesis)?;
+    let fixture_limit = config.ordinary_fixture_max_blocks;
+    let capacity_pool = pool.clone();
+    let capacity_storage = storage.clone();
+    let has_capacity = move || {
+        fixture_limit.is_none_or(|max| {
+            let pending = capacity_pool.pool_size().total as u64;
+            capacity_storage
+                .replay_storage()
+                .latest_record()
+                .saturating_add(pending)
+                < max
+        })
+    };
+    let (_, ctx) = watch::channel(None);
+    let (_, active) = watch::channel(TransactionAcceptanceState::Accepting);
+    let handler = EthCallHandler::new(config.clone(), storage.clone(), 31337, ctx.clone(), None);
+    let mut module = RpcModule::new(());
+    module.merge(
+        EthNamespace::new(
+            config,
+            storage.clone(),
+            pool,
+            handler,
+            31337,
+            active,
+            None,
+            None,
+            Arc::new(Semaphore::new(2)),
+            ctx,
+        )
+        .into_rpc(),
+    )?;
+    let allowed = [
+        "eth_sendRawTransaction",
+        "eth_getTransactionReceipt",
+        "eth_getTransactionByHash",
+        "eth_getBlockByNumber",
+        "eth_getBalance",
+        "eth_getTransactionCount",
+        "eth_getStorageAt",
+        "eth_chainId",
+        "eth_blockNumber",
+    ];
+    let unused: Vec<_> = module
+        .method_names()
+        .filter(|n| !allowed.contains(n))
+        .collect();
+    for n in unused {
+        module.remove_method(n);
+    }
+    private_payments::register(
+        &mut module,
+        storage,
+        genesis,
+        alloy::primitives::b256!(
+            "2888ad5ded852452e9764dc733300c97e66c6c5cd7d101c4e3fc8c225f5d945a"
+        ),
+        has_capacity,
+    )?;
+    Ok(module)
 }

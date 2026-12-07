@@ -204,14 +204,21 @@ pub fn in_memory(
     // affected.
     let pool = ::metrics::with_local_recorder(&ViseRecorder, move || {
         let chain_spec = zk_provider_factory.chain_spec();
-        let eth_validator =
-            EthTransactionValidatorBuilder::new(zk_provider_factory, EthEvmConfig::new(chain_spec))
-                .no_prague()
-                .with_max_tx_input_bytes(validator_config.max_input_bytes)
-                // SYSCOIN: Operators may disable this with 0 for cheap base-token chains, or set a
-                // nonzero cap to retain reth's maximum-fee sanity check.
-                .set_tx_fee_cap(validator_config.tx_fee_cap)
-                .build(blob_store);
+        let local_chain = chain_spec.chain().id() == 31337;
+        let builder =
+            EthTransactionValidatorBuilder::new(zk_provider_factory, EthEvmConfig::new(chain_spec));
+        let builder = if local_chain {
+            builder.with_custom_tx_type(6)
+        } else {
+            builder
+        };
+        let eth_validator = builder
+            .no_prague()
+            .with_max_tx_input_bytes(validator_config.max_input_bytes)
+            // SYSCOIN: Operators may disable this with 0 for cheap base-token chains, or set a
+            // nonzero cap to retain reth's maximum-fee sanity check.
+            .set_tx_fee_cap(validator_config.tx_fee_cap)
+            .build(blob_store);
         RethPool::new(
             ZkTransactionValidator::new(eth_validator),
             CoinbaseTipOrdering::default(),

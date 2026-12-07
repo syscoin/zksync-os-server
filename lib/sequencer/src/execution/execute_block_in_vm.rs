@@ -481,7 +481,7 @@ fn should_exclude_and_seal(
     interop_roots_per_block: u64,
     tx: &ZkTransaction,
 ) -> Option<SealReason> {
-    if cumulative_gas_used + tx.inner.gas_limit() > ctx.gas_limit {
+    if tx.inner.gas_limit() > ctx.gas_limit.saturating_sub(cumulative_gas_used) {
         return Some(SealReason::GasLimit);
     }
     if let Some(SystemTxType::ImportInteropRoots(roots_count)) = tx.as_system_tx_type()
