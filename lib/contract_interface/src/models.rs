@@ -143,6 +143,8 @@ pub enum DACommitmentScheme {
     BlobsAndPubdataKeccak256,
     /// Keccak of blob versioned hashes filled with pubdata, used for blobs DA with ZKsync OS
     BlobsZKsyncOS,
+    /// Keccak of ordered BLAKE2s PoDA blob IDs published to Syscoin, introduced in protocol 0.33.
+    SyscoinPoDA,
 }
 
 impl From<DACommitmentScheme> for crate::L2DACommitmentScheme {
@@ -155,6 +157,7 @@ impl From<DACommitmentScheme> for crate::L2DACommitmentScheme {
                 crate::L2DACommitmentScheme::BLOBS_AND_PUBDATA_KECCAK256
             }
             DACommitmentScheme::BlobsZKsyncOS => crate::L2DACommitmentScheme::BLOBS_ZKSYNC_OS,
+            DACommitmentScheme::SyscoinPoDA => crate::L2DACommitmentScheme::SYSCOIN_PODA,
         }
     }
 }
@@ -169,6 +172,7 @@ impl From<crate::L2DACommitmentScheme> for DACommitmentScheme {
                 DACommitmentScheme::BlobsAndPubdataKeccak256
             }
             crate::L2DACommitmentScheme::BLOBS_ZKSYNC_OS => DACommitmentScheme::BlobsZKsyncOS,
+            crate::L2DACommitmentScheme::SYSCOIN_PODA => DACommitmentScheme::SyscoinPoDA,
             crate::L2DACommitmentScheme::__Invalid => {
                 panic!("Invalid IExecutor::L2DACommitmentScheme from l1")
             }
