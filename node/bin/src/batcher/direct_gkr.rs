@@ -1,5 +1,6 @@
 use alloy::primitives::{Address, B256};
 use anyhow::{Context, ensure};
+use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -7,11 +8,6 @@ use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use zksync_os_batch_types::PendingBatchInfo;
 use zksync_os_contract_interface::models::StoredBatchInfo;
-
-#[derive(Serialize)]
-struct WorkerInput<'a> {
-    prover_input: &'a [u32],
-}
 
 #[derive(Serialize)]
 struct Job<'a> {
@@ -33,6 +29,27 @@ fn json_file(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     serde_json::to_writer(&mut writer, value)?;
     writer.flush()?;
     writer.get_ref().sync_all()?;
+    Ok(())
+}
+
+fn write_worker_input(path: &Path, words: &[u32]) -> anyhow::Result<()> {
+    // The Airbender CLI accepts standard padded base64 over little-endian words.
+    // Stream it so large jobs do not allocate a second witness or encoded string.
+    let mut out = BufWriter::new(File::create_new(path)?);
+    out.write_all(br#"{"prover_input":""#)?;
+    let mut encoder = EncoderWriter::new(&mut out, &STANDARD);
+    let mut bytes = [0u8; 4096];
+    for chunk in words.chunks(bytes.len() / 4) {
+        for (slot, word) in bytes.chunks_exact_mut(4).zip(chunk) {
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+        encoder.write_all(&bytes[..chunk.len() * 4])?;
+    }
+    encoder.finish()?;
+    drop(encoder);
+    out.write_all(br#""}"#)?;
+    out.flush()?;
+    out.get_ref().sync_all()?;
     Ok(())
 }
 
@@ -76,12 +93,7 @@ pub(super) fn export_job(
     }
     let staging = builder.tempdir_in(root)?;
     let witness = staging.path().join("prover-input.json");
-    json_file(
-        &witness,
-        &WorkerInput {
-            prover_input: words,
-        },
-    )?;
+    write_worker_input(&witness, words)?;
     let input_digest = file_digest(&witness)?;
     let manifest = staging.path().join("manifest.json");
     json_file(
@@ -169,11 +181,27 @@ mod tests {
                 words,
             )
         };
-        let path = export(&config, &[0, u32::MAX]).unwrap();
-        assert_eq!(export(&config, &[0, u32::MAX]).unwrap(), path);
+        let words = [0, u32::MAX, 0x12345678, 42];
+        let path = export(&config, &words).unwrap();
+        assert_eq!(export(&config, &words).unwrap(), path);
         assert_eq!(
             std::fs::read(path.join("prover-input.json")).unwrap(),
-            br#"{"prover_input":[0,4294967295]}"#
+            br#"{"prover_input":"AAAAAP////94VjQSKgAAAA=="}"#
+        );
+        let job: serde_json::Value =
+            serde_json::from_reader(File::open(path.join("prover-input.json")).unwrap()).unwrap();
+        use base64::Engine as _;
+        let bytes = STANDARD
+            .decode(job["prover_input"].as_str().unwrap())
+            .unwrap();
+        let (chunks, rest) = bytes.as_chunks::<4>();
+        assert!(rest.is_empty());
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|word| u32::from_le_bytes(*word))
+                .collect::<Vec<_>>(),
+            words
         );
         assert!(export(&config, &[0, 0]).is_err());
         assert!(
@@ -182,12 +210,12 @@ mod tests {
                     verification_key_hash: !config.verification_key_hash,
                     ..config.clone()
                 },
-                &[0, u32::MAX]
+                &words
             )
             .is_err()
         );
         std::fs::write(path.join("prover-input.json"), b"{}").unwrap();
-        assert!(export(&config, &[0, u32::MAX]).is_err());
+        assert!(export(&config, &words).is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
