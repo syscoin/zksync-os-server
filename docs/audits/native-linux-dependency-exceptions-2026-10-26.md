@@ -579,3 +579,16 @@ package identities, features and other dependency edges agree with the previous
 graph. The existing `libz-sys` scope validator passes the new graph. The lock and
 advisory dispositions are unchanged. The guarded Linux scanners still need to
 pass on the resulting head.
+
+### RUSTSEC-2026-0620
+
+The locked server graph includes curve25519-dalek 4.1.3 through ed25519-dalek
+2.2.0 and x25519-dalek 2.0.1. On nightly, 4.1.3 can dispatch arithmetic to its
+affected AVX-512 implementation on supported CPUs. For Linux x86-64, the Cargo
+target configuration selects the serial backend before compiling the crate.
+The node build requires that exact selection. The native audit checks the
+effective cfg for the locked dependency. Overrides which omit the setting or
+select another backend fail the gate. The upstream fix is in 5.1.0. Both current
+parent crates require curve25519-dalek 4. This disposition covers the reviewed
+server binary and does not apply to other workspaces or existing binaries.
+[RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)

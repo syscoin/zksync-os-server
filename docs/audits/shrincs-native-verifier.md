@@ -10,13 +10,12 @@ under the same public key. [Pinned signature specification](https://github.com/S
 The call input is `SHA256(public_key) || resolved_message || public_key || signature`.
 A valid call succeeds with empty output. A malformed input, a key mismatch or a bad
 signature produces a failed call. Code that uses EIP-8141 proof frames must check
-success or failure at this boundary. The alias authenticates the public key only.
+success or failure at this boundary. Check the active guest identity and feature before interpreting a direct call: V32 treats the unregistered address as an empty account and returns success even for invalid inputs. The alias authenticates the public key only.
 Account ownership, a blinded rollover commitment and authorization of the next key
 belong to the transaction validation layer. The draft assigns no SHRINCS protocol
 verifier address. [EIP-8141 proof frames](https://eips.ethereum.org/EIPS/eip-8141#proof-frames)
 
-The candidate charges 250,000 execution gas and 100,000,000 native units per call
-in its test configuration. Production pricing requires calibration against valid
+The hook charges 250,000 execution gas and 100,000,000 native units upfront in its test configuration. On rejection the hook interface exhausts the remaining forwarded gas. The rejected direct-call fixtures use the full 500,000 transaction gas allowance. Production pricing requires calibration against valid
 and rejected inputs on both paths. The Bitcoin draft gives an average of about
 1,578 SHA-256 compressions for stateless verification and about 1.71 million
 for stateless signing. Verification ranges from 467 to 2,792 compressions on a

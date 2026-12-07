@@ -239,7 +239,7 @@ jobs:
           GATEWAY_DIR: ${{ runner.temp }}/syscoin-zksync-os-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
           # cargo-llvm-cov overrides the config.toml rustflags; keep `tokio_unstable` on since
           # the runtime metrics require it unconditionally.
-          RUSTFLAGS: '--cfg tokio_unstable'
+          RUSTFLAGS: '--cfg tokio_unstable --cfg curve25519_dalek_backend="serial"'
         run: bash scripts/cargo-with-patched-zksync-os.sh ci-coverage -- llvm-cov --locked --lcov --output-path "${GITHUB_WORKSPACE}/lcov.info" nextest --workspace --release --profile coverage
 
       - name: Generate codecov report
