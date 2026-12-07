@@ -168,6 +168,12 @@ while its regeneration marker is present.
 unused-dependency rationale, but does not establish that a routine described by
 RUSTSEC-2026-0387 processes a private signing value in this version.
 
+The December 2026 advisory revision updates the recommended upgrade to 0.7.9
+or later because versions 0.7.6 through 0.7.8 were yanked for an unrelated
+breaking change. The affected routines and machine-readable version ranges
+are unchanged. The isolated SHAKE candidate adds no caller to the Linux server
+graph, which still pins 0.5.5. [RustSec revision](https://github.com/RustSec/advisory-db/commit/8dd68b7c17215d78c6e099d5b13e1443128276df)
+
 The published crate records VCS identity
 [`98f29002552211cbd37dd09d354d1514d84158c4`](https://github.com/RustCrypto/crypto-bigint/tree/98f29002552211cbd37dd09d354d1514d84158c4).
 Its [`src/limb/sub.rs`](https://github.com/RustCrypto/crypto-bigint/blob/98f29002552211cbd37dd09d354d1514d84158c4/src/limb/sub.rs#L7-L16)
