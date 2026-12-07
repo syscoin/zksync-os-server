@@ -4,9 +4,9 @@
   "review_document": "docs/audits/native-linux-dependency-exceptions-2026-10-26.md",
   "target": "x86_64-unknown-linux-gnu",
   "rustc_commit": "771916f9028e7fe56d2685f2c4f698de5d7d6a45",
-  "lock_sha256": "633e7dc1a3672e81378fcb339329b544579c33c5519980c5effb630ea2e67e5d",
-  "source_sha256": "cf0815681bf90ca881a029d85fa4315e1bb213f2a3ab043b4bebd19b2a3e6130",
-  "graph_sha256": "ab474f7dca5a4e22960ca539fcdfb4e95703186561cf2045aa0e4d98da0f9c8d",
+  "lock_sha256": "c0cb24b8fd8120c8d86d30f39ea0d4ee872bb811ea37821bb59bc875a13c5ea9",
+  "source_sha256": "e8b27926b5b703e6cc7497d49b9db62784797f06422c041976c79aabd30d2374",
+  "graph_sha256": "bce2df05832ae89bf003ecde9d208751c84735c36fa723466de0ca3e1b476451",
   "packages": {
     "cc": {
       "version": "1.2.62",

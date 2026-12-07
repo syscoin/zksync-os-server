@@ -12,7 +12,7 @@ scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 candidate_patch="$scripts/patches/zksync-os-shrincs-dev.patch"
 base_commit=69bc430549e88f9264066d14f2001707572c5d33
 base_tree=517840e73c263575889ff5b73a7eec79d4a03613
-candidate_tree=f3ec3551e0e464b407d748f3e15c493d7cca5be3
+candidate_tree=71acfb33d16cba8a3b07e46324217fed67717438
 
 # Work in a new checkout so the release wrapper cannot reuse a candidate for V32.
 mkdir -- "$destination"

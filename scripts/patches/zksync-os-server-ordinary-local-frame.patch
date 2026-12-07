@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 5b50bb87..458b9add 100644
+index ced0e4bc..33cdeaa3 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -2707,6 +2707,7 @@ dependencies = [
@@ -43,7 +43,7 @@ index 5b50bb87..458b9add 100644
  [[package]]
  name = "diatomic-waker"
  version = "0.2.3"
-@@ -12543,9 +12552,11 @@ source = "git+https://github.com/matter-labs/zksync-os?tag=v0.4.0#69bc430549e88f
+@@ -12544,9 +12553,11 @@ source = "git+https://github.com/matter-labs/zksync-os?tag=v0.4.0#69bc430549e88f
  dependencies = [
   "arrayvec",
   "cycle_marker",
@@ -55,7 +55,7 @@ index 5b50bb87..458b9add 100644
   "strum_macros",
   "zk_ee",
  ]
-@@ -15882,6 +15893,7 @@ dependencies = [
+@@ -15883,6 +15894,7 @@ dependencies = [
   "axum",
   "backon",
   "base64 0.22.1",
@@ -63,7 +63,7 @@ index 5b50bb87..458b9add 100644
   "bincode 2.0.1",
   "bitcoin_da_client",
   "blake2",
-@@ -15927,6 +15939,7 @@ dependencies = [
+@@ -15928,6 +15940,7 @@ dependencies = [
   "verifier_common",
   "vise",
   "zk_ee",
@@ -71,7 +71,7 @@ index 5b50bb87..458b9add 100644
   "zksync_os_backpressure",
   "zksync_os_base_token_adjuster",
   "zksync_os_batch_types",
-@@ -15943,6 +15956,7 @@ dependencies = [
+@@ -15944,6 +15957,7 @@ dependencies = [
   "zksync_os_l1_watcher",
   "zksync_os_mempool",
   "zksync_os_merkle_tree",
@@ -79,7 +79,7 @@ index 5b50bb87..458b9add 100644
   "zksync_os_metadata",
   "zksync_os_mini_merkle_tree",
   "zksync_os_multivm",
-@@ -16093,6 +16107,7 @@ dependencies = [
+@@ -16094,6 +16108,7 @@ dependencies = [
   "serde_json",
   "serde_with",
   "thiserror 2.0.17",
@@ -1821,7 +1821,7 @@ index 6d8230b8..3a578dd2 100644
              send_raw_transaction_sync_timeout: c.send_raw_transaction_sync_timeout,
              gas_price_scale_factor: c.gas_price_scale_factor,
 diff --git a/scripts/_patched-zksync-os-workspace.sh b/scripts/_patched-zksync-os-workspace.sh
-index e54fdd25..301a678c 100644
+index e54fdd25..16e1df19 100644
 --- a/scripts/_patched-zksync-os-workspace.sh
 +++ b/scripts/_patched-zksync-os-workspace.sh
 @@ -4,7 +4,7 @@
@@ -1829,7 +1829,7 @@ index e54fdd25..301a678c 100644
  
  # SYSCOIN: Exact source tree produced by the reviewed final-v0.4.0 downstream patch.
 -SYSCOIN_EXPECTED_ZKSYNC_OS_PATCHED_TREE="517840e73c263575889ff5b73a7eec79d4a03613"
-+SYSCOIN_EXPECTED_ZKSYNC_OS_PATCHED_TREE="3bf63c977ebbc524b443698212b28301ccdfd07f"
++SYSCOIN_EXPECTED_ZKSYNC_OS_PATCHED_TREE="bc32b5ec4c331e075e60a79c8f18b9c15c32837c"
  
  extract_zksync_os_dependency_field() {
    local dependency_alias="$1"
@@ -1840,7 +1840,7 @@ index e54fdd25..301a678c 100644
 +  git -C "${os_path}" add -A
 +  [[ "$(git -C "${os_path}" write-tree)" == 517840e73c263575889ff5b73a7eec79d4a03613 ]] || gl_die "Unexpected public V32 execution tree"
 +  git -C "${os_path}" apply --index "${ZKSYNC_OS_SERVER_PATH}/scripts/patches/zksync-os-shrincs-dev.patch"
-+  [[ "$(git -C "${os_path}" write-tree)" == f3ec3551e0e464b407d748f3e15c493d7cca5be3 ]] || gl_die "Unexpected private payment base tree"
++  [[ "$(git -C "${os_path}" write-tree)" == 71acfb33d16cba8a3b07e46324217fed67717438 ]] || gl_die "Unexpected private payment base tree"
 +  git -C "${os_path}" apply --index "${ZKSYNC_OS_SERVER_PATH}/scripts/patches/zksync-os-ordinary-local-frame.patch"
    git -C "${os_path}" add --all
    patched_tree="$(git -C "${os_path}" write-tree)"

@@ -596,3 +596,7 @@ server binary and does not apply to other workspaces or existing binaries.
 ## Ordinary private development server on December 7
 
 Compared development head `64e6ae3ab996be0e6bae158d9207560cb42d64cc` with #402 at `ea7e4b6ee4b11acee2ee043e01c576da773cd115`. Its new preparation script applies the execution changes in a dedicated checkout. The default server sources, Cargo manifests and lock, compiler settings, native-library configuration and public V32 applicator are identical to #402. The private overlays add SHA-256 payment authentication and reuse the existing RocksDB replay layer. They add no calls to crypto-bigint, curve25519-dalek, or libz-sys. The locked all-feature Linux metadata and lockfile fingerprints match the previous review. Only the outer source fingerprint changes to include the new patches, fixture scripts and hosted job. Existing advisory dispositions and backend checks retain their previous scope.
+
+## serde_json update on December 7
+
+The server and isolated private OS development locks select serde_json 1.0.157, which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650. The server manifest also requires the patched version. The only changed host dependency edge is serde_json to the already-locked foldhash 0.2.0. The exact locked Linux graph, source and lock digests were regenerated for this combined checkout. Existing advisory dispositions retain their prior scope. The private guest program matches its earlier bin and text SHA-256 values on x86-64 Linux and arm64 macOS.

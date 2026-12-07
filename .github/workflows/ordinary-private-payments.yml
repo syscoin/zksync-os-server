@@ -45,5 +45,5 @@ jobs:
       - name: Submit signed calls, check fee budgets and reopen RocksDB
         run: |
           fixtures="$RUNNER_TEMP/ordinary-wrapper/.gateway-launch/zksync-os/ordinary/canonical/69bc430549e88f9264066d14f2001707572c5d33"
-          test "$(git -C "$fixtures" rev-parse 'HEAD^{tree}')" = 3bf63c977ebbc524b443698212b28301ccdfd07f
+          test "$(git -C "$fixtures" rev-parse 'HEAD^{tree}')" = bc32b5ec4c331e075e60a79c8f18b9c15c32837c
           python3 scripts/test-ordinary-private-rpc.py "$GITHUB_WORKSPACE/target/debug/examples/ordinary_private_fixture" "$fixtures/api/tests/fixtures"

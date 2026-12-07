@@ -6,7 +6,7 @@ if [[ $# != 2 ]]; then
 fi
 os=$(cd "$1" && pwd)
 scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-tree=3bf63c977ebbc524b443698212b28301ccdfd07f
+tree=bc32b5ec4c331e075e60a79c8f18b9c15c32837c
 [[ $(git -C "$os" write-tree) == "$tree" ]] || { echo "Unexpected ordinary OS tree" >&2; exit 1; }
 mkdir -- "$2"
 out=$(cd "$2" && pwd)

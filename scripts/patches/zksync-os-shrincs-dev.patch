@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 37ae707..4e7c28f 100644
+index 37ae707..343d7ab 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -3168,6 +3168,13 @@ dependencies = [
@@ -28,7 +28,21 @@ index 37ae707..4e7c28f 100644
  dependencies = [
   "percent-encoding",
  ]
-@@ -8123,9 +8130,11 @@ version = "0.1.0"
+@@ -7593,10 +7600,11 @@ dependencies = [
+ 
+ [[package]]
+ name = "serde_json"
+-version = "1.0.149"
++version = "1.0.157"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+ dependencies = [
++ "foldhash 0.2.0",
+  "indexmap 2.14.0",
+  "itoa",
+  "memchr",
+@@ -8123,9 +8131,11 @@ version = "0.1.0"
  dependencies = [
   "arrayvec",
   "cycle_marker",
@@ -40,7 +54,7 @@ index 37ae707..4e7c28f 100644
   "strum_macros",
   "zk_ee",
  ]
-@@ -8956,9 +8965,9 @@ dependencies = [
+@@ -8956,9 +8966,9 @@ dependencies = [
  
  [[package]]
  name = "url"
@@ -52,7 +66,7 @@ index 37ae707..4e7c28f 100644
  dependencies = [
   "form_urlencoded",
   "idna",
-@@ -9796,8 +9805,10 @@ dependencies = [
+@@ -9796,8 +9806,10 @@ dependencies = [
   "evm_interpreter",
   "forward_system",
   "ruint",
@@ -3134,7 +3148,7 @@ index 0000000..9e9d051
 +    exercise(args.native, args.guest, "1028897001028897", False)
 +    print("Native payment, reverted action and durable replay passed.")
 diff --git a/scripts/security/dependency-review.json b/scripts/security/dependency-review.json
-index 5f96514..a7393cc 100644
+index 5f96514..d3d9b53 100644
 --- a/scripts/security/dependency-review.json
 +++ b/scripts/security/dependency-review.json
 @@ -6,15 +6,16 @@
@@ -3152,9 +3166,9 @@ index 5f96514..a7393cc 100644
 -      "lock_sha256": "8fb60104f0040b570740f7078fe0449a6a5d736a2a74578fa36ad2f89cdd731d",
 -      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
 -      "graph_sha256": "bb9dcd948be2e782fe969bdda334c0429b01c4f8d597fca9f257985b912c98da",
-+      "lock_sha256": "787ddb79875451b6f3bcbc47bd561701f0e4f5c4383e4a65c47fb518f1c805f7",
-+      "source_sha256": "8cc084bdd0fdac62f37829f1a826841d37b00885c8f9d7d071023290b29d4394",
-+      "graph_sha256": "db7625ae5052909bd0b6cc7f7b820848e1c141bb01827192a8b6ba5ed88090b7",
++      "lock_sha256": "62a1753101310c6d53f0676303254e26943371a60224bb0136678ac52ef4a889",
++      "source_sha256": "f68dc64faad936905e7d035ccd3ba862679c29e488dc3cb1ebdbf3fad27cf8e3",
++      "graph_sha256": "e68e300a7806bda4086f3c44d923724060d1681f4a68ef26980485786d14cada",
        "packages": {
          "crypto-bigint": {
            "version": "0.5.5",
@@ -3174,9 +3188,9 @@ index 5f96514..a7393cc 100644
 -      "lock_sha256": "d6863d99a9e876ef55b7abf69f520567cab51668a91374c96c3ce5891a140610",
 -      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
 -      "graph_sha256": "0f9bb52f8a2ff9e5299dde4c6bb908133926441679e726b02f25715e4e5b8c17",
-+      "lock_sha256": "c843c4b5ebdfebae74c505f212acd883c45529b813ec437bd87760bcf8f86c22",
-+      "source_sha256": "8cc084bdd0fdac62f37829f1a826841d37b00885c8f9d7d071023290b29d4394",
-+      "graph_sha256": "05f3932221a546d79d51f74d1ccd3379c42048948cfee70223a80ae0a92f96ff",
++      "lock_sha256": "d110bedb7773afad4b4e2ec5dceafcf4752f59c8e8526ac3c968fa4aef9691ec",
++      "source_sha256": "f68dc64faad936905e7d035ccd3ba862679c29e488dc3cb1ebdbf3fad27cf8e3",
++      "graph_sha256": "c855651e887aa1bd130cb43dba3a89f8d9c7c96807791a3d83d81dc06a97c4d0",
        "packages": {
          "crypto-bigint": {
            "version": "0.5.5",
@@ -5777,7 +5791,7 @@ index bb1c994..d436eef 100644
 +    }
 +}
 diff --git a/zksync_os/Cargo.lock b/zksync_os/Cargo.lock
-index 8e4e69b..7c984cb 100644
+index 8e4e69b..ad986c3 100644
 --- a/zksync_os/Cargo.lock
 +++ b/zksync_os/Cargo.lock
 @@ -875,6 +875,13 @@ dependencies = [
@@ -5794,6 +5808,18 @@ index 8e4e69b..7c984cb 100644
  [[package]]
  name = "digest"
  version = "0.9.0"
+@@ -2013,9 +2020,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "serde_json"
+-version = "1.0.150"
++version = "1.0.157"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
++checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+ dependencies = [
+  "itoa",
+  "memchr",
 @@ -2163,11 +2170,13 @@ dependencies = [
  name = "system_hooks"
  version = "0.1.0"

@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 4e7c28f..f218466 100644
+index 343d7ab..3b0244d 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -9802,10 +9802,12 @@ dependencies = [
+@@ -9803,10 +9803,12 @@ dependencies = [
   "alloy-sol-types",
   "basic_bootloader",
   "basic_system",
@@ -1625,6 +1625,34 @@ index 0000000..30b5379
 +This local profile converts the signed total budget to a scalar unit price ceiling by integer division by the total reservation. Ordinary V32 charges the sender's native balance. The profile reserves every unit outside SEND.execution as intrinsic gas, including unused state allocation. Ordinary refund rules apply. Execution gas is bounded by SEND.execution. The action reverts if V32 net action pubdata bytes multiplied by 1530 exceed SEND.state. Verifying a signature reserves 100 million computational native units. Installing the owner reserves 64 pubdata bytes. These development costs and the net-pubdata measure have no release calibration or generic EIP-8141 meaning.
 +
 +Build the ordinary RV32 test guest with `python3 scripts/development/build-private-payment-guest.py --ordinary-block /tmp/ordinary-block-guest`. Run `ZKOS_ORDINARY_FRAME_GUEST=/tmp/ordinary-block-guest cargo +nightly-2026-02-10 test --locked -p zksync_os_api --features dev-frame-block --test dev_frame_block`. The test reopens the Merkle tree and preimages from disk, replays admitted transactions through the normal guest, and compares the ordered write commitment against ordinary forward execution. Its RV32 program returns a development storage-diff digest. Settlement qualification requires a separately bound proving program and verifier.
+diff --git a/scripts/security/dependency-review.json b/scripts/security/dependency-review.json
+index d3d9b53..0c8f684 100644
+--- a/scripts/security/dependency-review.json
++++ b/scripts/security/dependency-review.json
+@@ -13,9 +13,9 @@
+     "workspace": {
+       "manifest": "Cargo.toml",
+       "target": "x86_64-unknown-linux-gnu",
+-      "lock_sha256": "62a1753101310c6d53f0676303254e26943371a60224bb0136678ac52ef4a889",
+-      "source_sha256": "f68dc64faad936905e7d035ccd3ba862679c29e488dc3cb1ebdbf3fad27cf8e3",
+-      "graph_sha256": "e68e300a7806bda4086f3c44d923724060d1681f4a68ef26980485786d14cada",
++      "lock_sha256": "545560f6382a7a53365cb0d0e03df67edeedd799237e541a2524a4980744bcc1",
++      "source_sha256": "0e05490d2479b6ca77e9f62f7d24380fb051f8d9d2a1244b62b9abcaf8f70c49",
++      "graph_sha256": "50b2a225434e8d46fe65dd555aa6af039c046e257bbb08f616164529ce86893c",
+       "packages": {
+         "crypto-bigint": {
+           "version": "0.5.5",
+@@ -60,8 +60,8 @@
+       "manifest": "zksync_os/Cargo.toml",
+       "target": "riscv32im-risc0-zkvm-elf",
+       "lock_sha256": "d110bedb7773afad4b4e2ec5dceafcf4752f59c8e8526ac3c968fa4aef9691ec",
+-      "source_sha256": "f68dc64faad936905e7d035ccd3ba862679c29e488dc3cb1ebdbf3fad27cf8e3",
+-      "graph_sha256": "c855651e887aa1bd130cb43dba3a89f8d9c7c96807791a3d83d81dc06a97c4d0",
++      "source_sha256": "0e05490d2479b6ca77e9f62f7d24380fb051f8d9d2a1244b62b9abcaf8f70c49",
++      "graph_sha256": "438fd41b66e4a15845bca43b5f574e6c588779d7df7169c18a3369c41df7a0b9",
+       "packages": {
+         "crypto-bigint": {
+           "version": "0.5.5",
 diff --git a/zksync_os/Cargo.toml b/zksync_os/Cargo.toml
 index a070065..323db8f 100644
 --- a/zksync_os/Cargo.toml
