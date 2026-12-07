@@ -73,6 +73,24 @@ and signed bytes. Pali retains the signing key and checks its nonce, successor
 commitment and recipient balance against that session’s ledger. The process
 keeps the private chain in memory.
 
+For a persistent private chain, use `scripts/development/private-payment-node.py`
+from the prepared OS checkout. The operator supplies a genesis file with the
+initial account and balance, an authentication key, and the reviewed native
+and RV32 executable hashes. The loopback JSON-RPC service records signed
+transactions, receipts and state roots in SQLite. It re-executes the journal on
+startup and checks the resulting roots before accepting another payment.
+`scripts/development/test-private-payment-node.py --help` describes the
+regression test inputs. Pali uses an encrypted account backup, pairs with the
+operator, and retrieves receipts after a restart.
+
+The guest builder normalizes source paths and crate identities. The manifest
+records the checked OS source tree and the exact binary, text and ELF hashes.
+Separate checkout directories on the same build host must produce the same
+binary and text. Pin the actual machine image for proving and verification.
+The pinned Rust nightly has produced different RV32 bytes on macOS arm64 and
+Linux x86-64 for these sources. Both executed the three fixture transitions
+with identical public outputs.
+
 The separate development block API consumes a Pali-signed type-6 native payment
 from an OS transaction queue. It reads the funded sender from the parent state,
 checks the proof and the previously installed commitment, charges fees, advances

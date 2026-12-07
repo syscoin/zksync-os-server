@@ -2113,10 +2113,10 @@ index c53469f..b92d58a 100644
 +}
 diff --git a/scripts/development/build-private-payment-guest.py b/scripts/development/build-private-payment-guest.py
 new file mode 100644
-index 0000000..17b2d01
+index 0000000..5446341
 --- /dev/null
 +++ b/scripts/development/build-private-payment-guest.py
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,65 @@
 +"""Build the separate, development-only RV32 executable into a runner directory."""
 +import argparse
 +from hashlib import sha256
@@ -2143,15 +2143,29 @@ index 0000000..17b2d01
 +    return subprocess.check_output(args, cwd=repo, text=True).strip()
 +
 +
++if output(["git", "diff", "--name-only"]) or output(["git", "ls-files", "--others", "--exclude-standard"]):
++    raise SystemExit("stage or remove unrecorded source changes before building the guest")
++tree = output(["git", "write-tree"])
++sysroot = Path(output(["rustc", toolchain, "--print", "sysroot"])).resolve()
++cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
++# Keep path-specific arguments out of Cargo's crate disambiguators. Cargo
++# hashes RUSTFLAGS when deriving local crate identities, before rustc remaps
++# paths. Inject just the remapping options at the compiler boundary instead.
++wrapper = repo / "scripts/development/remap-guest-rustc.py"
++# Cargo does not invalidate artifacts when a RUSTC_WRAPPER changes in place.
++# Separate these outputs from ordinary (unmapped) builds and older wrappers.
++recipe = sha256(wrapper.read_bytes() + Path(__file__).read_bytes()).hexdigest()[:16]
++target = target / ("private-guest-" + recipe)
++env = {**os.environ, "CARGO_TARGET_DIR": str(target), "RUSTC_WRAPPER": str(wrapper),
++       "SHRINCS_SOURCE_PATHS": json.dumps([str(repo), str(cargo_home), str(sysroot), str(target)])}
 +subprocess.run(
 +    ["cargo", toolchain, "build", "--release", "--locked", "--offline", "--features",
 +     f"proving,for_tests,{feature}", "--bin", program],
-+    cwd=repo / "zksync_os", env={**os.environ, "CARGO_TARGET_DIR": str(target)}, check=True,
++    cwd=repo / "zksync_os", env=env, check=True,
 +)
 +destination.mkdir(parents=True, exist_ok=True)
 +elf = destination / "app.elf"
 +shutil.copyfile(target / triple / "release" / program, elf)
-+sysroot = Path(output(["rustc", toolchain, "--print", "sysroot"]))
 +host = next(line.split(": ", 1)[1] for line in output(["rustc", toolchain, "-vV"]).splitlines()
 +            if line.startswith("host: "))
 +objcopy = sysroot / "lib" / "rustlib" / host / "bin" / "llvm-objcopy"
@@ -2166,10 +2180,463 @@ index 0000000..17b2d01
 +revision = output(["git", "rev-parse", "HEAD"])
 +dirty = bool(output(["git", "status", "--porcelain"]))
 +manifest.extend(["[build]", 'profile = "release"', "git_branch = " + json.dumps(branch),
-+                 f'git_commit = "{revision}"', f'is_dirty = {str(dirty).lower()}'])
++                 f'git_commit = "{revision}"', f'source_tree = "{tree}"', f'is_dirty = {str(dirty).lower()}'])
 +(destination / "manifest.toml").write_text("\n".join(manifest) + "\n")
+diff --git a/scripts/development/private-payment-node.py b/scripts/development/private-payment-node.py
+new file mode 100644
+index 0000000..be1c6df
+--- /dev/null
++++ b/scripts/development/private-payment-node.py
+@@ -0,0 +1,293 @@
++#!/usr/bin/env python3
++"""Serve one private 31337 payment ledger on numeric loopback (Python 3.11+, POSIX).
++
++The operator supplies a genesis JSON with profile="shrincs-private-v1", chain_id=31337,
++sender, decimal balance, network_salt, native_sha256 and guest_sha256. Hex uses a 0x
++prefix. The funded sender comes from the wallet's public birth commitment before launch.
++Pair the wallet out of band with the genesis hash and a private 32-byte hex key file.
++
++Each block executes with the pinned native OS executor. The guest binary identifies
++the matching RISC-V program; these local receipts attest to native execution only.
++The database stores raw frames and receipts for deterministic replay. The on-chain
++signature domain uses chain ID 31337, so independently funded private networks
++should use independently generated sender keys.
++"""
++import argparse
++import contextlib
++import fcntl
++import hashlib
++import hmac
++import os
++import http.server
++import json
++from pathlib import Path
++import re
++import shutil
++import sqlite3
++import subprocess
++import tempfile
++import urllib.parse
++
++PROFILE = "shrincs-private-v1"
++MAX_HEIGHT = 256
++
++
++class Invalid(ValueError):
++    pass
++
++
++def require(condition, reason):
++    if not condition:
++        raise Invalid(reason)
++
++
++def canonical(value):
++    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
++
++
++def parse(data):
++    def pairs(items):
++        result = {}
++        for k, v in items:
++            require(k not in result, "duplicate JSON field")
++            result[k] = v
++        return result
++    def constant(_):
++        raise Invalid("invalid JSON number")
++    try:
++        return json.loads(data, object_pairs_hook=pairs, parse_constant=constant)
++    except (ValueError, UnicodeError, RecursionError) as err:
++        raise Invalid("invalid JSON") from err
++
++
++def exact(value, keys):
++    require(isinstance(value, dict) and value.keys() == set(keys), "unexpected fields")
++
++
++def hexstr(value, size):
++    require(isinstance(value, str) and len(value) == 2 + 2 * size and
++            re.fullmatch(r"0x[0-9a-f]+", value), "expected canonical lowercase hex")
++    return value
++
++
++def digest(path):
++    with path.open("rb") as f:
++        return "0x" + hashlib.file_digest(f, "sha256").hexdigest()
++
++
++def profile(args):
++    with args.genesis.open("rb") as source:
++        encoded = source.read(4097)
++    require(len(encoded) <= 4096, "oversize genesis")
++    config = parse(encoded)
++    exact(config, ("profile", "chain_id", "sender", "balance", "network_salt", "native_sha256", "guest_sha256"))
++    require(config["profile"] == PROFILE and type(config["chain_id"]) is int and config["chain_id"] == 31337,
++            "unsupported private chain")
++    hexstr(config["sender"], 20)
++    for k in ("network_salt", "native_sha256", "guest_sha256"):
++        hexstr(config[k], 32)
++    amount = config["balance"]
++    require(isinstance(amount, str) and re.fullmatch(r"[1-9][0-9]{0,77}", amount) and int(amount) < 2**256,
++            "invalid genesis balance")
++    require(digest(args.guest) == config["guest_sha256"], "guest digest mismatch")
++    return config
++
++
++class Native:
++    def __init__(self, path):
++        self.child = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
++
++    def call(self, **message):
++        self.child.stdin.write(canonical(message).encode() + b"\n")
++        self.child.stdin.flush()
++        line = self.child.stdout.readline(2049)
++        if not line.endswith(b"\n") or len(line) > 2048:
++            raise RuntimeError("invalid native executor response")
++        try:
++            value = parse(line)
++        except Invalid as err:
++            raise RuntimeError("corrupt native response") from err
++        if not value.get("ok"):
++            raise Invalid(str(value.get("error", "native execution failed")))
++        return value
++
++    def close(self):
++        self.child.terminate()
++        self.child.wait()
++
++
++class Node:
++    def __init__(self, db, native, genesis):
++        self.db, self.native = db, native
++        self.identity = {k: genesis[k] for k in ("profile", "chain_id", "guest_sha256", "native_sha256")}
++        self.identity["genesis_hash"] = "0x" + hashlib.sha256(canonical(genesis).encode()).hexdigest()
++        db.execute("PRAGMA synchronous=FULL")
++        db.execute("PRAGMA fullfsync=ON")
++        db.execute("PRAGMA journal_mode=DELETE")
++        require(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "damaged private ledger database")
++        db.execute("CREATE TABLE IF NOT EXISTS chain (id INTEGER PRIMARY KEY CHECK(id=1), genesis TEXT NOT NULL, height INTEGER NOT NULL, root TEXT NOT NULL)")
++        db.execute("CREATE TABLE IF NOT EXISTS blocks (height INTEGER PRIMARY KEY, txid TEXT NOT NULL UNIQUE, raw TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL)")
++        row = db.execute("SELECT genesis,height,root FROM chain WHERE id=1").fetchone()
++        if row:
++            require(row[0] == canonical(genesis), "stored genesis or executable identity differs")
++        initial = native.call(op="init", sender=genesis["sender"], balance=genesis["balance"], chain_id=31337)
++        self.height, self.root = 0, hexstr(initial["root"], 32)
++        for height, txid, raw, stored in db.execute("SELECT height,txid,raw,receipt FROM blocks ORDER BY height"):
++            require(row and height == self.height + 1 and height <= MAX_HEIGHT, "invalid journal height")
++            self.check_raw(raw)
++            receipt = self.execute(raw)
++            require(receipt["transaction_id"] == txid and canonical(receipt) == stored, "journal replay mismatch")
++            self.height, self.root = height, receipt["root"]
++        if row:
++            require((self.height, self.root) == row[1:], "journal tip mismatch")
++        else:
++            with db:
++                db.execute("INSERT INTO chain VALUES(1,?,?,?)", (canonical(genesis), 0, self.root))
++
++    @staticmethod
++    def check_raw(raw):
++        require(isinstance(raw, str) and 4 <= len(raw) <= 16386 and len(raw) % 2 == 0 and
++                re.fullmatch("0x06[0-9a-f]*", raw), "invalid native payment frame")
++
++    def execute(self, raw):
++        response = self.native.call(op="submit", parent=self.root, raw=raw)
++        if (response["height"] != self.height + 1 or response["chain_id"] != 31337
++                or type(response["action_success"]) is not bool):
++            raise RuntimeError("native result does not extend journal")
++        return {**response, **self.identity, "parent": self.root}
++
++    def request(self, method, params):
++        if method == "zks_getPrivatePaymentProfile":
++            exact(params, ())
++            return {**self.identity, "root": self.root, "height": self.height}
++        if method == "zks_getPrivatePaymentAccount":
++            exact(params, ("address",))
++            return {**self.native.call(op="snapshot", address=hexstr(params["address"], 20)), **self.identity}
++        if method == "zks_getPrivatePaymentReceipt":
++            exact(params, ("transaction_id",))
++            row = self.db.execute("SELECT receipt FROM blocks WHERE txid=?", (hexstr(params["transaction_id"], 32),)).fetchone()
++            return parse(row[0]) if row else None
++        require(method == "zks_sendPrivatePayment", "unknown method")
++        exact(params, ("parent", "raw"))
++        raw, parent = params["raw"], hexstr(params["parent"], 32)
++        self.check_raw(raw)
++        row = self.db.execute("SELECT receipt FROM blocks WHERE raw=?", (raw,)).fetchone()
++        if row:
++            return parse(row[0])
++        require(parent == self.root, "stale parent")
++        require(self.height < MAX_HEIGHT, "private chain block limit reached")
++        result = self.execute(raw)
++        with self.db:
++            self.db.execute("INSERT INTO blocks VALUES(?,?,?,?)", (result["height"], result["transaction_id"], raw, canonical(result)))
++            self.db.execute("UPDATE chain SET height=?,root=? WHERE id=1", (result["height"], result["root"]))
++        self.height, self.root = result["height"], result["root"]
++        return result
++
++
++class Handler(http.server.BaseHTTPRequestHandler):
++    def setup(self):
++        super().setup()
++        self.connection.settimeout(4)
++        self.nonce = None
++
++    def allowed(self):
++        return (self.path == "/" and self.headers.get_all("Host") == [self.server.authority] and
++                ("Origin" not in self.headers or self.headers.get_all("Origin") == [self.server.origin]))
++
++    def mac(self, direction, nonce, data):
++        return hmac.digest(self.server.key, f"{direction}\n{nonce}\n".encode() + data, "sha256").hex()
++
++    def respond(self, status, value=None):
++        body = b"" if value is None else canonical(value).encode()
++        self.send_response(status)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(body)))
++        self.send_header("Cache-Control", "no-store")
++        if self.nonce:
++            self.send_header("X-Zks-Auth", self.mac("response", self.nonce, body))
++        if self.server.origin and self.headers.get("Origin") == self.server.origin:
++            self.send_header("Access-Control-Allow-Origin", self.server.origin)
++            self.send_header("Access-Control-Allow-Methods", "POST")
++            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Zks-Nonce, X-Zks-Auth")
++            self.send_header("Access-Control-Expose-Headers", "X-Zks-Auth")
++            self.send_header("Vary", "Origin")
++        self.end_headers()
++        self.wfile.write(body)
++
++    def do_OPTIONS(self):
++        self.respond(204 if self.allowed() else 403)
++
++    def do_POST(self):
++        if not self.allowed():
++            return self.respond(403)
++        lengths = self.headers.get_all("Content-Length") or []
++        if (self.headers.get_content_type() != "application/json" or "Transfer-Encoding" in self.headers or
++                len(lengths) != 1 or not re.fullmatch(r"[1-9][0-9]{0,4}", lengths[0]) or int(lengths[0]) > 18000):
++            return self.respond(400)
++        data = self.rfile.read(int(lengths[0]))
++        if len(data) != int(lengths[0]):
++            return self.respond(400)
++        nonces, tags = self.headers.get_all("X-Zks-Nonce") or [], self.headers.get_all("X-Zks-Auth") or []
++        if (len(nonces) != 1 or not re.fullmatch("[0-9a-f]{64}", nonces[0]) or len(tags) != 1 or
++                not re.fullmatch("[0-9a-f]{64}", tags[0]) or
++                not hmac.compare_digest(self.mac("request", nonces[0], data), tags[0])):
++            return self.respond(403)
++        self.nonce = nonces[0]
++        request_id = None
++        try:
++            q = parse(data)
++            exact(q, ("jsonrpc", "id", "method", "params"))
++            require(q["jsonrpc"] == "2.0" and type(q["id"]) in (str, int), "invalid RPC envelope")
++            request_id = q["id"]
++            response = {"result": self.server.node.request(q["method"], q["params"])}
++        except (Invalid, json.JSONDecodeError, UnicodeError, RecursionError) as err:
++            response = {"error": {"code": -32000, "message": str(err)}}
++        except Exception as err:
++            # Native execution precedes disk commit. Restart and replay if that
++            # commit fails so no client can observe uncommitted in-memory state.
++            self.server.fatal = err
++            response = {"error": {"code": -32603, "message": "node requires recovery"}}
++        self.respond(200, {"jsonrpc": "2.0", "id": request_id, **response})
++
++    def log_message(self, *args):
++        pass
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    for name in ("datadir", "genesis", "guest", "native", "auth-key"):
++        parser.add_argument("--" + name, type=Path, required=True)
++    parser.add_argument("--port", type=int, default=0)
++    parser.add_argument("--allow-origin", help="single trusted browser origin (optional)")
++    args = parser.parse_args()
++    os.umask(0o077)
++    if args.allow_origin:
++        uri = urllib.parse.urlsplit(args.allow_origin)
++        require(uri.scheme in ("https", "chrome-extension", "moz-extension") and uri.netloc
++                and not uri.username and not uri.password and args.allow_origin == f"{uri.scheme}://{uri.netloc}", "invalid origin")
++    with args.auth_key.open("rb") as f:
++        require(os.fstat(f.fileno()).st_mode & 0o077 == 0, "pairing key must be private to the operator")
++        encoded = f.read(67)
++    require(re.fullmatch(b"[0-9a-f]{64}\n?", encoded), "invalid pairing key")
++    auth = bytes.fromhex(encoded.decode())
++    genesis = profile(args)
++    args.datadir.mkdir(mode=0o700, parents=True, exist_ok=True)
++    with (args.datadir / "writer.lock").open("a") as lock, tempfile.TemporaryDirectory() as tmp:
++        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        executable = Path(tmp) / "payment-ledger"
++        shutil.copyfile(args.native, executable)
++        require(digest(executable) == genesis["native_sha256"], "native digest mismatch")
++        executable.chmod(0o700)
++        with contextlib.closing(sqlite3.connect(args.datadir / "chain.sqlite")) as db, contextlib.closing(Native(executable)) as native:
++            node = Node(db, native, genesis)
++            with http.server.HTTPServer(("127.0.0.1", args.port), Handler) as server:
++                server.node, server.origin, server.fatal, server.key = node, args.allow_origin, None, auth
++                server.authority = "127.0.0.1:" + str(server.server_port)
++                print(canonical({"url": "http://" + server.authority + "/", **node.identity}), flush=True)
++                while server.fatal is None:
++                    server.handle_request()
++                raise RuntimeError("private payment node stopped") from server.fatal
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/development/remap-guest-rustc.py b/scripts/development/remap-guest-rustc.py
+new file mode 100755
+index 0000000..1466fdd
+--- /dev/null
++++ b/scripts/development/remap-guest-rustc.py
+@@ -0,0 +1,22 @@
++#!/usr/bin/env python3
++"""Compiler wrapper for a reproducible development RV32 guest."""
++from hashlib import sha256
++import json
++from pathlib import Path
++import os
++import sys
++
++compiler, *args = sys.argv[1:]
++sources = json.loads(os.environ["SHRINCS_SOURCE_PATHS"])
++destinations = ["/src/os", "/src/cargo", "/src/rust", "/build"]
++flags = [f"--remap-path-prefix={src}={dst}" for src, dst in zip(sources, destinations)]
++# Standalone workspace path dependencies otherwise incorporate their absolute
++# source identity into symbol disambiguators before rustc remaps debug paths.
++manifest = Path(os.environ.get("CARGO_MANIFEST_DIR", "/"))
++if manifest.is_relative_to(sources[0]) and "--crate-name" in args:
++    identity = [manifest.relative_to(sources[0]).as_posix(), os.environ["CARGO_PKG_VERSION"]]
++    for option in ("--crate-name", "--crate-type", "--target", "--cfg"):
++        identity.extend(sorted(args[i + 1] for i, arg in enumerate(args) if arg == option))
++    digest = sha256(json.dumps(identity).encode()).hexdigest()[:16]
++    args = [f"metadata={digest}" if arg.startswith("metadata=") else arg for arg in args]
++os.execv(compiler, [compiler, *args, *flags])
+diff --git a/scripts/development/test-private-payment-node.py b/scripts/development/test-private-payment-node.py
+new file mode 100644
+index 0000000..29763fd
+--- /dev/null
++++ b/scripts/development/test-private-payment-node.py
+@@ -0,0 +1,120 @@
++#!/usr/bin/env python3
++"""Node restart and receipt checks using the signed fixtures of the private OS profile."""
++import argparse
++import concurrent.futures
++import contextlib
++import hashlib
++import hmac
++import json
++from pathlib import Path
++import secrets
++import sqlite3
++import subprocess
++import sys
++import tempfile
++import urllib.error
++import urllib.request
++
++HERE = Path(__file__).resolve().parent
++FIXTURES = HERE.parents[1] / "api/tests/fixtures"
++SENDER = "0xad690fcfc8b240fbb97c469b1fdfe1eb4aa01d8f"
++BIRTH_ID = "0x40c9e471f70eca589e682e46e6bbbdfd6f6b667047f995ba9daaa710ea641c10"
++
++
++def digest(path):
++    with path.open("rb") as f:
++        return "0x" + hashlib.file_digest(f, "sha256").hexdigest()
++
++
++@contextlib.contextmanager
++def running(args):
++    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
++        try:
++            line = process.stdout.readline()
++            assert line, process.stderr.read().decode()
++            yield json.loads(line)["url"]
++        finally:
++            process.terminate()
++            process.wait(timeout=5)
++
++
++def rpc(url, key, method, params, *, error=False):
++    nonce = secrets.token_hex(32)
++    data = json.dumps(dict(jsonrpc="2.0", id=1, method="zks_" + method, params=params)).encode()
++    def tag(kind, body):
++        return hmac.digest(key, f"{kind}\n{nonce}\n".encode() + body, "sha256").hex()
++    headers = {"Content-Type": "application/json", "X-Zks-Nonce": nonce, "X-Zks-Auth": tag("request", data)}
++    with urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=10) as reply:
++        body = reply.read()
++        assert hmac.compare_digest(reply.headers["X-Zks-Auth"], tag("response", body))
++    message = json.loads(body)
++    assert ("error" in message) == error, message
++    return message["error" if error else "result"]
++
++
++def startup_fails(args, message):
++    result = subprocess.run(args, capture_output=True, timeout=10)
++    assert result.returncode != 0 and message in result.stderr.decode(), result.stderr
++
++
++def exercise(native, guest, balance, success):
++    birth, following = ["0x" + (FIXTURES / f"shrincs-metered-{i}.hex").read_text().strip() for i in range(2)]
++    key = secrets.token_bytes(32)
++    with tempfile.TemporaryDirectory() as tmp:
++        path = Path(tmp)
++        genesis = dict(profile="shrincs-private-v1", chain_id=31337, network_salt="0x" + secrets.token_hex(32),
++                       sender=SENDER, balance=balance, native_sha256=digest(native), guest_sha256=digest(guest))
++        genesis_file = path / "genesis.json"
++        genesis_file.write_text(json.dumps(genesis))
++        pairing = path / "pairing.key"
++        pairing.write_text(key.hex())
++        pairing.chmod(0o600)
++        args = [sys.executable, str(HERE / "private-payment-node.py"), "--native", str(native), "--guest", str(guest),
++                "--auth-key", str(pairing), "--genesis", str(genesis_file), "--datadir", str(path / "data")]
++        with running(args) as url:
++            startup_fails(args, "BlockingIOError")
++            tip = rpc(url, key, "getPrivatePaymentProfile", {})
++            assert tip["height"] == 0
++            req = dict(raw=birth, parent=tip["root"])
++            assert rpc(url, key, "getPrivatePaymentReceipt", {"transaction_id": BIRTH_ID}) is None
++            rpc(url, key, "sendPrivatePayment", dict(req, raw="0x0600"), error=True)
++            assert rpc(url, key, "getPrivatePaymentProfile", {}) == tip
++            try:
++                rpc(url, secrets.token_bytes(32), "getPrivatePaymentProfile", {})
++            except urllib.error.HTTPError as err:
++                assert err.code == 403
++            else:
++                raise AssertionError("accepted unpaired request")
++            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
++                receipts = list(pool.map(lambda _: rpc(url, key, "sendPrivatePayment", req), range(2)))
++            first = receipts[0]
++            assert first == receipts[1] and first["height"] == 1 and first["action_success"] is success
++            assert first["transaction_id"] == BIRTH_ID and first["root"] != tip["root"]
++            expected = first
++            if success:
++                rpc(url, key, "sendPrivatePayment", dict(req, raw=following), error=True)
++                expected = rpc(url, key, "sendPrivatePayment", {"raw": following, "parent": first["root"]})
++                assert expected["height"] == 2 and expected["action_success"]
++            account = rpc(url, key, "getPrivatePaymentAccount", {"address": SENDER})
++            assert account["nonce"] == expected["height"] and account["commitment"]
++        with running(args) as url:
++            assert rpc(url, key, "getPrivatePaymentReceipt", {"transaction_id": expected["transaction_id"]}) == expected
++            assert rpc(url, key, "sendPrivatePayment", req) == first
++            assert rpc(url, key, "getPrivatePaymentAccount", {"address": SENDER}) == account
++        genesis_file.write_text(json.dumps(dict(genesis, network_salt="0x" + "11" * 32)))
++        startup_fails(args, "stored genesis or executable identity differs")
++        genesis_file.write_text(json.dumps(genesis))
++        with sqlite3.connect(path / "data/chain.sqlite") as db:
++            db.execute("UPDATE blocks SET receipt='{}' WHERE height=1")
++        startup_fails(args, "journal replay mismatch")
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--native", type=Path, required=True)
++    parser.add_argument("--guest", type=Path, required=True)
++    args = parser.parse_args()
++    exercise(args.native, args.guest, "1000000000000000000", True)
++    # Exactly the signed frame's maximum gas escrow leaves no funds for the transfer.
++    exercise(args.native, args.guest, "1028897001028897", False)
++    print("Native payment, reverted action and durable replay passed.")
 diff --git a/scripts/security/dependency-review.json b/scripts/security/dependency-review.json
-index 5f96514..9fe9600 100644
+index 5f96514..27b3e25 100644
 --- a/scripts/security/dependency-review.json
 +++ b/scripts/security/dependency-review.json
 @@ -6,15 +6,16 @@
@@ -2188,7 +2655,7 @@ index 5f96514..9fe9600 100644
 -      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
 -      "graph_sha256": "bb9dcd948be2e782fe969bdda334c0429b01c4f8d597fca9f257985b912c98da",
 +      "lock_sha256": "787ddb79875451b6f3bcbc47bd561701f0e4f5c4383e4a65c47fb518f1c805f7",
-+      "source_sha256": "8aa3576cbc5538dc0eca742d0b68b815b6707777eecd2ed369e605e90456906b",
++      "source_sha256": "3da1aade7c99c1098a39b812df11d96a890324b810fdf910785faafae773be5e",
 +      "graph_sha256": "db7625ae5052909bd0b6cc7f7b820848e1c141bb01827192a8b6ba5ed88090b7",
        "packages": {
          "crypto-bigint": {
@@ -2210,7 +2677,7 @@ index 5f96514..9fe9600 100644
 -      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
 -      "graph_sha256": "0f9bb52f8a2ff9e5299dde4c6bb908133926441679e726b02f25715e4e5b8c17",
 +      "lock_sha256": "c843c4b5ebdfebae74c505f212acd883c45529b813ec437bd87760bcf8f86c22",
-+      "source_sha256": "8aa3576cbc5538dc0eca742d0b68b815b6707777eecd2ed369e605e90456906b",
++      "source_sha256": "3da1aade7c99c1098a39b812df11d96a890324b810fdf910785faafae773be5e",
 +      "graph_sha256": "05f3932221a546d79d51f74d1ccd3379c42048948cfee70223a80ae0a92f96ff",
        "packages": {
          "crypto-bigint": {

@@ -45,8 +45,16 @@ jobs:
           cargo fetch --locked
           (cd zksync_os && cargo build --locked --release --bin private_shrincs_payment --features proving,for_tests,dev-frame-payment)
           python3 scripts/development/build-private-payment-guest.py "$SHRINCS_PRIVATE_PAYMENT_GUEST"
+          git -c user.name=ci -c user.email=ci@localhost commit -qm 'Materialize checked private OS tree'
+          git clone --quiet --no-local . "$RUNNER_TEMP/rebuild-os"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/rebuild-target" python3 "$RUNNER_TEMP/rebuild-os/scripts/development/build-private-payment-guest.py" "$RUNNER_TEMP/rebuilt-payment"
+          cmp "$SHRINCS_PRIVATE_PAYMENT_GUEST/app.bin" "$RUNNER_TEMP/rebuilt-payment/app.bin"
+          cmp "$SHRINCS_PRIVATE_PAYMENT_GUEST/app.text" "$RUNNER_TEMP/rebuilt-payment/app.text"
+          rustc -vV
+          cat "$RUNNER_TEMP/rebuilt-payment/manifest.toml"
           python3 scripts/development/build-private-payment-guest.py --direct-hook "$OVERRIDE_ZKSYNC_OS_PATH/dist/for_tests"
           cargo test --offline --locked --release -p dev-shrincs --doc
           cargo test --offline --locked --release -p zksync_os_api --features dev-frame-payment --test dev_frame --test dev_payment
           cargo build --offline --locked --release -p zksync_os_api --features dev-frame-payment --example private_payment_ledger
+          python3 scripts/development/test-private-payment-node.py --native "$CARGO_TARGET_DIR/release/examples/private_payment_ledger" --guest "$SHRINCS_PRIVATE_PAYMENT_GUEST/app.bin"
           ZKSYNC_RISC_V_RUN=1 cargo test --offline --locked --release -p precompiles --features dev-shrincs-claim dev_shrincs_claim_direct_calls
