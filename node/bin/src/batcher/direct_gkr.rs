@@ -113,8 +113,9 @@ pub(super) fn export_job(
         },
     )?;
     File::open(staging.path())?.sync_all()?;
+    // An uncommitted batch can be resealed at the same height with a different statement.
     let dest = root.join(format!(
-        "{core_genesis}-{}-{diamond}-{}",
+        "{core_genesis}-{}-{diamond}-{}-{public_input}",
         batch.sl_chain_id, batch.batch_number
     ));
     match fs::rename(staging.path(), &dest) {
@@ -214,8 +215,24 @@ mod tests {
             )
             .is_err()
         );
+        let mut resealed = batch.clone();
+        resealed.commit_info.new_state_commitment = !batch.new_state_commitment;
+        let new_statement = resealed.guest_public_input(previous.state_commitment, config_hash);
+        assert_ne!(new_statement, statement);
+        let new_path = export_job(
+            &config,
+            B256::repeat_byte(9),
+            Address::repeat_byte(10),
+            &previous,
+            &resealed,
+            new_statement,
+            &[42],
+        )
+        .unwrap();
+        assert_ne!(path, new_path);
+        assert!(path.is_dir() && new_path.is_dir());
         std::fs::write(path.join("prover-input.json"), b"{}").unwrap();
         assert!(export(&config, &words).is_err());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }
