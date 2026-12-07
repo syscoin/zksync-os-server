@@ -592,3 +592,7 @@ select another backend fail the gate. The upstream fix is in 5.1.0. Both current
 parent crates require curve25519-dalek 4. This disposition covers the reviewed
 server binary and does not apply to other workspaces or existing binaries.
 [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+
+## serde_json update on December 7
+
+The server and isolated private OS development locks select serde_json 1.0.157, which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650. The server manifest also requires the patched version. The only changed host dependency edge is serde_json to the already-locked foldhash 0.2.0. The exact locked Linux graph, source and lock digests were regenerated for this combined checkout. Existing advisory dispositions retain their prior scope. The private guest program matches its earlier bin and text SHA-256 values on x86-64 Linux and arm64 macOS.
