@@ -3,12 +3,12 @@ use crate::{NativeBatchBlock, NativeBatchRunOutput};
 use alloy::primitives::{B256, ruint::aliases::B160};
 use anyhow::Context as _;
 use std::collections::VecDeque;
-use zk_ee_0_4_0::common_structs::{ProofData, da_commitment_scheme::DACommitmentScheme};
-use zk_ee_0_4_0::system::metadata::chain_config::{ChainConfig, DEFAULT_MAX_TX_GAS_LIMIT};
-use zk_ee_0_4_0::system::metadata::zk_metadata::{BlockHashes, BlockMetadataFromOracle};
-use zk_ee_0_4_0::utils::Bytes32;
-use zk_os_basic_system_0_4_0::system_implementation::flat_storage_model::FlatStorageLeaf;
-use zk_os_forward_system_0_4_0::run::{
+use os_types::common_structs::{ProofData, da_commitment_scheme::DACommitmentScheme};
+use os_types::system::metadata::chain_config::{ChainConfig, DEFAULT_MAX_TX_GAS_LIMIT};
+use os_types::system::metadata::zk_metadata::{BlockHashes, BlockMetadataFromOracle};
+use os_types::utils::Bytes32;
+use os_system::system_implementation::flat_storage_model::FlatStorageLeaf;
+use os_forward::run::{
     BatchBlockInput, BatchState as ForwardBatchState, LeafProof,
     PreimageSource as ForwardPreimageSource, ReadStorage as ForwardReadStorage, ReadStorageTree,
     StorageCommitment, generate_batch_proof_input,
@@ -16,31 +16,25 @@ use zk_os_forward_system_0_4_0::run::{
 use zksync_os_interface::traits::TxListSource;
 use zksync_os_merkle_tree::{MerkleTree, RocksDBWrapper};
 use zksync_os_storage_api::{ReadStateHistory, ReplayRecord, ViewState};
-use zksync_os_types::{PubdataMode, ZksyncOsEncode};
+use zksync_os_types::ZksyncOsEncode;
 
-/// The chain config all v32 native batch runs are executed with. Its hash is part of the batch
-/// public input, so proof verification must reconstruct it identically.
+/// Execution and prover input generation must use the same chain configuration.
 pub(crate) fn chain_config(chain_id: u64) -> anyhow::Result<ChainConfig> {
     ChainConfig::new(chain_id, false, DEFAULT_MAX_TX_GAS_LIMIT)
         .map_err(|err| anyhow::anyhow!("invalid chain config: {err:?}"))
-}
-
-pub(crate) fn chain_config_hash(chain_id: u64) -> anyhow::Result<B256> {
-    Ok(B256::from(chain_config(chain_id)?.hash()))
 }
 
 pub(crate) fn generate_batch_run<ReadState: ReadStateHistory>(
     blocks: &[NativeBatchBlock<'_>],
     read_state: &ReadState,
     merkle_tree: MerkleTree<RocksDBWrapper>,
-    pubdata_mode: PubdataMode,
+    scheme: DACommitmentScheme,
 ) -> anyhow::Result<NativeBatchRunOutput> {
-    anyhow::ensure!(
-        !blocks.is_empty(),
-        "batch prover input requires at least one block",
-    );
-
-    let first_replay_record = blocks[0].replay_record;
+    let (first_block, last_block) = blocks
+        .first()
+        .zip(blocks.last())
+        .context("batch prover input requires at least one block")?;
+    let first_replay_record = first_block.replay_record;
     // The chain config is frozen for the whole batch; chain id lives there now rather than in
     // per-block metadata. All blocks in a batch share the same chain.
     let chain_id = first_replay_record.block_context.chain_id;
@@ -52,7 +46,7 @@ pub(crate) fn generate_batch_run<ReadState: ReadStateHistory>(
         .context("batch prover input requires a parent state version")?;
     let (root_hash, leaf_count) = merkle_tree
         .root_info(first_state_version)?
-        .context("missing Merkle tree state for the first v32 batch block")?;
+        .context("missing Merkle tree state for the first batch block")?;
 
     let initial_proof_data = ProofData {
         state_root_view: StorageCommitment {
@@ -104,7 +98,7 @@ pub(crate) fn generate_batch_run<ReadState: ReadStateHistory>(
         initial_proof_data,
         batch_state,
         block_inputs,
-        da_commitment_scheme(pubdata_mode)?,
+        scheme,
         chain_config,
     )
     .map_err(|err| anyhow::anyhow!("native batch run failed: {err:?}"))?;
@@ -115,6 +109,8 @@ pub(crate) fn generate_batch_run<ReadState: ReadStateHistory>(
     let upgrade_tx_hash = (upgrade_tx_hash != B256::ZERO).then_some(upgrade_tx_hash);
 
     Ok(NativeBatchRunOutput {
+        first_block_number: first_replay_record.block_context.block_number,
+        last_block_number: last_block.replay_record.block_context.block_number,
         prover_input: batch_run.prover_input,
         pubdata: batch_run.pubdata,
         previous_state_commitment: b256_from_bytes32(batch_public_input.state_before),
@@ -167,12 +163,6 @@ fn batch_block_input(replay_record: &ReplayRecord) -> BatchBlockInput<TxListSour
                 .collect::<VecDeque<_>>(),
         },
     }
-}
-
-fn da_commitment_scheme(pubdata_mode: PubdataMode) -> anyhow::Result<DACommitmentScheme> {
-    (pubdata_mode.da_commitment_scheme() as u8)
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("failed to convert DA commitment scheme"))
 }
 
 fn u256_to_u64<T>(label: &str, value: T) -> anyhow::Result<u64>
@@ -254,7 +244,7 @@ fn map_leaf_proof(proof: RawLeafProof) -> LeafProof {
 impl<SV: ViewState> ForwardBatchState for HistoricalBatchState<SV> {
     fn apply_block_output(
         &mut self,
-        _block_output: &zk_os_forward_system_0_4_0::run::output::BlockOutput,
+        _block_output: &os_forward::run::output::BlockOutput,
     ) {
         if self.cursor + 1 < self.state_views.len() {
             self.cursor += 1;

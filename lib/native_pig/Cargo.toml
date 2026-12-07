@@ -19,6 +19,9 @@ zksync_os_types.workspace = true
 zk_os_forward_system_0_4_0.workspace = true
 zk_os_basic_system_0_4_0.workspace = true
 zk_ee_0_4_0.workspace = true
+zk_ee_0_5_6.workspace = true
+zk_os_forward_system_0_5_6.workspace = true
+zk_os_basic_system_0_5_6.workspace = true
 
 alloy.workspace = true
 anyhow.workspace = true
