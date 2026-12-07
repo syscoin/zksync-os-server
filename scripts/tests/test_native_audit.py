@@ -128,11 +128,18 @@ class HostGuardTests(unittest.TestCase):
     def test_native_linux_with_reviewed_flags_is_accepted(self):
         for environ in [
             {},
-            {"RUSTFLAGS": "--cfg tokio_unstable"},
-            {"CARGO_ENCODED_RUSTFLAGS": "--cfg\x1ftokio_unstable"},
+            {"RUSTFLAGS": " ".join(audit.LINUX_RUSTFLAGS)},
+            {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(audit.LINUX_RUSTFLAGS)},
         ]:
             with self.subTest(environ=environ):
                 audit.validate_host(environ, "Linux", "x86_64")
+
+    def test_dalek_backend_is_explicit_and_unique(self):
+        serial = 'curve25519_dalek_backend="serial"'
+        audit.validate_dalek_cfg("tokio_unstable\n" + serial + "\n")
+        for cfg in ["tokio_unstable", 'curve25519_dalek_backend="simd"', serial + '\ncurve25519_dalek_backend="simd"']:
+            with self.subTest(cfg=cfg), self.assertRaises(ValueError):
+                audit.validate_dalek_cfg(cfg)
 
     def test_other_operating_systems_and_architectures_are_rejected(self):
         for system, machine in [("Darwin", "x86_64"), ("Linux", "aarch64"),
@@ -143,6 +150,7 @@ class HostGuardTests(unittest.TestCase):
 
     def test_compiler_and_native_library_overrides_are_rejected(self):
         for key, value in [
+            ("RUSTFLAGS", "--cfg tokio_unstable"),
             ("RUSTFLAGS", "--cfg tokio_unstable --cfg unreviewed"),
             ("CARGO_ENCODED_RUSTFLAGS", "--cfg\x1funreviewed"),
             ("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "--cfg unreviewed"),
