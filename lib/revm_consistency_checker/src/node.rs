@@ -4,10 +4,10 @@ use crate::revm_state_provider::RevmStateProvider;
 use crate::storage_diff_comp::CompareReport;
 use alloy::primitives::{B256, U256};
 use async_trait::async_trait;
-use revm::ExecuteCommitEvm;
-use revm::context::ContextTr;
+use revm::context::{ContextTr, TxEnv};
 use revm::context_interface::block::BlobExcessGasAndPrice;
 use revm::database::{CacheDB, EmptyDB};
+use revm::{Database, ExecuteCommitEvm};
 use ruint::aliases::B160;
 use std::collections::HashSet;
 use tokio::sync::mpsc;
@@ -16,7 +16,8 @@ use zk_ee::utils::Bytes32;
 use zksync_os_internal_config::InternalConfigManager;
 use zksync_os_observability::{ComponentStateReporter, GenericComponentState};
 use zksync_os_pipeline::{PeekableReceiver, PipelineComponent, SendAndRecordExt};
-use zksync_os_revm::{DefaultZk, ZkBuilder, ZkContext, ZkSpecId};
+use zksync_os_revm::transaction::ZkTxTr;
+use zksync_os_revm::{DefaultZk, ZKsyncTx, ZkBuilder, ZkContext, ZkSpecId};
 use zksync_os_sequencer::model::blocks::AppliedBlock;
 use zksync_os_storage_api::{ReadStateHistory, ReplayRecord, ViewState};
 use zksync_os_types::{BlockOutput, ExecutionVersion, SYSTEM_CONTEXT_ADDRESS};
@@ -241,6 +242,7 @@ where
                     Ok(txs) => {
                         // Commit after each tx
                         for tx in txs {
+                            set_replay_tx_gas_cap(&mut evm.0.ctx, &tx);
                             evm.transact_commit(tx)?;
                         }
 
@@ -272,6 +274,12 @@ where
             )?;
         }
     }
+}
+
+fn set_replay_tx_gas_cap<DB: Database>(ctx: &mut ZkContext<DB>, tx: &ZKsyncTx<TxEnv>) {
+    // zkOS exempts service envelopes from the individual gas limit. The mirror gives them the
+    // block gas budget and reuses this context for subsequent ordinary transactions.
+    ctx.cfg.tx_gas_limit_cap = tx.is_service_tx().then_some(ctx.block.gas_limit);
 }
 
 /// Read the settlement layer chain id from `SYSTEM_CONTEXT_ADDRESS`, slot 0.
@@ -339,6 +347,43 @@ fn calculate_blob_base_fee_for_excess_blob_gas(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy::primitives::{Address, TxKind};
+    use revm::context_interface::result::{EVMError, InvalidTransaction};
+    use revm::primitives::eip7825::TX_GAS_LIMIT_CAP;
+    use zksync_os_revm::ZKsyncTxError;
+    use zksync_os_types::SYSTEM_TX_TYPE_ID;
+
+    #[test]
+    fn service_replay_preserves_the_block_budget_and_the_next_users_gas_cap() {
+        let mut evm = ZkContext::<EmptyDB>::default()
+            .modify_cfg_chained(|cfg| cfg.spec = ZkSpecId::AtlasV4)
+            .modify_block_chained(|block| block.gas_limit = 100_000_000)
+            .build_zk();
+        let base = || {
+            TxEnv::builder()
+                .kind(TxKind::Call(Address::with_last_byte(0xee)))
+                .gas_limit(100_000_000)
+        };
+        let service = ZKsyncTx::builder()
+            .base(base().tx_type(Some(SYSTEM_TX_TYPE_ID)))
+            .gas_used_override(Some(21_000))
+            .build()
+            .unwrap();
+        set_replay_tx_gas_cap(&mut evm.0.ctx, &service);
+        assert!(evm.transact_commit(service).unwrap().is_success());
+
+        let user = ZKsyncTx::builder().base(base()).build().unwrap();
+        set_replay_tx_gas_cap(&mut evm.0.ctx, &user);
+        assert!(matches!(
+            evm.transact_commit(user),
+            Err(EVMError::Transaction(ZKsyncTxError::Base(
+                InvalidTransaction::TxGasLimitGreaterThanCap {
+                    gas_limit: 100_000_000,
+                    cap: TX_GAS_LIMIT_CAP
+                }
+            )))
+        ));
+    }
 
     #[test]
     fn zero_blob_base_fee_maps_to_zero_excess_blob_gas() {
