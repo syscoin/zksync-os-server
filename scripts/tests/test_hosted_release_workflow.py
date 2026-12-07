@@ -35,7 +35,7 @@ class HostedReleaseWorkflowTests(unittest.TestCase):
         self.repo_path = Path(self.repo.name)
         subprocess.run(["git", "init", "-q", str(self.repo_path)], check=True)
         (self.repo_path / "scripts").mkdir()
-        self.checker = self.repo_path / "scripts/apply-era-contracts-syscoin-release.py"
+        self.checker = self.repo_path / "scripts/check-era-contracts-syscoin-release.py"
         self.checker.write_text(
             'import argparse\n'
             'parser = argparse.ArgumentParser()\n'
@@ -76,7 +76,7 @@ class HostedReleaseWorkflowTests(unittest.TestCase):
 
     def test_current_source_policy_matches_checked_out_marker(self):
         marker = ROOT / "local-chains/v32.0/CANONICAL_V8_REGENERATION_REQUIRED"
-        result = subprocess.run(["python3", "scripts/apply-era-contracts-syscoin-release.py",
+        result = subprocess.run(["python3", "scripts/check-era-contracts-syscoin-release.py",
                                  "--check-canonical-fixture-binding"], cwd=ROOT, text=True, capture_output=True)
         if os.path.lexists(marker):
             self.assertNotEqual(result.returncode, 0)
@@ -119,7 +119,7 @@ class HostedReleaseWorkflowTests(unittest.TestCase):
         marker = self.repo_path / "local-chains/v32.0/CANONICAL_V8_REGENERATION_REQUIRED"
         marker.parent.mkdir(parents=True)
         marker.write_text("pending")
-        checker = self.repo_path / "scripts/apply-era-contracts-syscoin-release.py"
+        checker = self.repo_path / "scripts/check-era-contracts-syscoin-release.py"
         checker.write_text("raise SystemExit('canonical fixture regeneration marker is present')\n")
         self.commit_source("pending fixture")
         result = self.run_guard(self.preflight)

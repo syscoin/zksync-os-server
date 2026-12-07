@@ -115,17 +115,15 @@ roaring = "0.11.3"
 
 zksync_os_evm_errors = { version = "0.1.3" }
 zksync_os_interface = { version = "0.1.3" }
-# SYSCOIN: A fresh deployment has one execution lane. The checked-in wrapper resolves this
-# official release into a disposable checkout, applies the audited Syscoin patch locally, and
-# rewrites these dependencies to that exact local postimage before Cargo runs.
-zk_os_forward_system = { package = "forward_system", git = "https://github.com/matter-labs/zksync-os", tag = "v0.4.0", features = [
+# The native source tree is recorded in the V32 native/guest equivalence receipt.
+zk_os_forward_system = { package = "forward_system", git = "https://github.com/syscoin/zksync-os", rev = "349fd449a73372dd305c0aa3e2cfddab5b8e53c5", features = [
     "production",
     "no_print",
 ], default-features = false }
-zk_ee = { git = "https://github.com/matter-labs/zksync-os", tag = "v0.4.0" }
-zk_os_basic_system = { package = "basic_system", git = "https://github.com/matter-labs/zksync-os", tag = "v0.4.0" }
-zk_os_api = { package = "zksync_os_api", git = "https://github.com/matter-labs/zksync-os", tag = "v0.4.0" }
-zk_os_evm_interpreter = { package = "evm_interpreter", git = "https://github.com/matter-labs/zksync-os", tag = "v0.4.0" }
+zk_ee = { git = "https://github.com/syscoin/zksync-os", rev = "349fd449a73372dd305c0aa3e2cfddab5b8e53c5" }
+zk_os_basic_system = { package = "basic_system", git = "https://github.com/syscoin/zksync-os", rev = "349fd449a73372dd305c0aa3e2cfddab5b8e53c5" }
+zk_os_api = { package = "zksync_os_api", git = "https://github.com/syscoin/zksync-os", rev = "349fd449a73372dd305c0aa3e2cfddab5b8e53c5" }
+zk_os_evm_interpreter = { package = "evm_interpreter", git = "https://github.com/syscoin/zksync-os", rev = "349fd449a73372dd305c0aa3e2cfddab5b8e53c5" }
 
 # SYSCOIN: Airbender crates for verifying V8 FRI proofs submitted by external provers. This exact
 # reviewed Syscoin fork commit must match the prover, embedded Security100 recursion programs,

@@ -1,13 +1,9 @@
 {
-  "schema": "syscoin-era-generated-verifier-overlay-v1",
+  "schema": "syscoin-era-fork-release-v1",
   "status": "task_local_not_activated",
   "base_commit": "8fb7c29a4e3174335c6480b23f57822e054f9d5f",
   "reviewed_source_tree": "bdb50a9f012bdcd1761149b5729d0cecb89a9eb2",
   "candidate_tree": "1dc3f74ad1f73d076beb506719e5ef9fe698e51f",
-  "source_patch_sha256": "7d74ea2dc6521e36f204c71bfb0a8e826e5f786d034767920d33b9f4aa979f7e",
-  "source_applicator_sha256": "20d58338e9aa3bec04730e335eabc6bf0ec569eb76ef7f62dee20145a9c007bf",
-  "overlay_sha256": "ade3f2a00e599a79f179b5500001936eba3789b7fb842b1fb6c3a927cadb120e",
-  "overlay_size": 120693,
   "verification_key_hash": "0x8e6285da659dac3cfff56dbae3bf445e1524b9f08a9270f19d3361a97f8ce990",
   "inventory_rows": 278,
   "permitted_inventory_rows": [
@@ -711,13 +707,10 @@
     "repository": "https://github.com/syscoin/zksync-os",
     "commit": "349fd449a73372dd305c0aa3e2cfddab5b8e53c5",
     "tree": "517840e73c263575889ff5b73a7eec79d4a03613",
-    "patch_path": "scripts/patches/zksync-os-syscoin-v0.4.0.patch",
-    "patch_sha256": "76af99ce8b0e01c854b758b759fb755329751731792314c6b007ba016070ec30",
-    "patch_size": 333992,
-    "patch_path_count": 81,
-    "patch_paths_sha256": "bec1fa3e1f0b5f36bec402aff6f689cc726e900eaa8739bd3b900883b69505ae",
     "equivalence_receipt": "docs/audits/syscoin-v32-native-os-guest-equivalence-2026-11-18.json",
-    "equivalence_receipt_sha256": "bb7e1f262037d65332e0b1ffcd90ebf61c20b36ad6f9b0f11d0cc92d69793f75"
+    "equivalence_receipt_sha256": "bb7e1f262037d65332e0b1ffcd90ebf61c20b36ad6f9b0f11d0cc92d69793f75",
+    "gateway_source_path": "basic_bootloader/src/bootloader/transaction_flow/zk/syscoin_edge_da.rs",
+    "gateway_source_sha256": "7db04e9a5cbc0edc4e61dcdb851e88ba1cb16ce974eb76f4bf8e5c108f7ebe56"
   },
   "historical_pre_wrapper_hardening_proof_qualification": {
     "status": "completed_two_batch_normal_worker_and_isolated_router_replay",
@@ -860,5 +853,462 @@
     "evm_creation_hash": "0x2c394b28ef4200190a7992c1dec8d4fd2db49de2c148df04813199d10f5c85f4",
     "evm_runtime_hash": "0x4f8794f8d2cc92d74bddbb9950e6f3345fe4988ff82ba61a04b61fc3f6c459b8",
     "evm_runtime_size": 3213
+  },
+  "era_source": {
+    "repository": "https://github.com/syscoin/era-contracts",
+    "commit": "2e2c7061e5f9d2b9ab9349b803c9bf2d0fb570d7",
+    "tree": "1dc3f74ad1f73d076beb506719e5ef9fe698e51f"
+  },
+  "historical_source_materialization": {
+    "source_patch_sha256": "7d74ea2dc6521e36f204c71bfb0a8e826e5f786d034767920d33b9f4aa979f7e",
+    "source_applicator_sha256": "20d58338e9aa3bec04730e335eabc6bf0ec569eb76ef7f62dee20145a9c007bf",
+    "overlay_sha256": "ade3f2a00e599a79f179b5500001936eba3789b7fb842b1fb6c3a927cadb120e",
+    "overlay_size": 120693
+  },
+  "contract_source_postimages": {
+    ".github/workflows/l1-contracts-ci.yaml": {
+      "size": 18272,
+      "sha256": "315661d42cad03e6dbddf995f5f7f9fd3a5716518274d3c620e37922cae3490c"
+    },
+    ".github/workflows/slither.yaml": {
+      "size": 2656,
+      "sha256": "e4c067ed467721e54b967fc57d1342f523c8690f7a5bb5726b348a449529c444"
+    },
+    ".gitignore": {
+      "size": 3053,
+      "sha256": "9e46ccc83139e8fb6d57a284631a2c1c90601525d5e44a05dc49d6a5988e216c"
+    },
+    ".prettierignore": {
+      "size": 1510,
+      "sha256": "18c4ad86772fc5e41d8241d1a7b2dc5f510610d99af44325ddb0ce98977b39bf"
+    },
+    "AllContractsHashes.json": {
+      "size": 160049,
+      "sha256": "f5eb2ada35663bde3477364288ac28d1040549bb1653ed2e5d0f754484225ad8"
+    },
+    "configs/genesis/zksync-os/latest.json": {
+      "size": 557518,
+      "sha256": "5adf0dd1b618911d51c335e983c0c71cc1c74fc7db37161bf76a4b51e5055a95"
+    },
+    "da-contracts/contracts/DAContractsErrors.sol": {
+      "size": 1615,
+      "sha256": "b9492bb3d1cbb976fbc2bd960707c194750202b9569f6c60e8bcdefa7353384e"
+    },
+    "da-contracts/contracts/SyscoinDAUtils.sol": {
+      "size": 601,
+      "sha256": "9201889972a107b91caec471ad95bb7c912fa1b2c0822004bb06f3629b1d2fd2"
+    },
+    "da-contracts/contracts/SyscoinL1DAValidatorZKsyncOS.sol": {
+      "size": 2999,
+      "sha256": "24fcd082bee0ef29de5b4bd09b8e493a1bb1ef6759235ec71120668a19c417f4"
+    },
+    "da-contracts/test/foundry/SyscoinL1DAValidatorZKsyncOS.t.sol": {
+      "size": 5124,
+      "sha256": "3f2388aba687e978b757ebc667bcc2639791a83404b7c205244c3c7429e03d89"
+    },
+    "l1-contracts/contracts/bridge/BridgeHelper.sol": {
+      "size": 2214,
+      "sha256": "21f230d3d1fe830ce140d2c18275c66d96f66e335d08da021d55148ed0df0747"
+    },
+    "l1-contracts/contracts/common/Config.sol": {
+      "size": 15357,
+      "sha256": "9d7e6e94bfea59d78961c3fb80831246c60788ca8b9f34f39547a9eaedbca351"
+    },
+    "l1-contracts/contracts/common/PriorityGasLimits.sol": {
+      "size": 611,
+      "sha256": "b8e71ea2a0b9ddb20ef45f31e5b99d542b9ac1437e3d4f4dcdf2a2cb9290b3be"
+    },
+    "l1-contracts/contracts/common/StateTransitionTypes.sol": {
+      "size": 2792,
+      "sha256": "36124022c94f3add992b220027d1e7a1f22ad9c813d3becf4d722f3f907f3d17"
+    },
+    "l1-contracts/contracts/common/SyscoinConfig.sol": {
+      "size": 833,
+      "sha256": "63a9033b60dd77f0c166c4f6f2177693717163e526bded1e6724196b5ad7422a"
+    },
+    "l1-contracts/contracts/common/SyscoinEdgeDARelayDeployment.sol": {
+      "size": 1311,
+      "sha256": "c2138ea375da32973ecf228abd97adcf0c7099b48a38162bf9a223d81a7361b7"
+    },
+    "l1-contracts/contracts/script-interfaces/IAdminFunctions.sol": {
+      "size": 7470,
+      "sha256": "f01a15779e7bae75756ee0fe12b29e72648dca609adffad6745d8e55ca82345a"
+    },
+    "l1-contracts/contracts/script-interfaces/IDeployL2Contracts.sol": {
+      "size": 3945,
+      "sha256": "6c64f59cf560d21a8c7223d86475df69c28a5348edc523f16f891a55b572fbd5"
+    },
+    "l1-contracts/contracts/state-transition/L1StateTransitionErrors.sol": {
+      "size": 4350,
+      "sha256": "46879b879bee93b99f2d1c549e64b304da215fe2da1281f54a658fb97d0ea98e"
+    },
+    "l1-contracts/contracts/state-transition/chain-deps/DiamondInit.sol": {
+      "size": 6429,
+      "sha256": "e469f541b0970a0633ab4893c2c99f60ffc69de4ecf1f9a92feda8d398d547bb"
+    },
+    "l1-contracts/contracts/state-transition/chain-deps/facets/Admin.sol": {
+      "size": 26289,
+      "sha256": "46c34ea2f00b23a2c953ffbf50509bf2416d6550a321bb236d50175976780ce9"
+    },
+    "l1-contracts/contracts/state-transition/chain-deps/facets/Committer.sol": {
+      "size": 49179,
+      "sha256": "54751bc0aa7880c6c9182219aa418728986ae03eaca9abe98a14df1108316c8a"
+    },
+    "l1-contracts/contracts/state-transition/chain-deps/facets/Getters.sol": {
+      "size": 12329,
+      "sha256": "dcb558cecf683fc47232e9d141429965c9fcfe4869c77da21dc403c8e072a436"
+    },
+    "l1-contracts/contracts/state-transition/chain-deps/facets/Mailbox.sol": {
+      "size": 27778,
+      "sha256": "51151ecd14ec79bc2c6400c034779af6c7845a02c4f63fdab396b0508ff72ff3"
+    },
+    "l1-contracts/contracts/state-transition/chain-deps/gateway-ctm-deployer/GatewayCTMDeployerDA.sol": {
+      "size": 2643,
+      "sha256": "b9c43c8e79f715eb7b57eeaf17e3e9ae2f3157bc6f8496d9972b457c7afe8e97"
+    },
+    "l1-contracts/contracts/state-transition/chain-deps/gateway-ctm-deployer/GatewayCTMDeployerVerifiersZKsyncOS.sol": {
+      "size": 3211,
+      "sha256": "e5d289cbcb0bbd9f77b7a89f01fba3cc6bcb07f847754517c56d60b2f6c194bd"
+    },
+    "l1-contracts/contracts/state-transition/chain-interfaces/ICommitter.sol": {
+      "size": 8312,
+      "sha256": "6825ecb5c046f7bcf1875c9b2045790dc96c67816b1fea2b0efaf6d20af1fec6"
+    },
+    "l1-contracts/contracts/state-transition/chain-interfaces/IZKsyncOSDualVerifier.sol": {
+      "size": 855,
+      "sha256": "186ecad8cf634eb5b3b03123468fb2239aa92fcad10a29e6b08175526ab194a3"
+    },
+    "l1-contracts/contracts/state-transition/data-availability/RollupDAManager.sol": {
+      "size": 4261,
+      "sha256": "ca781b332ae1461d93fd89902f0e59c40f1db6f2846b511533a2e14aecba0c34"
+    },
+    "l1-contracts/contracts/state-transition/data-availability/SyscoinRelayedSLDAValidator.sol": {
+      "size": 2727,
+      "sha256": "c7f49220b06784bd67d73166fd9fb4e2329d7699d493b4342dfbcabfde683a10"
+    },
+    "l1-contracts/contracts/state-transition/data-availability/SyscoinRollupDAManager.sol": {
+      "size": 2303,
+      "sha256": "a7a77cf790b20e91573ab5d5c30458b4aa1dc06f550e211d74e7f4afb448c04f"
+    },
+    "l1-contracts/contracts/state-transition/validators/PermissionlessValidator.sol": {
+      "size": 3729,
+      "sha256": "5ab76d466fd9d8d9f28427a17cf6605a5dc7533bd307e85c9312e97b6ae3edc5"
+    },
+    "l1-contracts/contracts/state-transition/verifiers/ZKsyncOSDualVerifier.sol": {
+      "size": 10600,
+      "sha256": "d73ab6ed056c8c037e55f5da44d3b54ce01c5444fbc79ed2435145822d827204"
+    },
+    "l1-contracts/contracts/state-transition/verifiers/ZKsyncOSTestnetVerifier.sol": {
+      "size": 2210,
+      "sha256": "99b2f630ccb303dc130e6010ae91ab2c462218a4cc813602ed307b9f05b95fe3"
+    },
+    "l1-contracts/contracts/state-transition/verifiers/ZKsyncOSVerifierFflonk.sol": {
+      "size": 77746,
+      "sha256": "9308b1850d4197bd7b6a59cc35029f51b94ffce76f5951848669fd9424a07d48"
+    },
+    "l1-contracts/contracts/upgrades/BaseZkSyncUpgrade.sol": {
+      "size": 17587,
+      "sha256": "45ab5b716efaec429ed8adf414e953145b09b8c69203058f444274479b9b2d85"
+    },
+    "l1-contracts/contracts/upgrades/L1FixedForceDeploymentsHelper.sol": {
+      "size": 6707,
+      "sha256": "2428a3ae1112ab7014cc332f0f087027d474055790e80d2c6d8957d8ce13ec05"
+    },
+    "l1-contracts/contracts/upgrades/L1GenesisUpgrade.sol": {
+      "size": 5918,
+      "sha256": "cfb42daf6a1451f6df9b808a68b638d8bc419550a57fce6debac9f931510bc29"
+    },
+    "l1-contracts/deploy-script-config-template/config-deploy-ctm.toml": {
+      "size": 1172,
+      "sha256": "1a5bce8e3a1f7685f06f63307114236adadd3c6fb4edbf741f34e032eaa878b7"
+    },
+    "l1-contracts/deploy-scripts/AdminFunctions.s.sol": {
+      "size": 60893,
+      "sha256": "225721828b3d6b66598253093e4139612accbfadbbbd8d3e3f6d662fa342bbc0"
+    },
+    "l1-contracts/deploy-scripts/chain/DeployL2Contracts.sol": {
+      "size": 10730,
+      "sha256": "73b5cd2659d89e12ecdbefe2ed0e9753b1967eadaa4bf7ddfe5877ffe56c72dd"
+    },
+    "l1-contracts/deploy-scripts/ctm/DeployCTM.s.sol": {
+      "size": 32049,
+      "sha256": "1d9f2945a858c26cbab9dbe005af579bf40f53ed9382ebb7cec72ec8ab826c84"
+    },
+    "l1-contracts/deploy-scripts/ctm/DeployCTML1OrGateway.sol": {
+      "size": 14452,
+      "sha256": "db6f5326495f0e9926a15632ae8001d64887d9cb83fb64a1a8ffc3a0dbe35588"
+    },
+    "l1-contracts/deploy-scripts/ctm/DeployCTMUtils.s.sol": {
+      "size": 21890,
+      "sha256": "285f15bd41c33ac64f19e20fb3853e867bd8491625b4d6968666166bb3a02260"
+    },
+    "l1-contracts/deploy-scripts/ctm/RegisterZKChain.s.sol": {
+      "size": 26354,
+      "sha256": "9fdb904b1613e219fa29f9e4dbaea017ba2311bec6e2ca358c41beb341bb2f36"
+    },
+    "l1-contracts/deploy-scripts/gateway/GatewayCTMDeployerHelper.sol": {
+      "size": 41665,
+      "sha256": "9bf5790131827c8671a648587e2f68794ff7bdc7b54b6a5539c6ee95aed91cca"
+    },
+    "l1-contracts/deploy-scripts/gateway/GatewayVotePreparation.s.sol": {
+      "size": 21042,
+      "sha256": "ba7c42c0854cae8f76c9d37d2931a9c305a3a7f8ccd8d8f47382a42690799c91"
+    },
+    "l1-contracts/deploy-scripts/upgrade/default-upgrade/CTMUpgradeBase.sol": {
+      "size": 9068,
+      "sha256": "d47238fb0376c80783220e0d5f5a61e5a4898ef896a7b699b7ca7dfb03fe129e"
+    },
+    "l1-contracts/deploy-scripts/upgrade/default-upgrade/DefaultCTMUpgrade.s.sol": {
+      "size": 45338,
+      "sha256": "212349849a53a7712cd68cb1065e00cc5a1abc451c2e4481df4c200c804ef3ed"
+    },
+    "l1-contracts/deploy-scripts/upgrade/default-upgrade/DefaultGatewayUpgrade.s.sol": {
+      "size": 31333,
+      "sha256": "13eb6e18cd1806cf5154083c82299e4f1da1107d16812e125ee5040fd8832e5c"
+    },
+    "l1-contracts/deploy-scripts/utils/AddressIntrospector.sol": {
+      "size": 23029,
+      "sha256": "aff6be7d88b5426e117626bfbb717d292ca0531a7a5488620d5c4dfecd8ed27b"
+    },
+    "l1-contracts/deploy-scripts/utils/Utils.sol": {
+      "size": 61167,
+      "sha256": "14dfe27b1eaa1914b49944dd1a4bac86abc3d55c991b50087d84a31f8e981487"
+    },
+    "l1-contracts/deploy-scripts/utils/bytecode/ContractsBytecodesLib.sol": {
+      "size": 11325,
+      "sha256": "50276f9a9c4f059305b67471943159f0c195cc6c901968d6c2c1f9382db02754"
+    },
+    "l1-contracts/foundry.toml": {
+      "size": 4895,
+      "sha256": "cfa792fc502364d12c855c02724ceef0843aa193b711630fb87326e16197e4bd"
+    },
+    "l1-contracts/package.json": {
+      "size": 7454,
+      "sha256": "2daa65d356419ec7142ba09af7f5378ab72dff1723f6eaa416f232d75b27e7f1"
+    },
+    "l1-contracts/script-config/syscoin-edge-da-relay-v1.json": {
+      "size": 858,
+      "sha256": "9a6796cad5a4b8955ed797df04c19cdfc3d95494693f64bb818b1dc991635387"
+    },
+    "l1-contracts/selectors": {
+      "size": 2309252,
+      "sha256": "5eca95669a892b625a389245fc44ee12b5b359d7adb17522e41bd184f82e80ec"
+    },
+    "l1-contracts/src.ts/constants.ts": {
+      "size": 3480,
+      "sha256": "dc0056da0791e586f44618c76fb9076bad13232d9077565aee93a49beb5b8c75"
+    },
+    "l1-contracts/src.ts/deploy-test-process.ts": {
+      "size": 15362,
+      "sha256": "3c0bf5e9175a2a83b220c0e8011ccf520e51747e6a91dda17e2b273904269ae5"
+    },
+    "l1-contracts/src.ts/deploy.ts": {
+      "size": 74313,
+      "sha256": "0cf8c3d4479adc204c4c371aeac7cbcc025154917c062eb92520451319efb092"
+    },
+    "l1-contracts/src.ts/utils.ts": {
+      "size": 13083,
+      "sha256": "0d974d46232882550f820f931ee80d8fe5b6b3681d7e7e8716ab11ebc3afce52"
+    },
+    "l1-contracts/test/foundry/l1/fixtures/ZKsyncOSProofFixtures.sol": {
+      "size": 15716,
+      "sha256": "b5b92a8b0be48844d86d8ff39ce8ac7c25b4c64a2d54d3e18774d30acedd1f5b"
+    },
+    "l1-contracts/test/foundry/l1/integration/AssetRouterTest.t.sol": {
+      "size": 20155,
+      "sha256": "c26c4bd4adc5330650ba92bb6b6b8b57c07a385286a1b42582fbf062edd1cec5"
+    },
+    "l1-contracts/test/foundry/l1/integration/DeployCTMCapacity.t.sol": {
+      "size": 1276,
+      "sha256": "8a4ff3fb4014d7c4d2d3fa6213b755ae554a9546776984281580a3baf09a9a02"
+    },
+    "l1-contracts/test/foundry/l1/integration/GatewayVotePreparationTests.t.sol": {
+      "size": 18811,
+      "sha256": "881846d3c06c9c660c8ee451ae5eb95d1fe324b65126a1a848ebe298cb93bf84"
+    },
+    "l1-contracts/test/foundry/l1/integration/L1GatewayTests.t.sol": {
+      "size": 39037,
+      "sha256": "d7e6cc427d13b94207ed654b2cf7fd9b2b2670874c2afb0f57c39106c76ccd72"
+    },
+    "l1-contracts/test/foundry/l1/integration/UpgradeTestShared.t.sol": {
+      "size": 17959,
+      "sha256": "27e8c3a9f751b94e17a9c47b2303240cb5b375d0c09c1dbafda9b3039a1757a8"
+    },
+    "l1-contracts/test/foundry/l1/integration/UpgradeTestv31_Local.t.sol": {
+      "size": 19299,
+      "sha256": "1934c2776adb7c9c6b49fe5425cd0c19d4d27910d2fd3dbcadff3cd2240e4bab"
+    },
+    "l1-contracts/test/foundry/l1/integration/_SharedL1ContractDeployer.t.sol": {
+      "size": 8296,
+      "sha256": "b18605c0bc27bdb37e37ed58bc5c3484b92dfb2b2e2f56e3a9d5b0804e9fe752"
+    },
+    "l1-contracts/test/foundry/l1/integration/_SharedZKChainDeployer.t.sol": {
+      "size": 10900,
+      "sha256": "6b9598f13155fc24026d0976332842a7ed6c10739a6fdb2c1cff567d4712ff49"
+    },
+    "l1-contracts/test/foundry/l1/integration/deploy-scripts/DeployCTMIntegration.s.sol": {
+      "size": 3186,
+      "sha256": "788ede9e9d6ea55e56ddb50df96f2fd6653180e05fbfaece984a9bfd6ade8583"
+    },
+    "l1-contracts/test/foundry/l1/integration/deploy-scripts/script-config/config-deploy-ctm.toml": {
+      "size": 9378,
+      "sha256": "0381dc84f5bb96727bfb06de2f9351d34ba5eae5b5423964f3a39e4aa731bf00"
+    },
+    "l1-contracts/test/foundry/l1/integration/l2-tests-abstract/_SharedL2ContractDeployer.sol": {
+      "size": 23946,
+      "sha256": "b164c5d60b5162c5738afe55997fa16144e0ec750df84c0b39a70f378d80b800"
+    },
+    "l1-contracts/test/foundry/l1/integration/l2-tests-in-l1-context/_SharedL2ContractL1Deployer.sol": {
+      "size": 5049,
+      "sha256": "e6d4acf605393c2930a0efcbccca405fea70669246efe2292e79c46a72cc3ee1"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/BatchProcessing/Committing.t.sol": {
+      "size": 58881,
+      "sha256": "4e272ef47b1ba6fbbdd546e8da4b97a130463b54ad48eb03431dfb59e6e44b2e"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/BatchProcessing/CommittingZKsyncOS.t.sol": {
+      "size": 17139,
+      "sha256": "7555ab6bee81f7c7133343d56e555a566b12d3ceabe6f61146d4bee53ccdad07"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/BatchProcessing/PriorityGasLimit.t.sol": {
+      "size": 28234,
+      "sha256": "90dd5adcae10bf2da268a510e1f4db4fec73362b83da1d755ac7919d25e444e8"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/BatchProcessing/PriorityMode.t.sol": {
+      "size": 9793,
+      "sha256": "cc9f52f161e2f2593447507c26f50a1965fe7a819a5e31ce0ea328686150ffe4"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/BatchProcessing/ZKsyncOSPublicInput.t.sol": {
+      "size": 6691,
+      "sha256": "88562d3c06e6339b4059966c0e3173eceb98a458205cb011bbb861ee7d5b7955"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/BatchProcessing/_Executor_Shared.t.sol": {
+      "size": 23829,
+      "sha256": "ff5b24f0b2e9e22a132702e13363993927b4bbbf244b8b6c403dc10da9a1551f"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/Bridges/BridgeHelper/GetERC20Getters.t.sol": {
+      "size": 2107,
+      "sha256": "b883f15aadd971a018771fcdab8b8e4bb3c9b54e64841ceaa536bc5a7ed3fa5a"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/Bridges/BrigeHelper/BridgeHelper.t.sol": {
+      "size": 6644,
+      "sha256": "95dcdda7f99d970f1f40c46739eac83bbba3f9349fc96ecbe563f479da0c1fba"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/GatewayCTMDeployer/GatewayCTMDeployerZKsyncOS.t.sol": {
+      "size": 19523,
+      "sha256": "b297a578ddd72bcdb37bf1c78f3fff18ed583085d48ee8bfe2621bb0afc16571"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/PermissionlessValidator/PermissionlessValidatorExecutorIntegrationTest.sol": {
+      "size": 15864,
+      "sha256": "c834bc48ae79054a69cb487c717c693016d4bafb326915528dc825853a724fd8"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/Utils/DeployCTML1OrGateway.t.sol": {
+      "size": 4828,
+      "sha256": "3912fe8d417ec07ecb74a3a7e1e773907169bcafb56e4105cbdbfb0416f79da9"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/Utils/Utils.sol": {
+      "size": 37262,
+      "sha256": "e6cb6d802f989a56ac8904a2b7d941a7203f664e8e2dbb8a3bf56f6dab74c069"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/state-transition/chain-deps/facets/Admin/AdminExtended.t.sol": {
+      "size": 11293,
+      "sha256": "a4f1df2bd9186d9a841d9c18f4c1235e6bbae7a705dbc2802871b60fb13a2832"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/state-transition/chain-deps/facets/Admin/MakePermanentRollup.t.sol": {
+      "size": 7994,
+      "sha256": "ee66867257ad8f7856ddcd660f44c36db9aea6c33c1c1ff8c75bde2221d03887"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/state-transition/chain-deps/facets/Admin/SetPriorityTxMaxGasLimit.t.sol": {
+      "size": 2024,
+      "sha256": "b8342f4b8ccc91052c370bb9068ce44bf1767ea4188c50d3c18712a2a2caf4a8"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/state-transition/chain-deps/facets/Admin/SetZKsyncOSChainConfig.t.sol": {
+      "size": 4368,
+      "sha256": "cac4d80e69aed56f6732cb6024706e5286b01fb3d2868917716081da5f6d9c3b"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/state-transition/chain-deps/facets/Getters/SyscoinPriorityObservations.t.sol": {
+      "size": 2581,
+      "sha256": "92124a76d6a7c6cce50ddc06dca8140a8bd5d28d49c61020b52bb59ac0969621"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/state-transition/data-availability/SyscoinRelayedSLDAValidator.t.sol": {
+      "size": 4147,
+      "sha256": "72dc6373a6093ea18a8d71522dda3836d66d9b3056660787c00ced1499a24967"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/state-transition/data-availability/SyscoinRollupDAManager.t.sol": {
+      "size": 3454,
+      "sha256": "9cc8e015664c0fe9b5bfca6e12a29120cf611775df6dbbd7d00d45e90dc74ea8"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/state-transition/verifiers/ZKsyncOSDualVerifier.t.sol": {
+      "size": 18095,
+      "sha256": "e8211420e3c63eb9d8dda8b7dc2904c7e5da0dda114f7d14de5a803a3f7c4a18"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/state-transition/verifiers/ZKsyncOSVerifierProof.t.sol": {
+      "size": 5254,
+      "sha256": "3f9fb32f0e6c3cb6fd590e8ea7d559ce323fb4a40a6d4db32b75d548efd30924"
+    },
+    "l1-contracts/test/foundry/l1/unit/concrete/upgrades/L1GatewayBase.t.sol": {
+      "size": 7616,
+      "sha256": "a319899f5bb847f9428b9414ae2e1521ec55fa7f8284de6f52e17fe2b75434af"
+    },
+    "l1-contracts/test/foundry/l1/upgrades/_SharedBaseUpgrade.t.sol": {
+      "size": 4684,
+      "sha256": "57e513f0ecde656c7a75a8509a6021417a927136ce532eee3c203117be67894e"
+    },
+    "l1-contracts/test/foundry/l2/integration/_SharedL2ContractL2Deployer.sol": {
+      "size": 11986,
+      "sha256": "eb9a39fd2ea7686a9d2bf671807880e9de903eda8d348fca2ed466146e54a957"
+    },
+    "l1-contracts/test/foundry/l2/unit/GatewayCTMDeployer/GatewayCTMDeployer.t.sol": {
+      "size": 17824,
+      "sha256": "85171d93961f63606c4449f9cfbae0e8341daa942d659513d42ed0018850a758"
+    },
+    "l1-contracts/test/foundry/l2/unit/GatewayCTMDeployer/SyscoinGatewayCTMDeployerDA.t.sol": {
+      "size": 5070,
+      "sha256": "2bbab9425954d54c8dc0e0f963e4f9befb35eae6a34bcdb8ccb854409526487f"
+    },
+    "l1-contracts/zkstack-out/AdminFunctions.s.sol/AdminFunctions.json": {
+      "size": 24286,
+      "sha256": "0cc30a0c43f9799d1f48b6f2223bbbee65e8837f7692bbc32621532b14266f04"
+    },
+    "l1-contracts/zkstack-out/IAdminFunctions.sol/IAdminFunctions.json": {
+      "size": 22622,
+      "sha256": "d52468a4643ac916c7eca02572ef620d8516f81e703d88bd574e95acc6e096f7"
+    },
+    "l1-contracts/zkstack-out/IDeployCTM.sol/IDeployCTM.json": {
+      "size": 14102,
+      "sha256": "8db8cf9b188baf96c2634fcab0c4e54512254c0b8737a066ad540ae7e5102a4e"
+    },
+    "tools/verifier-gen/README.md": {
+      "size": 1812,
+      "sha256": "29736c7e0ad4a2e8e5b67e4f2de3064a05aef12db19783bb08635fbb2ed43cdc"
+    },
+    "tools/verifier-gen/data/ZKsyncOS_fflonk_scheduler_key.json": {
+      "size": 1920,
+      "sha256": "a1d093cf2bb0f5331c4a6bbf0e40d5f4888cc850324e8b9e406bde6686f07f77"
+    },
+    "tools/verifier-gen/data/fflonk_verifier_contract_template.txt": {
+      "size": 75842,
+      "sha256": "b2b292b85a7f676d18bee0a0e98af3dbbd4bc05bcaccef1b8260e195652db647"
+    },
+    "tools/verifier-gen/data/plonk_verifier_contract_template.txt": {
+      "size": 88852,
+      "sha256": "d9fc00e537b0f77d4b3e807c17d1dac921c74234a2e76fa717c42b611cfa4e3d"
+    },
+    "tools/verifier-gen/src/fflonk.rs": {
+      "size": 5122,
+      "sha256": "7f015b5fbaebf4e21357c56db3282507256b0eb0bb44ed33f49b3d4be0c4c098"
+    },
+    "tools/verifier-gen/src/main.rs": {
+      "size": 5962,
+      "sha256": "f63ab6897dd986a6f5f36e1759d1d032f573c4aea9fcba42bc45a33c85df0e65"
+    },
+    "tools/verifier-gen/src/plonk.rs": {
+      "size": 12816,
+      "sha256": "a892fd07b40f9c16dc6c4eccad790e919a8a604301b7b72d1603309605148805"
+    },
+    "tools/zksync-os-genesis-gen/src/consts.rs": {
+      "size": 11865,
+      "sha256": "2d470cd020bad4178adc1cd12889693e235df86103be24bf25549ac411613b6d"
+    }
   }
 }

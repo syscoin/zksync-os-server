@@ -1,6 +1,6 @@
 use cargo_metadata::MetadataCommand;
 use sha2::{Digest, Sha256};
-use std::{fmt::Write as _, path::Path};
+use std::{fmt::Write as _, path::Path, process::Command};
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -38,6 +38,27 @@ fn verify_syscoin_source(manifest: &Path) -> anyhow::Result<()> {
             manifest.display()
         )
     })?;
+
+    // Cargo resolves the pinned commit. Check its checkout against the tree in the
+    // release equivalence receipt before trusting any native execution sources.
+    let tree = Command::new("git")
+        .args(["rev-parse", "HEAD^{tree}"])
+        .current_dir(source_root)
+        .output()?;
+    anyhow::ensure!(
+        tree.status.success()
+            && std::str::from_utf8(&tree.stdout)?.trim()
+                == "517840e73c263575889ff5b73a7eec79d4a03613",
+        "unexpected native OS checkout tree"
+    );
+    anyhow::ensure!(
+        Command::new("git")
+            .args(["diff", "--quiet", "HEAD", "--", "."])
+            .current_dir(source_root)
+            .status()?
+            .success(),
+        "native OS checkout has modified tracked files"
+    );
 
     // SYSCOIN: These exact files bind native execution to the audited final-v0.4 guest source.
     require_source_sha256(
@@ -95,9 +116,16 @@ fn main() {
         "expected one canonical forward_system source, found {}",
         forward_systems.len()
     );
+    let source = forward_systems[0]
+        .source
+        .as_ref()
+        .expect("forward_system must have a Git source");
+    assert_eq!(
+        source.repr,
+        "git+https://github.com/syscoin/zksync-os?rev=349fd449a73372dd305c0aa3e2cfddab5b8e53c5#349fd449a73372dd305c0aa3e2cfddab5b8e53c5",
+        "unexpected native OS revision"
+    );
     verify_syscoin_source(forward_systems[0].manifest_path.as_std_path()).unwrap_or_else(|err| {
-        panic!(
-            "zksync-os execution source is not the audited Syscoin final-v0.4 postimage: {err}. Use scripts/cargo-with-patched-zksync-os.sh instead of plain Cargo"
-        )
+        panic!("zksync-os execution source is not the audited Syscoin final-v0.4 postimage: {err}")
     });
 }

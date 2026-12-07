@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location("era_release", ROOT / "scripts/apply-era-contracts-syscoin-release.py")
+SPEC = importlib.util.spec_from_file_location("era_release", ROOT / "scripts/check-era-contracts-syscoin-release.py")
 M = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(M)
 
@@ -112,7 +112,7 @@ class ActivationTests(unittest.TestCase):
         }
         app_text = self.server / "app.text"
         manifest["v2_prover"]["app_text_sha256"] = put(app_text, b"release text segment")["sha256"]
-        with patch.object(M, "load_bundle", return_value=(None, manifest)):
+        with patch.object(M, "load_bundle", return_value=manifest):
             self.assertEqual(M.check_canonical_prover_assets(self.server, assets),
                              self.binding["descriptor_sha256"])
             app_text.write_bytes(b"foreign text segment")
@@ -228,26 +228,20 @@ class ActivationTests(unittest.TestCase):
 
 class BundleAndLauncherTests(unittest.TestCase):
     def test_source_postimage_manifest_rejects_stale_bytes_and_missing_paths(self):
-        module, _ = M.load_bundle()
-        files = {"a.sol": b"new contract", "b.sol": b"retained contract"}
-        rows = [f"{len(raw)} {sha(raw)} {path}" for path, raw in files.items()]
-
-        def manifest(entries):
-            return ("done <<'SYSCOIN_POSTIMAGE_MANIFEST'\n" + "\n".join(entries)
-                    + "\nSYSCOIN_POSTIMAGE_MANIFEST\n").encode()
-
-        module.check_source_postimages(manifest(rows), set(files), files.__getitem__)
-        stale = rows.copy()
-        stale[0] = f"{len(files['a.sol'])} {sha(b'old contract')} a.sol"
-        with self.assertRaisesRegex(ValueError, "source postimage mismatch: a.sol"):
-            module.check_source_postimages(manifest(stale), set(files), files.__getitem__)
-        with self.assertRaisesRegex(ValueError, "path set mismatch"):
-            module.check_source_postimages(manifest(rows[:1]), set(files), files.__getitem__)
-        with self.assertRaisesRegex(ValueError, "unexpected source postimage path"):
-            module.check_source_postimages(manifest(rows + rows[:1]), set(files), files.__getitem__)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            put(root / "source", b"expected")
+            row = {"path": "source", "size": 8, "sha256": sha(b"expected")}
+            M.file_identity(root, row)
+            put(root / "source", b"modified")
+            with self.assertRaises(ValueError):
+                M.file_identity(root, row)
+            (root / "source").unlink()
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                M.file_identity(root, row)
 
     def test_retained_guest_replay_is_bound_to_its_archived_key(self):
-        _, manifest = M.load_bundle()
+        manifest = M.load_bundle()
         current = manifest["v2_prover"]
         retained = manifest["historical_retained_testnet_guest_v2_prover"]
         generation = manifest["historical_retained_testnet_guest_contract_generation_provenance"]
@@ -264,7 +258,7 @@ class BundleAndLauncherTests(unittest.TestCase):
     def test_airbender_v2_contract_and_worker_bind_the_same_range(self):
         import tomllib
 
-        module, manifest = M.load_bundle()
+        manifest = M.load_bundle()
         generation = manifest["contract_generation_provenance"]
         evidence = manifest["proof_qualification"]
         prover = manifest["v2_prover"]
@@ -280,7 +274,7 @@ class BundleAndLauncherTests(unittest.TestCase):
         self.assertEqual(generation["candidate_tree"], manifest["gateway_priority_recovery"]["previous_candidate_tree"])
         self.assertEqual(generation["reviewed_source_tree"], manifest["gateway_priority_recovery"]["previous_reviewed_source_tree"])
         self.assertEqual(generation["unchanged_inventory_rows"], 276)
-        self.assertEqual(set(generation["changed_inventory_rows"]), module.ROWS)
+        self.assertEqual(set(generation["changed_inventory_rows"]), M.ROWS)
         self.assertEqual(prover["plonk_domain_log2"], 22)
         self.assertEqual(prover["plonk_public_inputs"], 1)
         self.assertEqual(prover["soundness_profile"], "Security100")
@@ -304,7 +298,7 @@ class BundleAndLauncherTests(unittest.TestCase):
                       f'#{prover["airbender"]["commit"]}'}, verifier_sources)
 
     def test_reserved_word_candidate_pins_verified_router_bytecode(self):
-        module, manifest = M.load_bundle()
+        manifest = M.load_bundle()
         generation = manifest["historical_pre_airbender_v2_contract_generation_provenance"]
         self.assertEqual(generation["candidate_tree"], manifest["historical_retained_testnet_guest_contract_generation_provenance"]["previous_candidate_tree"])
         self.assertEqual(generation["reviewed_source_tree"], "eba365c69d357027165f373642bd1979cf5e0c4b")
@@ -317,14 +311,14 @@ class BundleAndLauncherTests(unittest.TestCase):
         self.assertFalse(generation["live_gateway_or_root_verified"])
 
     def test_canonical_query_candidate_records_only_completed_gates(self):
-        module, manifest = M.load_bundle()
+        manifest = M.load_bundle()
         generation = manifest["historical_pre_reserved_word_contract_generation_provenance"]
         evidence = manifest["historical_pre_airbender_v2_proof_qualification"]
         self.assertEqual(generation["candidate_tree"], manifest["historical_pre_airbender_v2_contract_generation_provenance"]["previous_candidate_tree"])
         self.assertEqual(generation["previous_candidate_tree"], "d194956535ddeded60829706e9301e9adbe6cb5b")
         self.assertEqual(generation["inventory_rows"], 278)
         self.assertEqual(generation["unchanged_inventory_rows"], 276)
-        self.assertEqual(set(generation["changed_inventory_rows"]), module.ROWS)
+        self.assertEqual(set(generation["changed_inventory_rows"]), M.ROWS)
         self.assertTrue(generation["full_contract_hash_recomputation_passed"])
         self.assertTrue(generation["normal_l1_evm_and_eravm_build_passed"])
         self.assertEqual(evidence["verification_key_hash"], generation["verification_key_hash"])
@@ -399,20 +393,16 @@ class BundleAndLauncherTests(unittest.TestCase):
             self.assertFalse(evidence[key])
 
     def test_copied_bundle_and_unactivated_source(self):
-        module, manifest = M.load_bundle()
-        self.assertEqual(module.BASE, "8fb7c29a4e3174335c6480b23f57822e054f9d5f")
-        self.assertEqual(module.SOURCE, "bdb50a9f012bdcd1761149b5729d0cecb89a9eb2")
-        self.assertEqual(module.CANDIDATE, "1dc3f74ad1f73d076beb506719e5ef9fe698e51f")
-        self.assertEqual(manifest["candidate_tree"], module.CANDIDATE)
+        manifest = M.load_bundle()
+        self.assertEqual(manifest["base_commit"], "8fb7c29a4e3174335c6480b23f57822e054f9d5f")
+        self.assertEqual(manifest["reviewed_source_tree"], "bdb50a9f012bdcd1761149b5729d0cecb89a9eb2")
+        self.assertEqual(M.CANDIDATE, "1dc3f74ad1f73d076beb506719e5ef9fe698e51f")
+        self.assertEqual(manifest["candidate_tree"], M.CANDIDATE)
         self.assertEqual(manifest["verification_key_hash"],
                          "0x8e6285da659dac3cfff56dbae3bf445e1524b9f08a9270f19d3361a97f8ce990")
         self.assertEqual(len(manifest["paths"]), 4)
-        overlay = (M.BUNDLE / "generated-verifier-overlay.patch").read_bytes()
-        self.assertEqual(len(overlay), manifest["overlay_size"])
-        self.assertEqual(sha(overlay), manifest["overlay_sha256"])
-        self.assertEqual(manifest["overlay_sha256"], module.OVERLAY_SHA)
-        self.assertEqual(sha((ROOT / "scripts/apply-era-contracts-syscoin-patch.sh").read_bytes()),
-                         module.SOURCE_APPLICATOR_SHA)
+        self.assertEqual(manifest["era_source"]["commit"], M.ERA_COMMIT)
+        self.assertTrue(manifest["historical_source_materialization"])
 
     def test_public_source_fixture_policy_is_consistent(self):
         marker = ROOT / "local-chains/v32.0/CANONICAL_V8_REGENERATION_REQUIRED"
@@ -424,7 +414,7 @@ class BundleAndLauncherTests(unittest.TestCase):
             self.assertEqual(M.check_source_binding(ROOT), M.CANONICAL_BINDING)
 
     def test_gateway_priority_recovery_inventory_binds_both_compiler_profiles(self):
-        _, manifest = M.load_bundle()
+        manifest = M.load_bundle()
         recovery = manifest["gateway_priority_recovery"]
         self.assertEqual(recovery["changed_inventory_rows"], ["l1-contracts/PermissionlessValidator"])
         self.assertEqual(recovery["unchanged_inventory_rows"], 277)
@@ -432,13 +422,14 @@ class BundleAndLauncherTests(unittest.TestCase):
         self.assertEqual(recovery["commit_pair_tag"], "0x53595001")
         self.assertEqual(manifest["verification_key_hash"],
                          manifest["contract_generation_provenance"]["verification_key_hash"])
-        source_patch = (ROOT / "scripts/patches/era-contracts-syscoin.patch").read_text()
-        for field in ("zk_bytecode_hash", "evm_creation_hash", "evm_runtime_hash"):
-            self.assertIn(recovery[field], source_patch)
-        self.assertIn("PRIORITY_PAIR_V1 = 0x53595001", source_patch)
+        if "ERA_GENERATED_RELEASE_TEST_ROOT" in os.environ:
+            contracts = Path(os.environ["ERA_GENERATED_RELEASE_TEST_ROOT"])
+            inventory = (contracts / "AllContractsHashes.json").read_text()
+            for field in ("zk_bytecode_hash", "evm_creation_hash", "evm_runtime_hash"):
+                self.assertIn(recovery[field], inventory)
 
     def test_current_contract_generation_binds_actual_normal_profile_postimages(self):
-        module, manifest = M.load_bundle()
+        manifest = M.load_bundle()
         paths = manifest["paths"]
         self.assertEqual(paths["AllContractsHashes.json"], {
             "size": 160049, "sha256": "f5eb2ada35663bde3477364288ac28d1040549bb1653ed2e5d0f754484225ad8"})
@@ -473,7 +464,7 @@ class BundleAndLauncherTests(unittest.TestCase):
         self.assertEqual(previous["status"], "completed_normal_profile_incremental_full_inventory_qualification")
         self.assertEqual(previous["baseline_inventory_rows_reproduced"], 278)
         self.assertEqual(previous["unchanged_inventory_rows"], 276)
-        self.assertEqual(set(previous["changed_inventory_rows"]), module.ROWS)
+        self.assertEqual(set(previous["changed_inventory_rows"]), M.ROWS)
         self.assertEqual(previous["compiler"]["evm_version"], "prague")
         self.assertEqual(previous["compiler"]["optimizer_runs"], 9999999)
         self.assertEqual(previous["candidate_tree"], evidence["previous_candidate_tree"])
@@ -488,7 +479,7 @@ class BundleAndLauncherTests(unittest.TestCase):
         self.assertFalse(manifest["independent_host_reproduction"])
 
     def test_preceding_offline_proof_is_not_current_or_live_acceptance(self):
-        _, manifest = M.load_bundle()
+        manifest = M.load_bundle()
         evidence = manifest["historical_pre_canonical_query_proof_qualification"]
         self.assertEqual(evidence["status"], "completed_offline_minimal_input_native_and_normal_profile_evm_qualification")
         self.assertNotEqual(evidence["verification_key_hash"], manifest["verification_key_hash"])
@@ -521,7 +512,7 @@ class BundleAndLauncherTests(unittest.TestCase):
         self.assertNotEqual(historical["verification_key_hash"], evidence["verification_key_hash"])
 
     def test_historical_d5bc_proof_evidence_retains_results_without_qualifying_current_key(self):
-        _, manifest = M.load_bundle()
+        manifest = M.load_bundle()
         evidence = manifest["historical_d5bc_proof_qualification"]
         self.assertEqual(evidence["status"], "completed_offline_proof_and_evm_qualification")
         self.assertEqual(evidence["verification_key_hash"],
@@ -548,7 +539,7 @@ class BundleAndLauncherTests(unittest.TestCase):
         self.assertEqual(evidence["cross_host_guest_byte_reproduction"]["remaining_guest_pairs_not_compared"], 3)
 
     def test_historical_d5bc_contract_generation_remains_distinct(self):
-        _, manifest = M.load_bundle()
+        manifest = M.load_bundle()
         evidence = manifest["historical_d5bc_contract_generation_provenance"]
         self.assertEqual(evidence["status"], "completed_contract_generation_only")
         self.assertEqual(evidence["verification_key_hash"],
@@ -560,7 +551,7 @@ class BundleAndLauncherTests(unittest.TestCase):
                          "c17c12458443fb53681661476ace88b255c3f6dec34e4d817441290d786eccc2")
 
     def test_complete_historical_evidence_objects_are_preserved(self):
-        _, manifest = M.load_bundle()
+        manifest = M.load_bundle()
         expected = {
             "historical_pre_canonical_query_contract_generation_provenance":
                 "c5b5fba5d407a1d476f1214ffdf7e9784337692abf65ea395437ea34a1175feb",
@@ -598,15 +589,15 @@ class BundleAndLauncherTests(unittest.TestCase):
                 M.check_app_sources(server)
 
     def test_historical_crypto_evidence_does_not_claim_current_key_or_tree(self):
-        module, manifest = M.load_bundle()
+        manifest = M.load_bundle()
         evidence = manifest["historical_crypto_validation_provenance"]
         self.assertEqual(evidence["verification_key_hash"],
                          "0xc1ab3d6506620ad299672c2c2530e8732ac7bae55cdb9d8cf1fa12355b7388fe")
         self.assertNotEqual(evidence["verification_key_hash"], manifest["verification_key_hash"])
         self.assertEqual(evidence["reviewed_source_tree"], "3eefa0f127d1deff365ebffcf489b183cde0e756")
         self.assertEqual(evidence["candidate_tree"], "9b4ff94d1ff647cc00aeb0c3b81dbb922646b946")
-        self.assertNotEqual(evidence["reviewed_source_tree"], module.SOURCE)
-        self.assertNotEqual(evidence["candidate_tree"], module.CANDIDATE)
+        self.assertNotEqual(evidence["reviewed_source_tree"], manifest["reviewed_source_tree"])
+        self.assertNotEqual(evidence["candidate_tree"], M.CANDIDATE)
         self.assertEqual(evidence["subsequent_generated_tree"], "ff5565cd22b61259d6f886e9a0130f788bbdb11c")
         historical = {
             "cancun_artifact_sha256": "e460fffcbac0e4aba61ff19e19d3c7c970b6996b08bc708eba0368082ce60e1f",
@@ -627,7 +618,6 @@ class BundleAndLauncherTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("ERA_GENERATED_RELEASE_TEST_ROOT"),
                          "set ERA_GENERATED_RELEASE_TEST_ROOT for real read-only tree reconstruction")
     def test_real_bundle_reconstructs_exact_new_tree_without_checkout_mutation(self):
-        module, _ = M.load_bundle()
         era = Path(os.environ["ERA_GENERATED_RELEASE_TEST_ROOT"])
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         env["GIT_OPTIONAL_LOCKS"] = "0"
@@ -638,16 +628,11 @@ class BundleAndLauncherTests(unittest.TestCase):
             index = era / index
         index_before = index.read_bytes()
         worktree_before = git("diff", "--binary")
-        result = module.check_bundle(era,
-            ROOT / "scripts/patches/era-contracts-syscoin.patch",
-            ROOT / "scripts/apply-era-contracts-syscoin-patch.sh",
-            M.BUNDLE / "generated-verifier-overlay.patch")
-        self.assertEqual(result["status"], "exact_overlay_bundle_validated")
-        self.assertEqual(result["source_tree"], "bdb50a9f012bdcd1761149b5729d0cecb89a9eb2")
-        self.assertEqual(result["candidate_tree"], "1dc3f74ad1f73d076beb506719e5ef9fe698e51f")
-        self.assertEqual(result["generated_paths"], sorted(module.PATHS))
-        self.assertFalse(result["checkout_mutated"])
-        self.assertFalse(result["canonical_fixture_activated"])
+        result = M.run(era, check_bundle_only=True)
+        self.assertEqual(result["tree"], M.CANDIDATE)
+        self.assertEqual(result["commit"], M.ERA_COMMIT)
+        self.assertFalse(result["target_mutated"])
+        self.assertFalse(result["canonical_fixture_authorized"])
         self.assertFalse(result["deployed"])
         self.assertEqual(index.read_bytes(), index_before)
         self.assertEqual(git("diff", "--binary"), worktree_before)
@@ -659,7 +644,7 @@ class BundleAndLauncherTests(unittest.TestCase):
             put(marker, b"pending fixture\n")
             external = server / "external-fixture"
             external.mkdir()
-            entrypoint = server / "scripts/apply-era-contracts-syscoin-release.py"
+            entrypoint = server / "scripts/check-era-contracts-syscoin-release.py"
             put(entrypoint, Path(M.__file__).read_bytes())
             env = dict(os.environ, CANONICAL_BINDING="approved", PROVER_MODE="gpu",
                        SYSCOIN_V32_CANONICAL_FIXTURE_DIR=str(external))
@@ -670,7 +655,7 @@ class BundleAndLauncherTests(unittest.TestCase):
         self.assertNotIn("git", result.stderr)
 
     def test_source_assertion_does_not_consume_fixture(self):
-        result = subprocess.run(["python3", "-B", str(ROOT / "scripts/apply-era-contracts-syscoin-release.py"),
+        result = subprocess.run(["python3", "-B", str(ROOT / "scripts/check-era-contracts-syscoin-release.py"),
                                  "--assert-applied", "/nonexistent-era"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertNotIn("regeneration marker", result.stderr)
@@ -678,7 +663,7 @@ class BundleAndLauncherTests(unittest.TestCase):
     def test_generated_manifest_tamper_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             bundle = Path(directory).resolve()
-            for name in ("check-release-overlay.py", "generated-verifier-manifest.json"):
+            for name in ("generated-verifier-manifest.json",):
                 put(bundle / name, (M.BUNDLE / name).read_bytes())
             manifest = bundle / "generated-verifier-manifest.json"
             manifest.write_text(manifest.read_text().replace(M.VK, "0x" + "0" * 64))
@@ -698,7 +683,7 @@ class BundleAndLauncherTests(unittest.TestCase):
     def test_existing_mock_route_and_real_route(self):
         source = self.dispatch("no-proofs", "true")
         self.assertEqual(source.returncode, 0, source.stderr)
-        self.assertIn("SOURCE", source.stdout)
+        self.assertIn("RELEASE", source.stdout)
         release = self.dispatch(assert_only=True)
         self.assertEqual(release.returncode, 0, release.stderr)
         self.assertIn("RELEASE -B", release.stdout)
@@ -783,15 +768,13 @@ gl_non_l1_cast() {
 }
 bash() {
   case "${1:-}" in
-    "$ZKSYNC_OS_SERVER_PATH/scripts/apply-era-contracts-syscoin-patch.sh")
-      printf 'SOURCE %s\n' "$*" ;;
     "$ZKSYNC_OS_SERVER_PATH/scripts/apply-zksync-era-syscoin-patch.sh")
       printf 'ERA %s\n' "$*" ;;
     *) printf 'unexpected bash command\n' >&2; return 91 ;;
   esac
 }
 python3() {
-  if [ "${1:-}" = -B ] && [ "${2:-}" = "$ZKSYNC_OS_SERVER_PATH/scripts/apply-era-contracts-syscoin-release.py" ]; then
+  if [ "${1:-}" = -B ] && [ "${2:-}" = "$ZKSYNC_OS_SERVER_PATH/scripts/check-era-contracts-syscoin-release.py" ]; then
     printf 'RELEASE %s\n' "$*"
   else
     command python3 "$@"
@@ -810,8 +793,7 @@ python3() {
     def assert_dispatch_route(self, result, script, mock=False, network="localhost"):
         self.assertEqual(result.returncode, 0, result.stderr)
         if mock:
-            self.assertIn("SOURCE ", result.stdout)
-            self.assertNotIn("RELEASE ", result.stdout)
+            self.assertIn("RELEASE ", result.stdout)
             self.assertIn("MODES no-proofs:no-proofs:no-proofs:true", result.stdout)
         else:
             self.assertIn("RELEASE -B", result.stdout)
@@ -925,115 +907,49 @@ python3() {
         fn = common.split("gl_zkstack_cli_release_fingerprint() {", 1)[1].split("\nPY\n}", 1)[0]
         self.assertIn('"era_contracts_postimage_lane": sys.argv[4]', fn)
         self.assertIn("contracts_lane=pending-mock-source", fn)
-        for rel in ("scripts/apply-era-contracts-syscoin-release.py",
-                    "scripts/releases/era-v32/check-release-overlay.py",
-                    "scripts/releases/era-v32/generated-verifier-overlay.patch",
+        for rel in ("scripts/check-era-contracts-syscoin-release.py",
+                    "scripts/releases/era-v32/native-gateway-identity.rs",
                     "scripts/releases/era-v32/generated-verifier-manifest.json"):
             self.assertIn('"' + rel + '"', fn)
 
 
 class TemporaryGitEngineTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name).resolve()
-        self.repo = self.root / "era"; self.repo.mkdir()
-        self.server = self.root / "server"; self.server.mkdir()
-        self.bundle = self.server / "bundle"; self.bundle.mkdir()
-        self.git("init", "-q")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.repo = Path(directory.name).resolve()
+        self.git("init", "--quiet")
         self.git("config", "user.email", "test@example.invalid")
-        self.git("config", "user.name", "Synthetic Test")
-        put(self.repo / ".gitignore", b"*.sol\n")
-        put(self.repo / "source.txt", b"upstream\n")
-        self.git("add", "."); self.git("commit", "-qm", "synthetic base")
-        base = self.git("rev-parse", "HEAD").strip()
-        self.index_before = (self.repo / ".git/index").read_bytes()
-        put(self.repo / "source.txt", b"reviewed source\n")
-        source_patch = self.git("diff", "--binary")
-        self.git("add", "source.txt")
-        source_tree = self.git("write-tree").strip()
-        put(self.repo / "generated.sol", b"exact generated public code\n")
-        self.git("add", "-f", "generated.sol")
-        candidate = self.git("write-tree").strip()
-        overlay_patch = self.git("diff", "--cached", source_tree)
-        self.git("read-tree", "HEAD")
-        put(self.repo / "source.txt", b"upstream\n")
-        (self.repo / "generated.sol").unlink()
-        self.index_before = (self.repo / ".git/index").read_bytes()
-        put(self.server / "scripts/patches/era-contracts-syscoin.patch", source_patch.encode())
-        put(self.bundle / "generated-verifier-overlay.patch", overlay_patch.encode())
-        self.overlay = types.SimpleNamespace(BASE=base, SOURCE=source_tree, CANDIDATE=candidate,
-            PATHS={"generated.sol"}, check_bundle=lambda *args: None)
-        self.manifest = {"paths": {"generated.sol": {"size": 28,
-            "sha256": sha(b"exact generated public code\n")}}}
-        self.manifest["paths"]["generated.sol"]["size"] = len(b"exact generated public code\n")
-        self.addCleanup(patch.stopall)
-        patch.object(M, "SERVER", self.server).start()
-        patch.object(M, "BUNDLE", self.bundle).start()
-        patch.object(M, "PREIMAGES", {"generated.sol": None}).start()
-        patch.object(M, "load_bundle", return_value=(self.overlay, self.manifest)).start()
-        self.app_path = self.server / "lib/types/src/protocol/proving_version.rs"
-        put(self.app_path, b"synthetic reviewed identity\n")
-        patch.object(M, "APP_SOURCES", {
-            "lib/types/src/protocol/proving_version.rs": sha(self.app_path.read_bytes())}).start()
-        put(self.server / "local-chains/v32.0/CANONICAL_V8_REGENERATION_REQUIRED", b"blocked\n")
-        patch.object(M, "CANONICAL_BINDING", None).start()
-        patch.object(M, "require_dependencies").start()
+        self.git("config", "user.name", "test")
+        put(self.repo / "contract", b"release source")
+        self.git("add", "contract")
+        self.git("commit", "--quiet", "-m", "fixture")
+        for name, ref in (("ERA_COMMIT", "HEAD"), ("CANDIDATE", "HEAD^{tree}")):
+            setting = patch.object(M, name, self.git("rev-parse", ref))
+            setting.start()
+            self.addCleanup(setting.stop)
 
     def git(self, *args):
-        return subprocess.check_output(["git", "-C", str(self.repo), *args], stderr=subprocess.PIPE).decode()
+        return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True).strip()
 
-    def test_base_apply_exact_and_idempotent_real_index_unchanged(self):
-        first = M.run(self.repo)
-        self.assertTrue(first["target_mutated"])
-        self.assertEqual(first["tree"], self.overlay.CANDIDATE)
-        self.assertFalse(first["canonical_fixture_authorized"])
-        asserted = M.run(self.repo, assert_applied=True)
-        self.assertFalse(asserted["target_mutated"])
-        self.assertFalse(asserted["canonical_fixture_authorized"])
-        with self.assertRaisesRegex(ValueError, "regeneration marker"):
-            M.check_activation(self.server)
-        self.assertEqual((self.repo / ".git/index").read_bytes(), self.index_before)
+    def test_clean_source_is_read_only_and_requires_the_pinned_commit(self):
+        index = self.repo / ".git/index"
+        before = index.read_bytes()
+        M.inspect_worktree(self.repo)
+        self.assertEqual(index.read_bytes(), before)
+        self.git("commit", "--allow-empty", "-qm", "same tree under another commit")
+        with self.assertRaisesRegex(ValueError, "commit or tree"):
+            M.inspect_worktree(self.repo)
 
-    def test_changed_app_identity_rejected_before_source_mutation(self):
-        self.app_path.write_bytes(b"stock or stale VK identity\n")
-        with self.assertRaisesRegex(ValueError, "SHA-256"):
-            M.run(self.repo)
-        self.assertEqual((self.repo / "source.txt").read_bytes(), b"upstream\n")
-        self.assertFalse((self.repo / "generated.sol").exists())
-
-    def test_source_apply_and_check_only_no_mutation(self):
-        put(self.repo / "source.txt", b"reviewed source\n")
-        before = (self.repo / "source.txt").read_bytes()
-        checked = M.run(self.repo, check_bundle_only=True)
-        self.assertEqual(checked["tree"], self.overlay.SOURCE)
-        self.assertFalse(checked["canonical_launch_authorized"])
-        self.assertFalse((self.repo / "generated.sol").exists())
-        self.assertEqual((self.repo / "source.txt").read_bytes(), before)
-        self.assertEqual(M.run(self.repo)["tree"], self.overlay.CANDIDATE)
-
-    def test_assertion_refuses_to_apply(self):
-        with self.assertRaisesRegex(ValueError, "assert-applied"):
-            M.run(self.repo, assert_applied=True)
-        self.assertEqual((self.repo / "source.txt").read_bytes(), b"upstream\n")
-
-    def test_partial_unrelated_staged_and_symlink_rejected(self):
-        put(self.repo / "source.txt", b"unexpected edit\n")
-        with self.assertRaisesRegex(ValueError, "postimage"):
-            M.run(self.repo)
-        put(self.repo / "source.txt", b"upstream\n")
-        put(self.repo / "unexpected.txt", b"unrelated\n")
-        with self.assertRaisesRegex(ValueError, "unrelated"):
-            M.run(self.repo)
-        (self.repo / "unexpected.txt").unlink()
-        put(self.repo / "source.txt", b"reviewed source\n")
-        self.git("add", "source.txt")
-        with self.assertRaisesRegex(ValueError, "staged"):
-            M.run(self.repo)
-        self.git("read-tree", "HEAD")
-        (self.repo / "generated.sol").symlink_to(self.repo / "source.txt")
-        with self.assertRaisesRegex(ValueError, "symlink"):
-            M.run(self.repo)
+    def test_hidden_modification_and_untracked_source_are_rejected(self):
+        self.git("update-index", "--assume-unchanged", "contract")
+        put(self.repo / "contract", b"changed source")
+        with self.assertRaisesRegex(ValueError, "modified"):
+            M.inspect_worktree(self.repo)
+        put(self.repo / "contract", b"release source")
+        put(self.repo / "additional.sol", b"foreign")
+        with self.assertRaisesRegex(ValueError, "untracked"):
+            M.inspect_worktree(self.repo)
 
 
 if __name__ == "__main__":

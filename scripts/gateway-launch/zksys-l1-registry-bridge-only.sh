@@ -27,8 +27,7 @@ export PROTOCOL_VERSION
 gl_resolve_required_source_pins
 gl_assert_contracts_sha
 gl_assert_zksync_era_sha
-bash "${ZKSYNC_OS_SERVER_PATH}/scripts/apply-era-contracts-syscoin-patch.sh" \
-  "${ZKSYNC_ERA_PATH}/contracts"
+gl_assert_era_contracts_syscoin_postimage
 
 gl_validate_l1_network_pair
 gl_reject_no_proofs_on_mainnet

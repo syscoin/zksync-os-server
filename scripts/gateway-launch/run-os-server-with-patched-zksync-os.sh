@@ -33,7 +33,6 @@ gl_require GATEWAY_DIR
 gl_require ZKSYNC_OS_SERVER_PATH
 # SYSCOIN: Build and run only the canonical fresh V32 lane.
 : "${PROTOCOL_VERSION:=v32.0}"
-: "${ZKSYNC_OS_GIT_URL:=https://github.com/matter-labs/zksync-os.git}"
 # SYSCOIN: Keep the actual protocol used by stamp validation visible after exec,
 # including direct runner invocations that rely on this stock default.
 export PROTOCOL_VERSION
@@ -95,16 +94,11 @@ build_inputs = (
     "scripts/_patched-zksync-os-workspace.sh",
     "scripts/gateway-launch/_common.sh",
     "scripts/gateway-launch/run-os-server-with-patched-zksync-os.sh",
-    "scripts/apply-zksync-os-syscoin-v0.4.0-patch.sh",
-    "scripts/patches/zksync-os-syscoin-v0.4.0.patch",
     "scripts/apply-zksync-era-syscoin-patch.sh",
     "scripts/patches/zksync-era-syscoin.patch",
-    "scripts/apply-era-contracts-syscoin-patch.sh",
-    "scripts/patches/era-contracts-syscoin.patch",
-    "scripts/apply-era-contracts-syscoin-release.py",
-    "scripts/releases/era-v32/check-release-overlay.py",
+    "scripts/check-era-contracts-syscoin-release.py",
     "scripts/releases/era-v32/generated-verifier-manifest.json",
-    "scripts/releases/era-v32/generated-verifier-overlay.patch",
+    "scripts/releases/era-v32/native-gateway-identity.rs",
 )
 excluded = {".git", "target", ".cursor", ".gateway-launch"}
 result = hashlib.sha256()
@@ -266,27 +260,12 @@ fi
 
 if uses_patched_workspace; then
   configure_build_context
-  ZKSYNC_OS_ALIAS=zk_os_forward_system
-  ZKSYNC_OS_APPLICATOR="${ZKSYNC_OS_SERVER_PATH}/scripts/apply-zksync-os-syscoin-v0.4.0-patch.sh"
-  ZKSYNC_OS_TAG="$(extract_zksync_os_tag "${ZKSYNC_OS_ALIAS}")"
-  ZKSYNC_OS_SOURCE_URL="$(extract_zksync_os_git_url "${ZKSYNC_OS_ALIAS}")"
-  require_official_zksync_os_source "${ZKSYNC_OS_ALIAS}" "${ZKSYNC_OS_SOURCE_URL}"
-  ZKSYNC_OS_LOCKED_REV="$(extract_locked_rev "${ZKSYNC_OS_SOURCE_URL}" "${ZKSYNC_OS_TAG}")"
-  ZKSYNC_OS_PATCHED_PATH="$(prepare_zksync_os_checkout \
-    "${ZKSYNC_OS_ALIAS}" "${ZKSYNC_OS_APPLICATOR}" "${ZKSYNC_OS_DEV_PATH:-}")"
-  ZKSYNC_OS_PATCHED_REV="$(git -C "${ZKSYNC_OS_PATCHED_PATH}" rev-parse HEAD)"
-
-  RUN_PATH="${GATEWAY_DIR}/.gateway-launch/zksync-os-server/${WORKSPACE_NAME}"
+  RUN_PATH="${ZKSYNC_OS_SERVER_PATH}"
   if [ "${BUILD_PREBUILT}" = true ]; then
     TARGET_DIR="${GATEWAY_DIR}/.gateway-launch/target/${WORKSPACE_NAME}"
   else
     TARGET_DIR="${CARGO_TARGET_DIR:-${GATEWAY_DIR}/.gateway-launch/target/${WORKSPACE_NAME}}"
   fi
-  prepare_run_workspace \
-    "${RUN_PATH}" \
-    "${ZKSYNC_OS_PATCHED_PATH}" "${ZKSYNC_OS_TAG}" "${ZKSYNC_OS_SOURCE_URL}" \
-    "${ZKSYNC_OS_LOCKED_REV}" "${ZKSYNC_OS_PATCHED_REV}"
-  clear_multivm_build_script_cache "${TARGET_DIR}"
   cd "${RUN_PATH}"
   export CARGO_TARGET_DIR="${TARGET_DIR}"
 else

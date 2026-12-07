@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Exact generated Era release materialization; not fixture or deployment approval."""
+"""Verify the exact Era fork source, native Gateway identity and fixture release bindings."""
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,18 +12,17 @@ import tempfile
 
 SERVER = Path(__file__).resolve().parent.parent
 BUNDLE = SERVER / "scripts/releases/era-v32"
-CHECKER_SHA = "b1a861dce1d8e0a96d34d91f88671ef921b98bd5c23035be4675993deb84ad97"
-MANIFEST_SHA = "454c3739b0d4091a4c661873832dd8fa29d3f0e8c9c0bf3fb4f40c8747d6c8b7"
-VK = "0x8e6285da659dac3cfff56dbae3bf445e1524b9f08a9270f19d3361a97f8ce990"
-PREIMAGES = {
-    "AllContractsHashes.json": {"size": 160049,
-        "sha256": "ac3feeba44c202ee082b855424007591de5f2031daeccb5991cb7f2e529d5368"},
-    "l1-contracts/contracts/state-transition/verifiers/ZKsyncOSVerifierPlonk.sol": {"size": 95217,
-        "sha256": "9926cf03b65cd404dfb1e5b2d6d9b487c60d2ead2d5b7998fcf0e3dd2249bb15"},
-    "tools/verifier-gen/data/ZKsyncOSVerifierPlonk.sol": None,
-    "tools/verifier-gen/data/ZKsyncOS_plonk_scheduler_key.json": {"size": 8077,
-        "sha256": "368a53c438267cde0a21f49cb8fda8cc460e301462e205dfc87f5a01d7676bb9"},
+MANIFEST_SHA = "0f98c09b6c9ff8865536e886be63b21812ea70ef5c9c3a4d12454e957b9c3306"
+ERA_COMMIT = "2e2c7061e5f9d2b9ab9349b803c9bf2d0fb570d7"
+CANDIDATE = "1dc3f74ad1f73d076beb506719e5ef9fe698e51f"
+ROWS = {"l1-contracts/ZKsyncOSVerifierPlonk", "l1-contracts/GatewayCTMDeployerVerifiersZKsyncOS"}
+PATHS = {
+    "AllContractsHashes.json",
+    "l1-contracts/contracts/state-transition/verifiers/ZKsyncOSVerifierPlonk.sol",
+    "tools/verifier-gen/data/ZKsyncOSVerifierPlonk.sol",
+    "tools/verifier-gen/data/ZKsyncOS_plonk_scheduler_key.json",
 }
+VK = "0x8e6285da659dac3cfff56dbae3bf445e1524b9f08a9270f19d3361a97f8ce990"
 APP_SOURCES = {
     "lib/types/src/protocol/proving_version.rs":
         "0441bd1ead3fc20fc783b48567b8a4311a7688c47125c4a62ca43e500243da31",
@@ -107,17 +105,24 @@ def check_app_sources(server):
 
 
 def check_gateway_chain_id(requested, server):
-    _, manifest = load_bundle()
+    manifest = load_bundle()
     guest_gateway = manifest["v2_prover"]["gateway_chain_id"]
     require(type(guest_gateway) is int and 0 < guest_gateway < 2**32,
             "invalid Gateway chain ID in the release manifest")
     check_app_sources(server)
-    os_patch = server / "scripts/patches/zksync-os-syscoin-v0.4.0.patch"
-    exact(os_patch, manifest["native_os_source"]["patch_sha256"])
-    for label, path, prefix in (
-            ("node source", server / "lib/types/src/lib.rs", ""),
-            ("OS patch", os_patch, "+")):
-        pattern = r"(?m)^" + re.escape(prefix) + r"pub const SYSCOIN_GATEWAY_CHAIN_ID: u64 = ([0-9_]+);$"
+    native = manifest["native_os_source"]
+    receipt_path = server / native["equivalence_receipt"]
+    exact(receipt_path, native["equivalence_receipt_sha256"])
+    receipt = read_json(receipt_path)
+    require(all(receipt["native_os_source"][field] == native[field] for field in ("commit", "tree")),
+            "native fork identity disagrees with its equivalence receipt")
+    guest_source = server / "scripts/releases/era-v32/native-gateway-identity.rs"
+    expected = receipt["native_consensus_source_sha256"][native["gateway_source_path"]]
+    require(expected == native["gateway_source_sha256"], "native Gateway source identity mismatch")
+    exact(guest_source, expected)
+    for label, path in (("node source", server / "lib/types/src/lib.rs"),
+                        ("native guest source", guest_source)):
+        pattern = r"(?m)^pub const SYSCOIN_GATEWAY_CHAIN_ID: u64 = ([0-9_]+);$"
         matches = re.findall(pattern, regular(path).read_text())
         require(len(matches) == 1 and int(matches[0].replace("_", "")) == guest_gateway,
                 f"{label} Gateway chain ID disagrees with the release manifest")
@@ -226,7 +231,7 @@ def check_canonical_prover_assets(server, paths, fixture=None):
         "schema", "verification_key_hash", "program_commitment", "worker_commit",
     } and proof["schema"] == "syscoin-v32-canonical-proof-identities-v1",
             "invalid canonical proof identity record")
-    _, manifest = load_bundle()
+    manifest = load_bundle()
     worker = manifest["v2_prover"]
     require(proof["verification_key_hash"] == manifest["verification_key_hash"]
             and all(proof[name] == worker[name] for name in (
@@ -242,19 +247,15 @@ def check_canonical_prover_assets(server, paths, fixture=None):
 
 
 def load_bundle():
-    checker = BUNDLE / "check-release-overlay.py"
-    exact(checker, CHECKER_SHA)
-    exact(BUNDLE / "generated-verifier-manifest.json", MANIFEST_SHA)
-    spec = importlib.util.spec_from_file_location("reviewed_era_overlay", checker)
-    module = importlib.util.module_from_spec(spec)
-    # No .pyc writes into the checked source bundle.
-    exec(compile(checker.read_bytes(), str(checker), "exec"), module.__dict__)
-    manifest = read_json(BUNDLE / "generated-verifier-manifest.json")
+    source = BUNDLE / "generated-verifier-manifest.json"
+    exact(source, MANIFEST_SHA)
+    manifest = read_json(source)
     require(manifest["verification_key_hash"] == VK
-            and manifest["candidate_tree"] == module.CANDIDATE
-            and manifest["reviewed_source_tree"] == module.SOURCE
-            and set(manifest["paths"]) == set(PREIMAGES) == module.PATHS, "release manifest drift")
-    return module, manifest
+            and manifest["era_source"] == {"repository": "https://github.com/syscoin/era-contracts",
+                                           "commit": ERA_COMMIT, "tree": CANDIDATE}
+            and manifest["candidate_tree"] == CANDIDATE
+            and set(manifest["paths"]) == PATHS, "release manifest drift")
+    return manifest
 
 
 def git(repo, env, *args):
@@ -262,44 +263,31 @@ def git(repo, env, *args):
                                    stderr=subprocess.PIPE)
 
 
-def inspect_worktree(repo, overlay):
+def inspect_worktree(repo):
     require(repo.is_absolute() and repo.resolve() == repo, "noncanonical Era repository path")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1")
     require(Path(git(repo, env, "rev-parse", "--show-toplevel").decode().strip()).resolve() == repo,
             "expected repository root")
-    require(git(repo, env, "rev-parse", "HEAD").decode().strip() == overlay.BASE,
-            "unexpected Era base commit")
+    ids = git(repo, env, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
+    require(ids == [ERA_COMMIT, CANDIDATE], "unexpected Era fork commit or tree")
     require(not git(repo, env, "diff", "--cached", "--name-only"), "staged Era changes forbidden")
     require(not git(repo, env, "ls-files", "--unmerged"), "unmerged Era index")
-    paths = set(git(repo, env, "apply", "--numstat", "--unidiff-zero",
-                    str(SERVER / "scripts/patches/era-contracts-syscoin.patch")).decode().splitlines())
-    paths = {row.split("\t")[2] for row in paths} | overlay.PATHS
-    untracked = set(git(repo, env, "ls-files", "--others", "--exclude-standard").decode().splitlines())
-    require(untracked <= paths, "unrelated Era worktree changes")
+    require(not git(repo, env, "ls-files", "--others", "--exclude-standard"), "untracked Era files")
+    # The actual index can hide changes with assume-unchanged. Rebuild the
+    # tracked tree in a temporary index and object store without altering either.
     objects = Path(git(repo, env, "rev-parse", "--git-path", "objects").decode().strip())
-    if not objects.is_absolute():
-        objects = repo / objects
-    with tempfile.TemporaryDirectory(prefix="era-generated-tree-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="era-release-check-") as tmp:
         tmp = Path(tmp)
         (tmp / "objects").mkdir()
         private = dict(env, GIT_INDEX_FILE=str(tmp / "index"),
                        GIT_OBJECT_DIRECTORY=str(tmp / "objects"),
-                       GIT_ALTERNATE_OBJECT_DIRECTORIES=str(objects.resolve()))
+                       GIT_ALTERNATE_OBJECT_DIRECTORIES=str((repo / objects).resolve()))
         git(repo, private, "read-tree", "HEAD")
         git(repo, private, "add", "-u", "--", ".")
-        changed = set(git(repo, private, "diff", "--cached", "--name-only", "HEAD").decode().splitlines())
-        require(changed <= paths, "unrelated Era worktree changes")
-        for rel in sorted(paths):
-            path = repo / rel
-            if os.path.lexists(path):
-                regular(path)
-                git(repo, private, "add", "-f", "--", rel)
-        tree = git(repo, private, "write-tree").decode().strip()
-    base_tree = git(repo, env, "rev-parse", "HEAD^{tree}").decode().strip()
-    require(tree in {base_tree, overlay.SOURCE, overlay.CANDIDATE},
-            "partial, modified, or unreviewed Era postimage")
-    return tree, base_tree, env
+        require(git(repo, private, "write-tree").decode().strip() == CANDIDATE,
+                "modified Era fork worktree")
+    return env
 
 
 def require_dependencies(repo, env):
@@ -312,59 +300,16 @@ def require_dependencies(repo, env):
     require(not dirty, "dirty submodule graph")
 
 
-def apply_patches(repo, env, patches):
-    # Even worktree-only git apply can refresh stat data in the real index.
-    # Use a disposable index/object store for its internal bookkeeping too.
-    objects = Path(git(repo, env, "rev-parse", "--git-path", "objects").decode().strip())
-    if not objects.is_absolute():
-        objects = repo / objects
-    with tempfile.TemporaryDirectory(prefix="era-generated-apply-") as tmp:
-        tmp = Path(tmp)
-        (tmp / "objects").mkdir()
-        private = dict(env, GIT_INDEX_FILE=str(tmp / "index"),
-                       GIT_OBJECT_DIRECTORY=str(tmp / "objects"),
-                       GIT_ALTERNATE_OBJECT_DIRECTORIES=str(objects.resolve()))
-        git(repo, private, "read-tree", "HEAD")
-        for path in patches:
-            git(repo, private, "apply", "--unidiff-zero", "--whitespace=error-all", str(path))
-
-
-def run(repo, assert_applied=False, check_bundle_only=False):
-    # Source identity is required before mutation; deployment cannot depend on
-    # a fixture that can only be captured after that deployment has completed.
+def run(repo, *, check_bundle_only=False):
     check_app_sources(SERVER)
-    overlay, manifest = load_bundle()
-    source_patch = SERVER / "scripts/patches/era-contracts-syscoin.patch"
-    source_applicator = SERVER / "scripts/apply-era-contracts-syscoin-patch.sh"
-    patch = BUNDLE / "generated-verifier-overlay.patch"
-    overlay.check_bundle(repo, source_patch, source_applicator, patch)
-    tree, base_tree, env = inspect_worktree(repo, overlay)
-    if check_bundle_only:
-        return {"status": "bundle_and_worktree_checked", "tree": tree,
-                "target_mutated": False, "canonical_launch_authorized": False,
-                "canonical_fixture_authorized": False}
-    require_dependencies(repo, env)
-    require(not assert_applied or tree == overlay.CANDIDATE,
-            "assert-applied refuses source or upstream tree")
-    if tree != overlay.CANDIDATE:
-        # Earlier private-index reconstruction checked both exact transformations.
-        # Keep source application separate; no source-only exception is invoked.
-        if tree == base_tree:
-            apply_patches(repo, env, [source_patch])
-        require(inspect_worktree(repo, overlay)[0] == overlay.SOURCE, "source preimage tree mismatch")
-        for rel, row in PREIMAGES.items():
-            if row is None:
-                require(not os.path.lexists(repo / rel), "generated-only preimage must be absent")
-            else:
-                file_identity(repo, dict(row, path=rel))
-        apply_patches(repo, env, [patch])
-    require(inspect_worktree(repo, overlay)[0] == overlay.CANDIDATE, "release postimage mismatch")
-    for rel, row in manifest["paths"].items():
+    manifest = load_bundle()
+    env = inspect_worktree(repo)
+    for rel, row in {**manifest["contract_source_postimages"], **manifest["paths"]}.items():
         file_identity(repo, dict(row, path=rel))
-    require_dependencies(repo, env)
-    check_app_sources(SERVER)
-    return {"status": "exact_generated_release_postimage", "tree": overlay.CANDIDATE,
-            "canonical_fixture_authorized": False, "target_mutated": tree != overlay.CANDIDATE,
+    if not check_bundle_only:
+        require_dependencies(repo, env)
+    return {"status": "exact_era_fork_source", "commit": ERA_COMMIT, "tree": CANDIDATE,
+            "canonical_fixture_authorized": False, "target_mutated": False,
             "deployed": False, "fixture_restore_executed": False}
 
 
@@ -409,7 +354,7 @@ def main():
             result = {"gateway_chain_id": check_gateway_chain_id(args.check_gateway_chain_id, SERVER)}
         else:
             require(args.era_root is not None, "Era repository path is required")
-            result = run(args.era_root, args.assert_applied, args.check_bundle)
+            result = run(args.era_root, check_bundle_only=args.check_bundle)
         print(json.dumps(result, sort_keys=True))
     except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         parser.exit(1, "error: " + str(error) + "\n")

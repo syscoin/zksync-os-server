@@ -62,7 +62,7 @@ Run the private lanes from the exact reviewed commit on the owned test
 infrastructure. Supply the fixture and configuration through
 `SYSCOIN_V32_CANONICAL_FIXTURE_DIR` and `SYSCOIN_CANONICAL_PRIVATE_CONFIG_DIR`.
 Check the complete fixture with
-`python3 -B scripts/apply-era-contracts-syscoin-release.py --check-canonical-fixture`.
+`python3 -B scripts/check-era-contracts-syscoin-release.py --check-canonical-fixture`.
 Run the CPU restore smoke before the CUDA proving lane.
 
 ```sh
@@ -71,7 +71,7 @@ bash scripts/cargo-with-patched-zksync-os.sh canonical-restore-smoke -- \
   --features prover-tests -E 'binary(prover) & test(~canonical_restore_smoke)' \
   --no-tests fail
 
-python3 -B scripts/apply-era-contracts-syscoin-release.py --check-canonical-prover-assets
+python3 -B scripts/check-era-contracts-syscoin-release.py --check-canonical-prover-assets
 bash scripts/cargo-with-patched-zksync-os.sh canonical-settlement-cuda -- \
   nextest run --locked --release -p zksync_os_integration_tests \
   --features gpu-prover-tests -E 'binary(prover) & not test(~canonical_restore_smoke)' \

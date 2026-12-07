@@ -573,3 +573,28 @@ package identities, features and other dependency edges agree with the previous
 graph. The existing `libz-sys` scope validator passes the new graph. The lock and
 advisory dispositions are unchanged. The guarded Linux scanners still need to
 pass on the resulting head.
+
+## Direct native OS dependency — 2026-12-07
+
+The 15 native OS packages now resolve from Syscoin commit
+`349fd449a73372dd305c0aa3e2cfddab5b8e53c5`. Its tracked tree,
+`517840e73c263575889ff5b73a7eec79d4a03613`, matches the checkout built by the
+release wrapper at server commit `58c4e54d`. A fresh reconstruction with that
+wrapper and the new direct Cargo pin each resolved 1,170 nodes with all features
+for x86_64-unknown-linux-gnu. After normalizing only the OS source identifier to
+that common tree, both graph digests were
+`1f3eaecc405967d8e528992ae8c1fcb557294fb9a99f55e62151a4ca1b66209c`.
+
+Relative to the old checked-in manifest's upstream graph, the effective release
+graph adds the already locked sha2 0.10.9 dependency to basic_system, enables
+sha2's compress feature, and enables slh_dsa_precompile in system_hooks and
+evm_interpreter. These are the same features and dependency edges the previous
+release wrapper built. The audited third-party package identities and libz-sys
+callers are unchanged. The native build checks the resolved commit, tracked
+checkout and seven execution-source file digests.
+
+RustSec subsequently changed the resolution text of RUSTSEC-2026-0387 to
+recommend crypto-bigint 0.7.9 because 0.7.6–0.7.8 were yanked for an unrelated
+breaking change. Its affected ranges, technical description and the reviewed
+0.5.5 call paths are unchanged. The reviewed advisory byte hash now covers
+this update. [RustSec revision](https://github.com/RustSec/advisory-db/commit/8dd68b7c17215d78c6e099d5b13e1443128276df)

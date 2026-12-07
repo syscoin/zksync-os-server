@@ -72,8 +72,8 @@ jobs:
       - name: Checkout pinned Era contracts
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          repository: matter-labs/era-contracts
-          ref: 8fb7c29a4e3174335c6480b23f57822e054f9d5f
+          repository: syscoin/era-contracts
+          ref: 2e2c7061e5f9d2b9ab9349b803c9bf2d0fb570d7
           path: .ci-era-contracts
           persist-credentials: false
 
