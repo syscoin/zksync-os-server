@@ -120,6 +120,14 @@ pub struct ImtProof {
     pub imt_proof: Vec<B256>,
 }
 
+/// Use the last source batch at a later shared root to recover even if the source stopped batching.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImtEndTimeoutAnchor {
+    pub settlement_block_number: u64,
+    pub deadline: u64,
+}
+
 /// Pre-v33 batches have no settlement proof for the IMT root.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(untagged)]

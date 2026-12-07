@@ -25,7 +25,7 @@ use zksync_os_merkle_tree_api::flat::StorageSlotProof;
 use zksync_os_mini_merkle_tree::MiniMerkleTree;
 use zksync_os_rpc_api::{
     types::{
-        AddressScopedKey, BatchStorageProof, BlockMetadata, ImtInclusionProof,
+        AddressScopedKey, BatchStorageProof, BlockMetadata, ImtEndTimeoutAnchor, ImtInclusionProof,
         ImtInclusionResponse, ImtLeaf, ImtProof, L1VerificationData, L2ToL1LogProof,
         LogProofTarget, StateCommitmentPreimage,
     },
@@ -38,6 +38,13 @@ use zksync_os_types::{L2_TO_L1_LOG_SERIALIZE_SIZE, L2_TO_L1_TREE_SIZE, ProtocolS
 
 const EIGHT_LEAF_BATCH_ROOT_VERSION: ProtocolSemanticVersion =
     ProtocolSemanticVersion::new(0, 33, 0);
+
+#[derive(Clone, Copy)]
+enum ImtProofKind {
+    Inclusion,
+    BeginTimeout,
+    EndTimeout(ImtEndTimeoutAnchor),
+}
 
 fn checked_log_root_siblings(
     batch_number: u64,
@@ -213,7 +220,7 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
 
                 let execute_sl_block_number = Self::batch_execute_sl_block(&batch)?;
                 let proof_extension = self
-                    .message_root_proof_extension(batch_number, execute_sl_block_number)
+                    .message_root_proof_extension(batch_number, execute_sl_block_number, None)
                     .await?;
                 (Some(proof_extension), Some(execute_sl_block_number))
             }
@@ -417,9 +424,17 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
         &self,
         batch_number: u64,
         execute_sl_block_number: u64,
+        end_anchor: Option<(ImtEndTimeoutAnchor, B256)>,
     ) -> ZksResult<MessageRootProofExtension> {
         let l1_message_root_address = IBridgehub::new(self.bridgehub_address, &self.l1_provider)
             .messageRoot()
+            .block(
+                end_anchor
+                    .map_or(execute_sl_block_number, |(anchor, _)| {
+                        anchor.settlement_block_number
+                    })
+                    .into(),
+            )
             .call()
             .await
             .context("bridgehub.messageRoot()")?;
@@ -429,6 +444,7 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
             execute_sl_block_number,
             &self.l1_provider,
             l1_message_root_address,
+            end_anchor,
         )
         .await
         .context("build MessageRoot proof extension")?)
@@ -497,8 +513,9 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
         &self,
         batch: &PersistedBatch,
         commit_value: U256,
-        proves_against_begin_root: bool,
+        kind: ImtProofKind,
     ) -> ZksResult<Option<ImtProof>> {
+        let proves_against_begin_root = matches!(kind, ImtProofKind::BeginTimeout);
         let end_block = batch.last_block_number();
         if self.protocol_version_at(end_block)? < EIGHT_LEAF_BATCH_ROOT_VERSION {
             return Err(ZksError::Batch(anyhow::anyhow!(
@@ -529,10 +546,10 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
         let Some((index, leaf)) =
             self.commitment_tree_reader
                 .find_leaf(historical_block, |leaf| {
-                    if proves_against_begin_root {
-                        leaf.precedes(commit_value)
-                    } else {
+                    if matches!(kind, ImtProofKind::Inclusion) {
                         leaf.value == commit_value
+                    } else {
+                        leaf.precedes(commit_value)
                     }
                 })?
         else {
@@ -570,12 +587,17 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
                 batch.number()
             )));
         }
+        let end_anchor = match kind {
+            ImtProofKind::EndTimeout(anchor) => Some((anchor, root)),
+            _ => None,
+        };
         let extension = self
-            .message_root_proof_extension(batch.number(), execute_block)
+            .message_root_proof_extension(batch.number(), execute_block, end_anchor)
             .await?;
         Ok(Some(ImtProof {
             batch_number: batch.number(),
-            settlement_block_number: execute_block,
+            settlement_block_number: end_anchor
+                .map_or(execute_block, |(anchor, _)| anchor.settlement_block_number),
             proves_against_begin_root,
             chain_imt_root: membership.chain_imt_root,
             leaf: membership.leaf,
@@ -601,7 +623,7 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
             .get_batch_by_block_number(block_number)?
             .with_context(|| format!("batch for block {block_number} is not available yet"))?;
         Ok(self
-            .settled_imt_proof(&batch, commit_value, false)
+            .settled_imt_proof(&batch, commit_value, ImtProofKind::Inclusion)
             .await?
             .map(ImtInclusionResponse::Settled))
     }
@@ -610,13 +632,15 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
         &self,
         commit_value: U256,
         batch_number: u64,
+        end_anchor: Option<ImtEndTimeoutAnchor>,
     ) -> ZksResult<Option<ImtProof>> {
         let batch = self
             .storage
             .batch()
             .get_batch_by_number(batch_number)?
             .with_context(|| format!("batch {batch_number} is not available yet"))?;
-        self.settled_imt_proof(&batch, commit_value, true).await
+        let kind = end_anchor.map_or(ImtProofKind::BeginTimeout, ImtProofKind::EndTimeout);
+        self.settled_imt_proof(&batch, commit_value, kind).await
     }
 }
 
@@ -691,8 +715,9 @@ impl<RpcStorage: ReadRpcStorage> ZksApiServer for ZksNamespace<RpcStorage> {
         &self,
         commit_value: U256,
         batch_number: u64,
+        end_anchor: Option<ImtEndTimeoutAnchor>,
     ) -> RpcResult<Option<ImtProof>> {
-        self.get_imt_non_inclusion_proof_impl(commit_value, batch_number)
+        self.get_imt_non_inclusion_proof_impl(commit_value, batch_number, end_anchor)
             .await
             .to_rpc_result()
     }

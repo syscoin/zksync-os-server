@@ -108,6 +108,8 @@ alloy::sol! {
 
         uint256 public interopRootLogId;
 
+        function historicalRoot(uint256 blockNumber) external view returns (bytes32 root, uint256 timestamp);
+
         function getChainTree(uint256 chainId) public view returns (Bytes32PushTree);
 
         // `l1Timestamp` is part of the batch-leaf preimage, so proofs bind the batch to L1 time.

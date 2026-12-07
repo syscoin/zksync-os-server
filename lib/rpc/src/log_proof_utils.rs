@@ -14,6 +14,7 @@ use futures::TryFutureExt;
 use std::collections::HashMap;
 use zksync_os_contract_interface::IMessageRoot::AppendedChainBatchRoot;
 use zksync_os_contract_interface::{Bytes32PushTree, IMessageRoot};
+use zksync_os_rpc_api::types::ImtEndTimeoutAnchor;
 
 const LOG_PROOF_SUPPORTED_METADATA_VERSION: u8 = 1;
 
@@ -239,6 +240,14 @@ fn chain_proof_vector(
     chain_proof_vector
 }
 
+struct BatchTreeProof {
+    timestamp: U256,
+    index: usize,
+    batch_root: B256,
+    leaf_hash: B256,
+    siblings: Vec<B256>,
+}
+
 /// Builds the batch-tree segment for `batch_number` from MessageRoot state and append events.
 ///
 /// The tree is read immediately before `settlement_block_number`; matching
@@ -251,7 +260,7 @@ async fn batch_tree_proof(
     batch_number: u64,
     l1_provider: &DynProvider,
     message_root_address: Address,
-) -> anyhow::Result<(Vec<B256>, u8)> {
+) -> anyhow::Result<BatchTreeProof> {
     anyhow::ensure!(
         settlement_block_number > 0,
         "cannot reconstruct a MessageRoot batch proof at L1 block 0"
@@ -297,7 +306,8 @@ async fn batch_tree_proof(
 
     // The timestamp is part of `MessageHashing.batchLeafHash`, so the proof must carry the exact
     // value emitted with the proven batch root.
-    let proven_l1_timestamp = B256::from(events[batch_idx].l1Timestamp.to_be_bytes::<32>());
+    let timestamp = events[batch_idx].l1Timestamp;
+    let batch_root = events[batch_idx].chainBatchRoot;
     let new_hashes: Vec<B256> = events
         .into_iter()
         .map(|event| {
@@ -312,17 +322,64 @@ async fn batch_tree_proof(
         })
         .collect();
 
-    let batch_proof = calculate_batch_tree_proof(tree, new_hashes, batch_idx);
-    let batch_proof_len = batch_proof.len() as u8;
+    let leaf_hash = new_hashes[batch_idx];
+    let siblings = calculate_batch_tree_proof(tree, new_hashes, batch_idx);
+    Ok(BatchTreeProof {
+        timestamp,
+        index: absolute_batch_idx,
+        batch_root,
+        leaf_hash,
+        siblings,
+    })
+}
 
-    // `_getProofData` reads the timestamp and leaf index before consuming the sibling path.
-    let mut proof = vec![
-        proven_l1_timestamp,
-        B256::from(U256::from(absolute_batch_idx).to_be_bytes()),
-    ];
-    proof.extend(batch_proof);
-
-    Ok((proof, batch_proof_len))
+/// The end of a stopped chain can prove absence only if it was the last source batch in the
+/// later shared root. Check the actual authenticated siblings and both clocks, as Era does.
+fn validate_end_timeout(
+    deadline: u64,
+    batch: &BatchTreeProof,
+    root_timestamp: U256,
+    shared_root: B256,
+    chain_id: u64,
+    chain: &ChainAggProof,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        batch.timestamp <= U256::from(deadline),
+        "source batch was executed after the timeout deadline"
+    );
+    anyhow::ensure!(
+        root_timestamp > U256::from(deadline),
+        "shared root must have been published after the deadline"
+    );
+    let mut empty = alloy::primitives::b256!(
+        "46700b4d40ac5c35af2c22dda2787a91eb567b06c924a8fb8ae9a05b20c08c21"
+    );
+    let mut index = batch.index;
+    for sibling in &batch.siblings {
+        anyhow::ensure!(
+            !index.is_multiple_of(2) || *sibling == empty,
+            "source batch is not last in its chain tree"
+        );
+        empty = keccak256([empty.0, empty.0].concat());
+        index /= 2;
+    }
+    let batch_tree_root =
+        crate::imt::calculate_root(&batch.siblings, batch.index.try_into()?, batch.leaf_hash);
+    let chain_leaf = keccak256(
+        [
+            keccak256(b"zkSync:ChainIdLeaf").0,
+            batch_tree_root.0,
+            U256::from(chain_id).to_be_bytes::<32>(),
+        ]
+        .concat(),
+    );
+    let chain_index: u64 = chain.chain_id_leaf_proof_mask.try_into()?;
+    let actual = crate::imt::calculate_root(&chain.chain_id_leaf_proof, chain_index, chain_leaf);
+    anyhow::ensure!(
+        actual == shared_root,
+        "source chain tree at batch execution does not match the chosen shared root"
+    );
+    Ok(())
 }
 
 /// Opaque MessageRoot extension appended after a source batch's log proof.
@@ -338,13 +395,17 @@ pub(crate) async fn build_message_root_proof_extension(
     settlement_block_number: u64,
     l1_provider: &DynProvider,
     message_root_address: Address,
+    end_anchor: Option<(ImtEndTimeoutAnchor, B256)>,
 ) -> anyhow::Result<MessageRootProofExtension> {
-    let chain_proof_fut = get_chain_log_proof(
-        l2_chain_id,
-        settlement_block_number,
-        l1_provider,
-        message_root_address,
+    let anchor_block = end_anchor.map_or(settlement_block_number, |(anchor, _)| {
+        anchor.settlement_block_number
+    });
+    anyhow::ensure!(
+        anchor_block >= settlement_block_number,
+        "shared root precedes source batch execution"
     );
+    let chain_proof_fut =
+        get_chain_log_proof(l2_chain_id, anchor_block, l1_provider, message_root_address);
     let batch_proof_fut = batch_tree_proof(
         settlement_block_number,
         l2_chain_id,
@@ -356,13 +417,35 @@ pub(crate) async fn build_message_root_proof_extension(
         .get_chain_id()
         .map_err(|err| anyhow::Error::from(err).context("get_chain_id (L1)"));
 
-    let (chain_proof, (mut words, batch_proof_len), l1_chain_id) =
+    let (chain_proof, batch, l1_chain_id) =
         futures::try_join!(chain_proof_fut, batch_proof_fut, l1_chain_id_fut)?;
-    words.extend(chain_proof_vector(
-        settlement_block_number,
-        chain_proof,
-        l1_chain_id,
-    ));
+    if let Some((anchor, expected_root)) = end_anchor {
+        anyhow::ensure!(
+            batch.batch_root == expected_root,
+            "L1 event has a different source batch root"
+        );
+        let recorded = IMessageRoot::new(message_root_address, l1_provider)
+            .historicalRoot(U256::from(anchor_block))
+            .block(anchor_block.into())
+            .call()
+            .await
+            .context("historicalRoot at timeout anchor")?;
+        validate_end_timeout(
+            anchor.deadline,
+            &batch,
+            recorded.timestamp,
+            recorded.root,
+            l2_chain_id,
+            &chain_proof,
+        )?;
+    }
+    let batch_proof_len = u8::try_from(batch.siblings.len())?;
+    let mut words = vec![
+        B256::from(batch.timestamp.to_be_bytes()),
+        B256::from(U256::from(batch.index).to_be_bytes()),
+    ];
+    words.extend(batch.siblings);
+    words.extend(chain_proof_vector(anchor_block, chain_proof, l1_chain_id));
 
     Ok(MessageRootProofExtension {
         batch_proof_len,
@@ -489,6 +572,73 @@ mod tests {
                 digest
             );
         }
+    }
+
+    #[test]
+    fn end_timeout_binds_last_source_batch_and_later_shared_root() {
+        use zksync_os_batch_types::chain_batch_root::{
+            IMT_END_ROOT_LEAF_INDEX, chain_batch_root_leaf_siblings, compute_chain_batch_root,
+        };
+        // Same three-leaf Era fixture as atomic_imt_wires_match_v33_settlement_verifier. Source
+        // batch 100 settles at the deadline. Another chain subsequently advances the shared root.
+        let imt = b256!("955841b1fd4f87c3a6d828596931ba8a1fdb1fcf605a214d02f8d14ccd2527b2");
+        let other = keccak256(b"the other IMT snapshot");
+        let batch_root = compute_chain_batch_root(B256::ZERO, B256::ZERO, other, imt);
+        let timestamp = U256::from(1000);
+        let mut batch = BatchTreeProof {
+            timestamp,
+            batch_root,
+            index: 1,
+            siblings: vec![keccak256(b"earlier direct batch")],
+            leaf_hash: keccak256(
+                [
+                    keccak256(b"zkSync:BatchLeaf").0,
+                    batch_root.0,
+                    U256::from(100).to_be_bytes::<32>(),
+                    timestamp.to_be_bytes::<32>(),
+                ]
+                .concat(),
+            ),
+        };
+        let chain = ChainAggProof {
+            chain_id_leaf_proof: vec![keccak256(b"later chain entry")],
+            chain_id_leaf_proof_mask: U256::ZERO,
+        };
+        let shared = b256!("41b4e9df9028ec2594ade09e4b87e6ca5b3a2c36e9e9c6acffabfde429498da1");
+        let root_time = U256::from(1005);
+        validate_end_timeout(1000, &batch, root_time, shared, 271, &chain).unwrap();
+        assert!(validate_end_timeout(999, &batch, root_time, shared, 271, &chain).is_err());
+        assert!(validate_end_timeout(1005, &batch, root_time, shared, 271, &chain).is_err());
+        assert!(validate_end_timeout(1000, &batch, root_time, B256::ZERO, 271, &chain).is_err());
+        assert!(validate_end_timeout(1000, &batch, root_time, shared, 272, &chain).is_err());
+
+        let mut words = vec![
+            B256::from(timestamp.to_be_bytes()),
+            B256::with_last_byte(1),
+            batch.siblings[0],
+        ];
+        words.extend(chain_proof_vector(555, chain.clone(), 1));
+        let siblings = chain_batch_root_leaf_siblings(
+            IMT_END_ROOT_LEAF_INDEX,
+            B256::ZERO,
+            B256::ZERO,
+            other,
+            imt,
+        );
+        let wire = assemble_log_proof(
+            siblings.to_vec(),
+            Some(MessageRootProofExtension {
+                batch_proof_len: 1,
+                words,
+            }),
+        );
+        assert_eq!(
+            keccak256(wire.iter().flat_map(|word| word.0).collect::<Vec<_>>()),
+            b256!("8cba9ffcfe6d2da1047bf9aaefbf33141f9e254bb9d636b5db98cad4ef51f6c9")
+        );
+        batch.index = 0;
+        let err = validate_end_timeout(1000, &batch, root_time, shared, 271, &chain).unwrap_err();
+        assert!(err.to_string().contains("not last"));
     }
 
     #[test]
