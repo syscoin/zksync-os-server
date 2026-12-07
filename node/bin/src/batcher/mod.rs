@@ -31,6 +31,7 @@ use zksync_os_l1_watcher::CommittedBatchProvider;
 use zksync_os_merkle_tree::{MerkleTree, RocksDBWrapper};
 use zksync_os_observability::{ComponentStateReporter, GenericComponentState};
 use zksync_os_pipeline::{PeekableReceiver, PipelineComponent};
+use zksync_os_sequencer::execution::block_context_provider::unix_timestamp_seconds;
 use zksync_os_storage_api::{ReadStateHistory, TreeBlock};
 use zksync_os_types::{ProvingVersion, PubdataMode};
 
@@ -72,6 +73,7 @@ pub struct Batcher<ReadState> {
     pub compact_edge_da_commit_target: Address,
     pub pubdata_limit_bytes: u64,
     pub batcher_config: BatcherConfig,
+    pub block_timestamp_offset_seconds: i64,
     pub pubdata_mode: PubdataMode,
     pub committed_batch_provider: CommittedBatchProvider,
     pub read_state: ReadState,
@@ -507,23 +509,25 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                                 "Adding block to a pending batch."
                             );
 
-                            // The first block anchors the deadline across restarts. Resource and
-                            // interop boundaries still apply while the timer is disarmed.
-                            if deadline.is_none()
-                                && let Some(first_block_timestamp) = deadline_anchor.observe_block(
-                                    block.record.block_context.timestamp,
-                                    &block.record.transactions,
-                                    block_number >= self.startup_config.last_persisted_block,
-                                )
-                            {
-                                let (instant, unix_deadline) = deadline_from_block_timestamp(
-                                    first_block_timestamp,
-                                    self.batcher_config.batch_timeout,
-                                );
-                                tracing::info!(
-                                    "Armed batch deadline for batch {batch_number} from first block timestamp {first_block_timestamp}, sealing at unix={unix_deadline}"
-                                );
-                                deadline = Some(Box::pin(tokio::time::sleep_until(instant)));
+                            if let Some((first_block_timestamp, timeout)) = deadline_anchor.observe_block(
+                                block.record.block_context.timestamp,
+                                &block.record.transactions,
+                                block_number >= self.startup_config.last_persisted_block,
+                                self.batcher_config.batch_timeout,
+                            ) {
+                                let (instant, unix_deadline) =
+                                    deadline_from_block_timestamp(
+                                        first_block_timestamp,
+                                        timeout,
+                                        unix_timestamp_seconds(self.block_timestamp_offset_seconds),
+                                    );
+                                // A wall-clock correction between blocks must not postpone an armed timer.
+                                if deadline.as_ref().is_none_or(|timer| instant < timer.deadline()) {
+                                    tracing::info!(
+                                        "Armed batch deadline for batch {batch_number} from first block timestamp {first_block_timestamp}, sealing at unix={unix_deadline}"
+                                    );
+                                    deadline = Some(Box::pin(tokio::time::sleep_until(instant)));
+                                }
                             }
 
                             // ---------- accumulate batch data ----------

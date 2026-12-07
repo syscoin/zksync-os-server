@@ -1844,7 +1844,8 @@ pub struct BatcherConfig {
     pub enabled: bool,
 
     /// SYSCOIN: Time limit for sealing a batch with settlement work. On a Gateway-settled edge,
-    /// a batch containing only interop root imports waits for other work or an explicit boundary.
+    /// a batch containing only interop root imports can wait up to one day from its first block.
+    /// Other work can shorten that deadline, and explicit seal boundaries still apply.
     ///
     /// The deadline is computed as `first_block_timestamp + batch_timeout`, where
     /// `first_block_timestamp` is the L2 timestamp of the first block in the batch. Using an

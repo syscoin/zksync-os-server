@@ -619,3 +619,12 @@ reviewed Linux source and dependency graph. Already distributed binaries require
 a rebuild to receive this protection.
 
 [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+
+## Deferred interop deadline review — 2026-12-07
+
+The batcher arms a Tokio timer after it observes canonical blocks and reaches
+the replay frontier. It selects the deadline using the existing transaction
+classifier, sequencer clock offset, timestamp conversion and monotonic clock.
+The sequencer exposes its existing clock calculation to the batch scheduler. The existing Linux dependency graph,
+build inputs and callers covered by the libz-sys and crypto-bigint dispositions
+still apply.

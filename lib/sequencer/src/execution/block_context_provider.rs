@@ -698,7 +698,8 @@ pub fn millis_since_epoch() -> u128 {
         .as_millis()
 }
 
-fn unix_timestamp_seconds(offset_seconds: i64) -> u64 {
+/// Current time on the clock used to timestamp newly produced L2 blocks.
+pub fn unix_timestamp_seconds(offset_seconds: i64) -> u64 {
     let now = (millis_since_epoch() / 1000) as u64;
     if offset_seconds >= 0 {
         now.saturating_add(offset_seconds as u64)
