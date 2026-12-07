@@ -5,9 +5,6 @@ on:
       - '.github/workflows/ordinary-private-payments.yml'
       - 'scripts/prepare-ordinary-private-server.sh'
       - 'scripts/test-ordinary-private-rpc.py'
-      - 'scripts/patches/zksync-os-ordinary-local-frame.patch'
-      - 'scripts/patches/zksync-os-server-ordinary-local-frame.patch'
-      - 'scripts/patches/zksync-os-shrincs-dev.patch'
   workflow_dispatch:
 permissions:
   contents: read
@@ -44,6 +41,8 @@ jobs:
           scripts/cargo-with-patched-zksync-os.sh ordinary -- test --locked -p zksync_os_types --features reth real_private_birth_retains_witness_sender_and_id
       - name: Submit signed calls, check fee budgets and reopen RocksDB
         run: |
-          fixtures="$RUNNER_TEMP/ordinary-wrapper/.gateway-launch/zksync-os/ordinary/canonical/69bc430549e88f9264066d14f2001707572c5d33"
+          manifest=$(cd "$RUNNER_TEMP/ordinary-server" && cargo metadata --locked --format-version 1 | jq -er '.packages[] | select(.name == "forward_system") | .manifest_path')
+          fixtures=$(dirname "$(dirname "$manifest")")
+          test "$(git -C "$fixtures" rev-parse HEAD)" = 02496c417a239c86ccaac35d41b7290e78d29dbd
           test "$(git -C "$fixtures" rev-parse 'HEAD^{tree}')" = bc32b5ec4c331e075e60a79c8f18b9c15c32837c
           python3 scripts/test-ordinary-private-rpc.py "$GITHUB_WORKSPACE/target/debug/examples/ordinary_private_fixture" "$fixtures/api/tests/fixtures"

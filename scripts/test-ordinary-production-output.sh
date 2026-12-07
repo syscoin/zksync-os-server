@@ -5,14 +5,22 @@ if [[ $# != 2 ]]; then
   exit 2
 fi
 os=$(cd "$1" && pwd)
-scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-tree=bc32b5ec4c331e075e60a79c8f18b9c15c32837c
-[[ $(git -C "$os" write-tree) == "$tree" ]] || { echo "Unexpected ordinary OS tree" >&2; exit 1; }
+base_tree=bc32b5ec4c331e075e60a79c8f18b9c15c32837c
+fixture=e43785b315c4d296396fb49df01d52f5cc43e669
+fixture_tree=9e8dfa1ab730887910f79b60f6dcae1a6930363d
+case "$(git -C "$os" write-tree)" in
+  "$base_tree"|"$fixture_tree") ;;
+  *) echo "Unexpected ordinary OS tree" >&2; exit 1 ;;
+esac
 mkdir -- "$2"
 out=$(cd "$2" && pwd)
-git clone --quiet --shared --no-checkout -- "$os" "$out/os"
-git -C "$out/os" read-tree --reset -u "$tree"
-git -C "$out/os" apply --index "$scripts/patches/ordinary-production-fixture.patch"
+repository=$os
+if ! git -C "$os" cat-file -e "$fixture^{commit}" 2>/dev/null; then
+  repository=https://github.com/syscoin/zksync-os.git
+fi
+git init --quiet "$out/os"
+git -C "$out/os" fetch --quiet --no-tags --depth=1 -- "$repository" "$fixture"
+git -C "$out/os" checkout --quiet --detach "$fixture"
 cd "$out/os"
 export PYTHONDONTWRITEBYTECODE=1
 python3 scripts/development/build-private-payment-guest.py --ordinary-block "$out/guest"
