@@ -6,7 +6,7 @@
   "rustc_commit": "771916f9028e7fe56d2685f2c4f698de5d7d6a45",
   "lock_sha256": "633e7dc1a3672e81378fcb339329b544579c33c5519980c5effb630ea2e67e5d",
   "source_sha256": "8bed85476b04635b239f93b791506499c3a1881b5346822da6ef858e41355ac9",
-  "graph_sha256": "0c2a3bd63518a1cd9f5dadfd8e467ac73fd791c1552fc780042da24768b6c9b8",
+  "graph_sha256": "ab474f7dca5a4e22960ca539fcdfb4e95703186561cf2045aa0e4d98da0f9c8d",
   "packages": {
     "cc": {
       "version": "1.2.62",
