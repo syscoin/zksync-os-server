@@ -4,7 +4,7 @@
 //! server so `multivm` can stay focused on block execution and transaction simulation.
 
 use alloy::consensus::BlobTransactionSidecar;
-use alloy::primitives::{B256, keccak256};
+use alloy::primitives::B256;
 use zksync_os_batch_types::{
     BlockMerkleTreeData, CanonicalBatchCommitData, PendingBatchInfo, SyscoinPodaBlobs,
 };
@@ -177,15 +177,8 @@ impl NativeBatchRunOutput {
         batch_info: &PendingBatchInfo,
         chain_config_hash: B256,
     ) -> anyhow::Result<()> {
-        let reconstructed_public_input_hash = keccak256(
-            [
-                self.previous_state_commitment.0,
-                batch_info.commit_info.new_state_commitment.0,
-                chain_config_hash.0,
-                batch_info.v32_batch_output_hash().0,
-            ]
-            .concat(),
-        );
+        let reconstructed_public_input_hash =
+            batch_info.guest_public_input(self.previous_state_commitment, chain_config_hash);
         anyhow::ensure!(
             reconstructed_public_input_hash == self.batch_public_input_hash,
             "batch public input hash mismatch: server-side reconstruction {reconstructed_public_input_hash}, batch program {}",

@@ -72,6 +72,10 @@ impl PipelineComponent for SnarkProvingPipelineStep {
             result = async {
                 while let Some(batch) = input.recv_and_record_picked(&state_reporter).await {
                     if batch.batch_number() > self.last_proved_batch_number {
+                        anyhow::ensure!(
+                            batch.batch.batch_info.protocol_version.minor <= 32,
+                            "the legacy SNARK worker cannot settle this protocol"
+                        );
                         self.snark_job_manager.add_job(batch).await;
                     } else {
                         let passthrough = L1SenderCommand::Passthrough(Box::new(batch));
