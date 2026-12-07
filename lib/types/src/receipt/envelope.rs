@@ -48,6 +48,8 @@ pub enum ZkReceiptEnvelope<T = Log, U = L2ToL1Log> {
     /// [EIP-7702]: https://eips.ethereum.org/EIPS/eip-7702
     #[serde(rename = "0x4", alias = "0x04")]
     Eip7702(ReceiptWithBloom<ZkReceipt<T, U>>),
+    #[serde(rename = "0x6", alias = "0x06")]
+    PrivatePayment(ReceiptWithBloom<ZkReceipt<T, U>>),
     /// Receipt envelope with type flag 127, containing an L1->L2 priority transaction receipt.
     #[serde(rename = "0x7f")]
     L1(ReceiptWithBloom<ZkReceipt<T, U>>),
@@ -72,6 +74,7 @@ impl<T, U> ZkReceiptEnvelope<T, U> {
             ZkTxType::L2(TxType::Eip1559) => Self::Eip1559(receipt.into()),
             ZkTxType::L2(TxType::Eip4844) => Self::Eip4844(receipt.into()),
             ZkTxType::L2(TxType::Eip7702) => Self::Eip7702(receipt.into()),
+            ZkTxType::L2(TxType::PrivatePayment) => Self::PrivatePayment(receipt.into()),
             ZkTxType::L1 => Self::L1(receipt.into()),
             ZkTxType::Upgrade => Self::Upgrade(receipt.into()),
         }
@@ -98,6 +101,9 @@ impl<T, U> ZkReceiptEnvelope<T, U> {
             Self::Eip4844(r) => {
                 ZkReceiptEnvelope::Eip4844(r.map_receipt(|r| r.map_logs(logs_f, l2_to_l1_logs_f)))
             }
+            Self::PrivatePayment(r) => ZkReceiptEnvelope::PrivatePayment(
+                r.map_receipt(|r| r.map_logs(logs_f, l2_to_l1_logs_f)),
+            ),
             Self::Eip7702(r) => {
                 ZkReceiptEnvelope::Eip7702(r.map_receipt(|r| r.map_logs(logs_f, l2_to_l1_logs_f)))
             }
@@ -121,6 +127,7 @@ impl<T, U> ZkReceiptEnvelope<T, U> {
             Self::Eip1559(_) => ZkTxType::L2(TxType::Eip1559),
             Self::Eip4844(_) => ZkTxType::L2(TxType::Eip4844),
             Self::Eip7702(_) => ZkTxType::L2(TxType::Eip7702),
+            Self::PrivatePayment(_) => ZkTxType::L2(TxType::PrivatePayment),
             Self::L1(_) => ZkTxType::L1,
             Self::Upgrade(_) => ZkTxType::Upgrade,
             Self::System(_) => ZkTxType::System,
@@ -176,6 +183,7 @@ impl<T, U> ZkReceiptEnvelope<T, U> {
             | Self::Eip1559(t)
             | Self::Eip4844(t)
             | Self::Eip7702(t)
+            | Self::PrivatePayment(t)
             | Self::L1(t)
             | Self::Upgrade(t)
             | Self::System(t) => Some(t),
@@ -193,6 +201,7 @@ impl<T, U> ZkReceiptEnvelope<T, U> {
             | Self::Eip1559(t)
             | Self::Eip4844(t)
             | Self::Eip7702(t)
+            | Self::PrivatePayment(t)
             | Self::L1(t)
             | Self::Upgrade(t)
             | Self::System(t) => Some(t),
@@ -207,6 +216,7 @@ impl<T, U> ZkReceiptEnvelope<T, U> {
             | Self::Eip1559(t)
             | Self::Eip4844(t)
             | Self::Eip7702(t)
+            | Self::PrivatePayment(t)
             | Self::L1(t)
             | Self::Upgrade(t)
             | Self::System(t) => t.receipt,
@@ -222,6 +232,7 @@ impl<T, U> ZkReceiptEnvelope<T, U> {
             | Self::Eip1559(t)
             | Self::Eip4844(t)
             | Self::Eip7702(t)
+            | Self::PrivatePayment(t)
             | Self::L1(t)
             | Self::Upgrade(t)
             | Self::System(t) => Some(&t.receipt),
@@ -312,6 +323,7 @@ impl Typed2718 for ZkReceiptEnvelope {
             Self::Eip1559(_) => EIP1559_TX_TYPE_ID,
             Self::Eip4844(_) => EIP4844_TX_TYPE_ID,
             Self::Eip7702(_) => EIP7702_TX_TYPE_ID,
+            Self::PrivatePayment(_) => 6,
             Self::L1(_) => L1PriorityTxType::TX_TYPE,
             Self::Upgrade(_) => UpgradeTxType::TX_TYPE,
             Self::System(_) => SYSTEM_TX_TYPE_ID,
@@ -350,6 +362,7 @@ impl Decodable2718 for ZkReceiptEnvelope {
             ZkTxType::L2(TxType::Eip1559) => Ok(Self::Eip1559(receipt)),
             ZkTxType::L2(TxType::Eip4844) => Ok(Self::Eip4844(receipt)),
             ZkTxType::L2(TxType::Eip7702) => Ok(Self::Eip7702(receipt)),
+            ZkTxType::L2(TxType::PrivatePayment) => Ok(Self::PrivatePayment(receipt)),
             ZkTxType::L2(TxType::Legacy) => Err(Eip2718Error::UnexpectedType(0)),
             ZkTxType::L1 => Ok(Self::L1(receipt)),
             ZkTxType::Upgrade => Ok(Self::Upgrade(receipt)),

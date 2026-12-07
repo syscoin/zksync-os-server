@@ -29,6 +29,11 @@ use tokio::time::{Instant, Sleep};
 /// time.
 #[auto_impl::auto_impl(&, Box, Arc)]
 pub trait ReadReplay: Debug + Send + Sync + Unpin + 'static {
+    /// Canonical Ethereum header hash stored atomically with the replay record, when available.
+    fn canonical_hash(&self, _block_number: BlockNumber) -> Option<alloy::primitives::BlockHash> {
+        None
+    }
+
     /// Get block's execution context. Meant to be used in situations where the full block data is
     /// not needed.
     ///

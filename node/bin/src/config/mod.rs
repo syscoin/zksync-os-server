@@ -1056,6 +1056,10 @@ pub struct RpcConfig {
     #[config(default, with = Delimited::new(","))]
     pub l2_signer_blacklist: HashSet<Address>,
 
+    /// Admit SHRINCS payments on an isolated local chain with ID 31337.
+    #[config(default)]
+    pub local_private_payments_genesis: Option<B256>,
+
     /// Default timeout for `eth_sendRawTransactionSync`
     #[config(default_t = 2 * TimeUnit::Seconds)]
     pub send_raw_transaction_sync_timeout: Duration,
@@ -2056,6 +2060,8 @@ impl From<RpcConfig> for zksync_os_rpc::RpcConfig {
             max_blocks_per_filter: c.max_blocks_per_filter,
             max_logs_per_response: c.max_logs_per_response,
             l2_signer_blacklist: c.l2_signer_blacklist,
+            local_private_payments_genesis: c.local_private_payments_genesis,
+            ordinary_fixture_max_blocks: None,
             stale_filter_ttl: c.stale_filter_ttl,
             send_raw_transaction_sync_timeout: c.send_raw_transaction_sync_timeout,
             gas_price_scale_factor: c.gas_price_scale_factor,

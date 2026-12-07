@@ -24,6 +24,8 @@ pub type L2Envelope = L2EnvelopeInner<TxEip4844Variant<BlobTransactionSidecarVar
 #[derive(Clone, Debug, TransactionEnvelope)]
 #[envelope(alloy_consensus = alloy::consensus, tx_type_name = TxType)]
 pub enum L2EnvelopeInner<Eip4844> {
+    #[envelope(ty = 6)]
+    PrivatePayment(super::PrivatePayment),
     /// An untagged [`TxLegacy`].
     #[envelope(ty = 0)]
     Legacy(Signed<TxLegacy>),
@@ -89,6 +91,7 @@ impl<Eip4844> L2EnvelopeInner<Eip4844> {
             Self::Eip1559(_) => TxType::Eip1559,
             Self::Eip4844(_) => TxType::Eip4844,
             Self::Eip7702(_) => TxType::Eip7702,
+            Self::PrivatePayment(_) => TxType::PrivatePayment,
         }
     }
 }
@@ -191,17 +194,19 @@ impl<Eip4844: RlpEcdsaEncodableTx> L2EnvelopeInner<Eip4844> {
             Self::Eip1559(tx) => tx.signature_hash(),
             Self::Eip4844(tx) => tx.signature_hash(),
             Self::Eip7702(tx) => tx.signature_hash(),
+            Self::PrivatePayment(tx) => tx.signing_hash,
         }
     }
 
     /// Return the reference to signature.
-    pub const fn signature(&self) -> &Signature {
+    pub const fn ecdsa_signature(&self) -> Option<&Signature> {
         match self {
-            Self::Legacy(tx) => tx.signature(),
-            Self::Eip2930(tx) => tx.signature(),
-            Self::Eip1559(tx) => tx.signature(),
-            Self::Eip4844(tx) => tx.signature(),
-            Self::Eip7702(tx) => tx.signature(),
+            Self::Legacy(tx) => Some(tx.signature()),
+            Self::Eip2930(tx) => Some(tx.signature()),
+            Self::Eip1559(tx) => Some(tx.signature()),
+            Self::Eip4844(tx) => Some(tx.signature()),
+            Self::Eip7702(tx) => Some(tx.signature()),
+            Self::PrivatePayment(_) => None,
         }
     }
 
@@ -213,6 +218,7 @@ impl<Eip4844: RlpEcdsaEncodableTx> L2EnvelopeInner<Eip4844> {
             Self::Eip1559(tx) => tx.hash(),
             Self::Eip4844(tx) => tx.hash(),
             Self::Eip7702(tx) => tx.hash(),
+            Self::PrivatePayment(tx) => &tx.id,
         }
     }
 
@@ -224,6 +230,7 @@ impl<Eip4844: RlpEcdsaEncodableTx> L2EnvelopeInner<Eip4844> {
             Self::Eip1559(tx) => tx.hash(),
             Self::Eip4844(tx) => tx.hash(),
             Self::Eip7702(tx) => tx.hash(),
+            Self::PrivatePayment(tx) => &tx.id,
         }
     }
 
@@ -235,6 +242,7 @@ impl<Eip4844: RlpEcdsaEncodableTx> L2EnvelopeInner<Eip4844> {
             Self::Eip1559(t) => t.eip2718_encoded_length(),
             Self::Eip4844(t) => t.eip2718_encoded_length(),
             Self::Eip7702(t) => t.eip2718_encoded_length(),
+            Self::PrivatePayment(t) => t.raw().len(),
         }
     }
 }
@@ -245,6 +253,7 @@ where
 {
     fn recover_signer(&self) -> Result<alloy_primitives::Address, RecoveryError> {
         match self {
+            Self::PrivatePayment(_) => Err(RecoveryError::new()),
             Self::Legacy(tx) => crate::transaction::SignerRecoverable::recover_signer(tx),
             Self::Eip2930(tx) => crate::transaction::SignerRecoverable::recover_signer(tx),
             Self::Eip1559(tx) => crate::transaction::SignerRecoverable::recover_signer(tx),
@@ -255,6 +264,7 @@ where
 
     fn recover_signer_unchecked(&self) -> Result<alloy_primitives::Address, RecoveryError> {
         match self {
+            Self::PrivatePayment(_) => Err(RecoveryError::new()),
             Self::Legacy(tx) => crate::transaction::SignerRecoverable::recover_signer_unchecked(tx),
             Self::Eip2930(tx) => {
                 crate::transaction::SignerRecoverable::recover_signer_unchecked(tx)
@@ -276,6 +286,7 @@ where
         buf: &mut Vec<u8>,
     ) -> Result<alloy_primitives::Address, RecoveryError> {
         match self {
+            Self::PrivatePayment(_) => Err(RecoveryError::new()),
             Self::Legacy(tx) => {
                 crate::transaction::SignerRecoverable::recover_unchecked_with_buf(tx, buf)
             }
@@ -306,6 +317,7 @@ impl<T: reth_primitives_traits::InMemorySize> reth_primitives_traits::InMemorySi
             Self::Eip1559(tx) => tx.size(),
             Self::Eip4844(tx) => tx.size(),
             Self::Eip7702(tx) => tx.size(),
+            Self::PrivatePayment(tx) => tx.raw().len() + core::mem::size_of_val(tx),
         }
     }
 }
@@ -321,6 +333,7 @@ where
             Self::Eip2930(tx) => tx.hash(),
             Self::Eip1559(tx) => tx.hash(),
             Self::Eip7702(tx) => tx.hash(),
+            Self::PrivatePayment(tx) => &tx.id,
             Self::Eip4844(tx) => tx.hash(),
         }
     }
@@ -379,6 +392,7 @@ impl fmt::Display for TxType {
             Self::Eip1559 => write!(f, "EIP-1559"),
             Self::Eip4844 => write!(f, "EIP-4844"),
             Self::Eip7702 => write!(f, "EIP-7702"),
+            Self::PrivatePayment => write!(f, "Private payment"),
         }
     }
 }
@@ -395,14 +409,16 @@ impl From<alloy::consensus::TxType> for TxType {
     }
 }
 
-impl From<TxType> for alloy::consensus::TxType {
-    fn from(value: TxType) -> Self {
-        match value {
+impl TryFrom<TxType> for alloy::consensus::TxType {
+    type Error = ();
+    fn try_from(value: TxType) -> Result<Self, ()> {
+        Ok(match value {
             TxType::Legacy => alloy::consensus::TxType::Legacy,
             TxType::Eip2930 => alloy::consensus::TxType::Eip2930,
             TxType::Eip1559 => alloy::consensus::TxType::Eip1559,
             TxType::Eip4844 => alloy::consensus::TxType::Eip4844,
             TxType::Eip7702 => alloy::consensus::TxType::Eip7702,
-        }
+            TxType::PrivatePayment => return Err(()),
+        })
     }
 }

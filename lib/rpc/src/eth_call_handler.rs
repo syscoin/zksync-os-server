@@ -517,7 +517,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
 
         let run_at = |gas_limit: u64| {
             let mut attempt = tx.clone();
-            set_gas_limit(&mut attempt, gas_limit);
+            set_gas_limit(&mut attempt, gas_limit)?;
             execute(attempt, block_context, storage_view.clone())
                 .map_err(EthCallError::ForwardSubsystemError)
         };
@@ -571,7 +571,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
             && tx_type_runs_policy(tx.tx_type())
         {
             let mut judged_tx = tx.clone();
-            set_gas_limit(&mut judged_tx, range.highest);
+            set_gas_limit(&mut judged_tx, range.highest)?;
             let mut policy_session = policy_client.session(AccessType::Write);
             simulate_with_optional_policy(
                 judged_tx,
@@ -692,8 +692,11 @@ impl GasRange {
     }
 }
 
-fn set_gas_limit(tx: &mut ZkTransaction, gas_limit: u64) {
+fn set_gas_limit(tx: &mut ZkTransaction, gas_limit: u64) -> Result<(), EthCallError> {
     match tx.inner.inner_mut() {
+        ZkEnvelope::L2(L2Envelope::PrivatePayment(_)) => {
+            return Err(EthCallError::PrivatePaymentNotEstimatable);
+        }
         ZkEnvelope::System(_) => {
             unreachable!("system transactions don't have explicit gas limit");
         }
@@ -709,6 +712,7 @@ fn set_gas_limit(tx: &mut ZkTransaction, gas_limit: u64) {
         }
         ZkEnvelope::Upgrade(envelope) => envelope.inner.gas_limit = gas_limit,
     }
+    Ok(())
 }
 
 /// Returns how much gas the sender can afford: `(balance - value) / gas_price`.
@@ -767,6 +771,8 @@ pub enum EthCallError {
     UpgradeTxNotEstimatable,
     #[error("system transactions cannot be estimated")]
     SystemTxNotEstimatable,
+    #[error("a signed private payment gas reservation is immutable")]
+    PrivatePaymentNotEstimatable,
 
     /// Error while decoding or validating transaction request fees.
     #[error(transparent)]

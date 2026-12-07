@@ -75,20 +75,26 @@ pub fn run_block<
     let output = match execution_version {
         ExecutionVersion::V1 | ExecutionVersion::V2 | ExecutionVersion::V3 => {
             let object = RunBlockForwardV3 {};
-            object
+            let source = AbiTxSource::new(tx_source);
+            let conversion_error = source.conversion_error();
+            let output = object
                 .run_block(
                     (),
                     block_context,
                     storage,
                     preimage_source,
-                    AbiTxSource::new(tx_source),
+                    source,
                     NoFriProofSidecar,
                     tx_result_callback,
                     tracer,
                     validator,
                 )
                 .map_err(|err| anyhow::anyhow!(err))
-                .map(|o| into_legacy_block_output!(o))
+                .map(|o| into_legacy_block_output!(o));
+            if let Some(error) = conversion_error.get() {
+                anyhow::bail!("{error}");
+            }
+            output
         }
         ExecutionVersion::V4 => {
             let object = RunBlockForwardV4 {};
@@ -209,7 +215,7 @@ pub fn simulate_tx<
             object
                 .simulate_tx(
                     (),
-                    adapter::convert_tx_to_abi(transaction),
+                    adapter::convert_tx_to_abi(transaction).map_err(anyhow::Error::msg)?,
                     block_context,
                     storage,
                     preimage_source,

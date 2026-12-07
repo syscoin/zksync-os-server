@@ -30,6 +30,10 @@ impl<Replay> ReadReplay for ReplayArchivingWriteReplay<Replay>
 where
     Replay: ReadReplay,
 {
+    fn canonical_hash(&self, block_number: BlockNumber) -> Option<alloy::primitives::BlockHash> {
+        self.replay.canonical_hash(block_number)
+    }
+
     fn get_context(&self, block_number: BlockNumber) -> Option<BlockContext> {
         self.replay.get_context(block_number)
     }
