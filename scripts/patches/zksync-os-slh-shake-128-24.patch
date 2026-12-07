@@ -1,0 +1,600 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 37ae7070c93f8bca181945fef82238ab29f69bf7..94d2ea84918aad1521db0ba7cfd274748d521361 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2176,11 +2176,13 @@ dependencies = [
+  "arrayvec",
+  "callable_oracles",
+  "cc-traits",
++ "common_constants",
+  "const-hex",
+  "cycle_marker",
+  "either",
+  "evm_interpreter",
+  "hex",
++ "keccak 0.1.6",
+  "modexp",
+  "num-bigint",
+  "num-traits",
+diff --git a/basic_system/Cargo.toml b/basic_system/Cargo.toml
+index efd3eae4a634b2693a4b8d7d0ec82eaf4eb81d99..5a39e8a328d68e777d759c7eb3d4a9a76c710eea 100644
+--- a/basic_system/Cargo.toml
++++ b/basic_system/Cargo.toml
+@@ -26,6 +26,8 @@ num-traits = { workspace = true, default-features = true, optional = true }
+ cc-traits = { path = "src/system_implementation/ethereum_storage_model/supporting_crates/cc-traits" }
+ const-hex = { version = "1", default-features = false }
+ sha2 = { version = "0.10", default-features = false, features = ["compress"] } # SYSCOIN: SLH-DSA
++common_constants.workspace = true
++keccak = { version = "0.1.6", default-features = false }
+ 
+ rand = {version = "0.9.0", optional = true}
+ strum_macros = { workspace = true }
+diff --git a/basic_system/src/cost_constants.rs b/basic_system/src/cost_constants.rs
+index bf68f285276b8a3fac2d0572bb2039250d3ab70d..3bfaab9612600aa2d0567cbc8d12081d5ecf8aa1 100644
+--- a/basic_system/src/cost_constants.rs
++++ b/basic_system/src/cost_constants.rs
+@@ -35,6 +35,11 @@ pub const KECCAK256_ROUND_NATIVE_COST: u64 = KECCAK_DELEGATIONS_PER_ROUND
+     * zk_ee::system::constants::KECCAK_DELEGATION_COEFFICIENT
+     + KECCAK_RISC_V_CYCLES_PER_ROUND;
+ pub const KECCAK256_CHUNK_SIZE: usize = 136;
++pub const SLH_DSA_SHAKE_128_24_VERIFY_COST_ERGS: Ergs = Ergs(45_000 * ERGS_PER_GAS);
++// H_msg, 150 FORS hashes, the two-block FORS aggregation, at most 201 WOTS steps,
++// the nine-block WOTS aggregation and 22 authentication nodes. Reserve scalar work separately.
++pub const SLH_DSA_SHAKE_128_24_VERIFY_NATIVE_COST: u64 =
++    4_300_000 + (1 + 150 + 2 + 201 + 9 + 22) * KECCAK256_ROUND_NATIVE_COST;
+ pub const SHA256_BASE_NATIVE_COST: u64 = 1_600;
+ pub const SHA256_ROUND_NATIVE_COST: u64 = 4_200;
+ pub const SHA256_CHUNK_SIZE: usize = 64;
+diff --git a/basic_system/src/system_functions/mod.rs b/basic_system/src/system_functions/mod.rs
+index 8acc963b764bf395f8c262886ae2e1f9d86235da..56d3ab414f399449e944681ab1298d6c6c23f7a7 100644
+--- a/basic_system/src/system_functions/mod.rs
++++ b/basic_system/src/system_functions/mod.rs
+@@ -16,6 +16,7 @@ pub mod point_evaluation;
+ pub mod ripemd160;
+ pub mod sha256;
+ pub mod slh_dsa_sha2_128_24_verify; // SYSCOIN: fixed verifier for precompile 0x101
++pub mod slh_dsa_shake_128_24_verify;
+ pub mod u256_advice;
+ 
+ ///
+@@ -48,6 +49,7 @@ impl<R: Resources, const USE_ADVICE: bool> SystemFunctions<R> for NoStdSystemFun
+     type P256Verify = p256_verify::P256VerifyImpl;
+     // SYSCOIN: fixed SLH-DSA-SHA2-128-24 verifier backing precompile 0x101.
+     type SlhDsaSha212824Verify = slh_dsa_sha2_128_24_verify::SlhDsaSha212824VerifyImpl;
++    type SlhDsaShake12824Verify = slh_dsa_shake_128_24_verify::SlhDsaShake12824VerifyImpl;
+     type Bn254Add = bn254_ecadd::Bn254AddImpl;
+     type Bn254Mul = bn254_ecmul::Bn254MulImpl;
+     type Bn254PairingCheck = bn254_pairing_check::Bn254PairingCheckImpl;
+diff --git a/basic_system/src/system_functions/slh_dsa_sha2_128_24_verify.rs b/basic_system/src/system_functions/slh_dsa_sha2_128_24_verify.rs
+index e0c5019c7a70f02b73c3b07476d9951a5fccf16f..783746331e8e29bec2b67dbe3ea933b94d8d69d2 100644
+--- a/basic_system/src/system_functions/slh_dsa_sha2_128_24_verify.rs
++++ b/basic_system/src/system_functions/slh_dsa_sha2_128_24_verify.rs
+@@ -14,7 +14,7 @@ use zk_ee::system::{
+ // parameter set (n=16, h=22, d=1, a=24, k=6, w=4). It instantiates the FIPS
+ // 205 external SLH-DSA algorithms and SHA2 address/hash formats, but it is not
+ // one of the named parameter sets in the final FIPS 205 publication.
+-const N: usize = 16;
++pub(super) const N: usize = 16;
+ const SIGNATURE_LEN: usize = 3856;
+ const INPUT_LEN: usize = 32 + 32 + 32 + SIGNATURE_LEN;
+ const FORS_TREES: usize = 6;
+@@ -78,7 +78,7 @@ fn slh_dsa_sha2_128_24_verify_inner<D: TryExtend<u8> + ?Sized, R: Resources>(
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-struct CompressedAddress {
++pub(super) struct CompressedAddress {
+     kind: u8,
+     keypair: u32,
+     chain_or_height: u32,
+@@ -105,6 +105,16 @@ impl CompressedAddress {
+         self
+     }
+ 
++    pub(super) fn shake_bytes(self) -> [u8; 32] {
++        // FIPS 205 uses full, big-endian ADRS words for SHAKE. Layer and tree are zero for d=1.
++        let mut bytes = [0; 32];
++        bytes[19] = self.kind;
++        bytes[20..24].copy_from_slice(&self.keypair.to_be_bytes());
++        bytes[24..28].copy_from_slice(&self.chain_or_height.to_be_bytes());
++        bytes[28..32].copy_from_slice(&self.hash_or_index.to_be_bytes());
++        bytes
++    }
++
+     // SYSCOIN: FIPS 205 section 11.2 SHA2 simple compressed ADRS, used by the
+     // SP 800-230 parameter set. Layer and tree are zero for this d=1 instance.
+     fn to_bytes(self) -> [u8; 22] {
+@@ -117,7 +127,7 @@ impl CompressedAddress {
+     }
+ }
+ 
+-trait SlhHashing {
++pub(super) trait SlhHashing {
+     fn new(seed: &[u8; N]) -> Self;
+     fn message_digest(
+         &mut self,
+@@ -274,10 +284,14 @@ fn update_tail(
+ }
+ 
+ fn slh_dsa_sha2_128_24_verify(src: &[u8]) -> bool {
++    verify_profile::<SlhSha256>(src)
++}
++
++pub(super) fn verify_profile<H: SlhHashing>(src: &[u8]) -> bool {
+     let Some((seed, root, message, signature)) = parse_input(src) else {
+         return false;
+     };
+-    let mut hashing = SlhSha256::new(&seed);
++    let mut hashing = H::new(&seed);
+     verify_parsed(&root, message, signature, &mut hashing).unwrap_or(false)
+ }
+ 
+diff --git a/basic_system/src/system_functions/slh_dsa_shake_128_24_verify.rs b/basic_system/src/system_functions/slh_dsa_shake_128_24_verify.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4fbf892c49c39213e18be2fc0aa458c1fafb66b
+--- /dev/null
++++ b/basic_system/src/system_functions/slh_dsa_shake_128_24_verify.rs
+@@ -0,0 +1,195 @@
++use super::slh_dsa_sha2_128_24_verify::{verify_profile, CompressedAddress, SlhHashing, N};
++use crate::cost_constants::{
++    SLH_DSA_SHAKE_128_24_VERIFY_COST_ERGS, SLH_DSA_SHAKE_128_24_VERIFY_NATIVE_COST,
++};
++use common_constants::delegation_types::keccak_special5::KeccakF1600State;
++use zk_ee::common_traits::TryExtend;
++use zk_ee::out_of_return_memory;
++use zk_ee::system::{
++    base_system_functions::{SlhDsaShake12824VerifyErrors, SystemFunction},
++    errors::subsystem::SubsystemError,
++    Resources,
++};
++
++pub struct SlhDsaShake12824VerifyImpl;
++
++impl<R: Resources> SystemFunction<R, SlhDsaShake12824VerifyErrors> for SlhDsaShake12824VerifyImpl {
++    fn execute<D: TryExtend<u8> + ?Sized, A: core::alloc::Allocator + Clone>(
++        src: &[u8],
++        dst: &mut D,
++        resources: &mut R,
++        _: A,
++    ) -> Result<(), SubsystemError<SlhDsaShake12824VerifyErrors>> {
++        cycle_marker::wrap_with_resources!("slh_dsa_shake_128_24_verify", resources, {
++            let native = <R::Native as zk_ee::system::Computational>::from_computational(
++                SLH_DSA_SHAKE_128_24_VERIFY_NATIVE_COST,
++            );
++            resources.charge(&R::from_ergs_and_native(
++                SLH_DSA_SHAKE_128_24_VERIFY_COST_ERGS,
++                native,
++            ))?;
++            let mut word = [0; 32];
++            word[31] = u8::from(verify_profile::<SlhShake>(src));
++            dst.try_extend(word).map_err(|_| out_of_return_memory!())?;
++            Ok(())
++        })
++    }
++}
++
++const RATE: usize = 136;
++
++struct Shake256 {
++    lanes: KeccakF1600State,
++    offset: usize,
++}
++
++impl Shake256 {
++    fn new() -> Self {
++        Self {
++            lanes: KeccakF1600State::zeroed(),
++            offset: 0,
++        }
++    }
++
++    fn permute(&mut self) {
++        #[cfg(target_arch = "riscv32")]
++        common_constants::delegation_types::keccak_special5::keccak_f1600(&mut self.lanes);
++        #[cfg(not(target_arch = "riscv32"))]
++        keccak::f1600(
++            (&mut self.lanes.0[..25])
++                .try_into()
++                .expect("25 Keccak lanes"),
++        );
++    }
++
++    fn absorb(&mut self, bytes: &[u8]) {
++        for &byte in bytes {
++            self.lanes.0[self.offset / 8] ^= u64::from(byte) << ((self.offset % 8) * 8);
++            self.offset += 1;
++            if self.offset == RATE {
++                self.permute();
++                self.offset = 0;
++            }
++        }
++    }
++
++    fn finish<const L: usize>(mut self) -> [u8; L] {
++        const {
++            assert!(L <= RATE);
++        }
++        // FIPS 202 SHAKE domain suffix and pad10*1 share the last byte when offset is 135.
++        self.lanes.0[self.offset / 8] ^= 0x1f << ((self.offset % 8) * 8);
++        self.lanes.0[RATE / 8 - 1] ^= 0x80 << 56;
++        self.permute();
++        core::array::from_fn(|i| (self.lanes.0[i / 8] >> ((i % 8) * 8)) as u8)
++    }
++}
++
++struct SlhShake {
++    seed: [u8; N],
++}
++
++impl SlhHashing for SlhShake {
++    fn new(seed: &[u8; N]) -> Self {
++        Self { seed: *seed }
++    }
++
++    fn message_digest(
++        &mut self,
++        root: &[u8; N],
++        message: &[u8; 32],
++        randomness: &[u8; N],
++    ) -> [u8; 32] {
++        let mut hash = Shake256::new();
++        hash.absorb(randomness);
++        hash.absorb(&self.seed);
++        hash.absorb(root);
++        hash.absorb(&[0, 0]); // Pure external interface, empty context.
++        hash.absorb(message);
++        hash.finish()
++    }
++
++    fn hash_n<const M: usize>(
++        &mut self,
++        address: CompressedAddress,
++        parts: &[[u8; N]; M],
++    ) -> [u8; N] {
++        let mut hash = Shake256::new();
++        hash.absorb(&self.seed);
++        hash.absorb(&address.shake_bytes());
++        hash.absorb(parts.as_flattened());
++        hash.finish()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::system_functions::slh_dsa_sha2_128_24_verify::SlhDsaSha212824VerifyImpl;
++    use alloc::alloc::Global;
++    use zk_ee::reference_implementations::{BaseResources, DecreasingNative};
++    use zk_ee::system::{Computational, Resource};
++    const FIRST: &str =
++        include_str!("../../../tests/instances/precompiles/fixtures/slh-shake-m0.hex");
++    const SECOND: &str =
++        include_str!("../../../tests/instances/precompiles/fixtures/slh-shake-m1.hex");
++    const SHA2: &str =
++        include_str!("../../../tests/instances/precompiles/fixtures/slh-sha2-m0.hex");
++
++    fn result(input: &[u8]) -> Vec<u8> {
++        let mut output = Vec::new();
++        let mut resources = BaseResources::<DecreasingNative>::FORMAL_INFINITE;
++        let before = resources.clone();
++        SlhDsaShake12824VerifyImpl::execute(input, &mut output, &mut resources, Global).unwrap();
++        let spent = before.diff(resources);
++        assert_eq!(spent.ergs(), SLH_DSA_SHAKE_128_24_VERIFY_COST_ERGS);
++        assert_eq!(
++            spent.native().as_u64(),
++            SLH_DSA_SHAKE_128_24_VERIFY_NATIVE_COST
++        );
++        output
++    }
++
++    #[test]
++    fn independent_vectors_and_profile_separation() {
++        let mut yes = [0; 32];
++        yes[31] = 1;
++        for vector in [FIRST, SECOND] {
++            let mut input = hex::decode(vector.trim()).unwrap();
++            assert_eq!(result(&input), yes);
++            for i in [0, 16, 32, 48, 64, 96, 112, 2512, 3951] {
++                input[i] ^= 1;
++                assert_eq!(result(&input), [0; 32], "offset {i}");
++                input[i] ^= 1;
++            }
++            assert_eq!(result(&input[..3951]), [0; 32]);
++        }
++        let sha2 = hex::decode(SHA2.trim()).unwrap();
++        assert_eq!(result(&sha2), [0; 32]);
++        for (input, expected) in [(sha2, yes), (hex::decode(FIRST.trim()).unwrap(), [0; 32])] {
++            let mut output = Vec::new();
++            let mut resources = BaseResources::<DecreasingNative>::FORMAL_INFINITE;
++            SlhDsaSha212824VerifyImpl::execute(&input, &mut output, &mut resources, Global)
++                .unwrap();
++            assert_eq!(output, expected);
++        }
++    }
++
++    #[test]
++    fn insufficient_resources_fail_before_returning_a_word() {
++        let ergs = SLH_DSA_SHAKE_128_24_VERIFY_COST_ERGS.0;
++        let native = SLH_DSA_SHAKE_128_24_VERIFY_NATIVE_COST;
++        for (ergs, native) in [(ergs - 1, native), (ergs, native - 1)] {
++            let mut resources = BaseResources::<DecreasingNative>::from_ergs_and_native(
++                zk_ee::system::Ergs(ergs),
++                DecreasingNative::from_computational(native),
++            );
++            let mut output = Vec::new();
++            assert!(
++                SlhDsaShake12824VerifyImpl::execute(&[], &mut output, &mut resources, Global)
++                    .is_err()
++            );
++            assert!(output.is_empty());
++        }
++    }
++}
+diff --git a/evm_interpreter/src/precompile_addresses.rs b/evm_interpreter/src/precompile_addresses.rs
+index 39e107e1ca61ca8bf1ea4c4b62e377469da6e1f5..17756ea6d745212b582127ec6554cf6b3c8db6c3 100644
+--- a/evm_interpreter/src/precompile_addresses.rs
++++ b/evm_interpreter/src/precompile_addresses.rs
+@@ -11,6 +11,7 @@ pub const POINT_EVAL_HOOK_ADDRESS_LOW: u16 = 0x000a;
+ pub const P256_VERIFY_PREHASH_HOOK_ADDRESS_LOW: u16 = 0x0100;
+ // SYSCOIN: fixed-parameter SLH-DSA-SHA2-128-24 verifier precompile.
+ pub const SLH_DSA_SHA2_128_24_VERIFY_HOOK_ADDRESS_LOW: u16 = 0x0101;
++pub const SLH_DSA_SHAKE_128_24_VERIFY_HOOK_ADDRESS_LOW: u16 = 0x0102;
+ 
+ pub const BLS12_G1ADD_ADDRESS_LOW: u16 = 0x0b;
+ pub const BLS12_G1MSM_ADDRESS_LOW: u16 = 0x0c;
+@@ -36,6 +37,8 @@ pub const PRECOMPILE_ADDRESSES_LOWS: &[u16] = &[
+     // SYSCOIN: Include 0x101 only in builds that compile the downstream verifier hook.
+     #[cfg(feature = "slh_dsa_precompile")]
+     SLH_DSA_SHA2_128_24_VERIFY_HOOK_ADDRESS_LOW,
++    #[cfg(feature = "slh_dsa_precompile")]
++    SLH_DSA_SHAKE_128_24_VERIFY_HOOK_ADDRESS_LOW,
+     BLS12_G1ADD_ADDRESS_LOW,
+     BLS12_G1MSM_ADDRESS_LOW,
+     BLS12_G2ADD_ADDRESS_LOW,
+diff --git a/system_hooks/src/lib.rs b/system_hooks/src/lib.rs
+index 91cddd16a0f908d59e267c279d0b82187da33077..c0c8b5386cb6ba9ea5367e1cdc2dec653b363738 100644
+--- a/system_hooks/src/lib.rs
++++ b/system_hooks/src/lib.rs
+@@ -45,7 +45,9 @@ use zk_ee::system::base_system_functions::Bls12PrecompileErrors;
+ use zk_ee::system::base_system_functions::P256VerifyErrors;
+ // SYSCOIN: Error plumbing for the optional fixed-parameter verifier hook at 0x101.
+ #[cfg(feature = "slh_dsa_precompile")]
+-use zk_ee::system::base_system_functions::SlhDsaSha212824VerifyErrors;
++use zk_ee::system::base_system_functions::{
++    SlhDsaSha212824VerifyErrors, SlhDsaShake12824VerifyErrors,
++};
+ use zk_ee::system::errors::internal::InternalError;
+ use zk_ee::system::errors::subsystem::SubsystemError;
+ use zk_ee::{
+@@ -240,6 +242,12 @@ where
+             <S::SystemFunctions as SystemFunctions<_>>::SlhDsaSha212824Verify,
+             SlhDsaSha212824VerifyErrors,
+         >(hooks, SLH_DSA_SHA2_128_24_VERIFY_HOOK_ADDRESS_LOW)?;
++        add_precompile::<
++            _,
++            _,
++            <S::SystemFunctions as SystemFunctions<_>>::SlhDsaShake12824Verify,
++            SlhDsaShake12824VerifyErrors,
++        >(hooks, SLH_DSA_SHAKE_128_24_VERIFY_HOOK_ADDRESS_LOW)?;
+     }
+ 
+     {
+diff --git a/tests/fuzzer/Cargo.lock b/tests/fuzzer/Cargo.lock
+index 7b1910bdf4a7ef54e2fe8a3dc0862fbf3b2d65ce..5797fd625f2e10b90d5fe451a884a80b37623d9b 100644
+--- a/tests/fuzzer/Cargo.lock
++++ b/tests/fuzzer/Cargo.lock
+@@ -2272,11 +2272,13 @@ dependencies = [
+  "arbitrary",
+  "arrayvec",
+  "cc-traits",
++ "common_constants",
+  "const-hex",
+  "cycle_marker",
+  "either",
+  "evm_interpreter_forward",
+  "hex",
++ "keccak 0.1.6",
+  "modexp",
+  "num-bigint",
+  "num-traits",
+@@ -2308,11 +2310,13 @@ dependencies = [
+  "arbitrary",
+  "arrayvec",
+  "cc-traits",
++ "common_constants",
+  "const-hex",
+  "cycle_marker",
+  "either",
+  "evm_interpreter_proving",
+  "hex",
++ "keccak 0.1.6",
+  "modexp",
+  "num-bigint",
+  "num-traits",
+diff --git a/tests/fuzzer/fuzz/wrappers/basic_system_forward/Cargo.toml b/tests/fuzzer/fuzz/wrappers/basic_system_forward/Cargo.toml
+index 58150da7947be630264303bc1d82c80927f84633..abfe670d61ab52e54428334a13683aefccdab191 100644
+--- a/tests/fuzzer/fuzz/wrappers/basic_system_forward/Cargo.toml
++++ b/tests/fuzzer/fuzz/wrappers/basic_system_forward/Cargo.toml
+@@ -29,6 +29,8 @@ num-traits = { version =  "*", optional = true}
+ cc-traits = { path = "../../../../../basic_system/src/system_implementation/ethereum_storage_model/supporting_crates/cc-traits" }
+ const-hex = { version = "1", default-features = false }
+ sha2 = { version = "0.10", default-features = false, features = ["compress"] } # SYSCOIN: SLH-DSA
++common_constants = { git = "https://github.com/matter-labs/zksync-airbender", rev = "73d69b5", default-features = false }
++keccak = { version = "0.1.6", default-features = false }
+ 
+ rand = {version = "0.9.0", optional = true}
+ serde = { version = "1.0", default-features = false, features = ["derive", "alloc"], optional = true }
+diff --git a/tests/fuzzer/fuzz/wrappers/basic_system_proving/Cargo.toml b/tests/fuzzer/fuzz/wrappers/basic_system_proving/Cargo.toml
+index 81143329a64a81d2ce2b5bda58cd664b3b674a66..a6b204323881c4f35d0a3270bacaa73d9bfcf53b 100644
+--- a/tests/fuzzer/fuzz/wrappers/basic_system_proving/Cargo.toml
++++ b/tests/fuzzer/fuzz/wrappers/basic_system_proving/Cargo.toml
+@@ -29,6 +29,8 @@ num-traits = { version =  "*", optional = true}
+ cc-traits = { path = "../../../../../basic_system/src/system_implementation/ethereum_storage_model/supporting_crates/cc-traits" }
+ const-hex = { version = "1", default-features = false }
+ sha2 = { version = "0.10", default-features = false, features = ["compress"] } # SYSCOIN: SLH-DSA
++common_constants = { git = "https://github.com/matter-labs/zksync-airbender", rev = "73d69b5", default-features = false }
++keccak = { version = "0.1.6", default-features = false }
+ 
+ rand = {version = "0.9.0", optional = true}
+ serde = { version = "1.0", default-features = false, features = ["derive", "alloc"], optional = true }
+diff --git a/tests/instances/precompiles/fixtures/slh-sha2-m0.hex b/tests/instances/precompiles/fixtures/slh-sha2-m0.hex
+new file mode 100644
+index 0000000000000000000000000000000000000000..df11e237f3d2db5468ea6158673b4bc1aa04207e
+--- /dev/null
++++ b/tests/instances/precompiles/fixtures/slh-sha2-m0.hex
+@@ -0,0 +1 @@
++87999bf88abac12961c2784b88274cfc0000000000000000000000000000000000f0d416bc34e5516e52c144266e6f0a000000000000000000000000000000009c786acd1effdb51cb15a6a247bc6a40df45f29bb84ea90563dafcd0b169b75a1a4e2ea4c37ee712c5f373919a06b2c9b957fcce8eaae4ba73f72fba58d3285154a28b82d879b310dfbeec2f0c023981b7e4278c71c5b3d85a11886162915762ccf72b893e9e26c83b216506169f2730e12361404635ec65cba7d010358520a3f5c03e0c61db3a0a483067dab17dbb0b1fd1d3d13400e756053c1767c468dacadb417753d8b5fa6d7f7764ab684a6824e9cb3f108f7afa19cca1ad62aa2efbcd20e2afe2154a3dab3d0b6113f5dc0b5710d508cc69788c2b722268b694272cd6814191cd33b660200ff5f6baf8354316b744d3befbec710090a92d2b0f31513c886121c11baedfb2486619c64682f17464a4497b1a80ad183f4fce5424389b7adeff065751fb49bef76e4712adf521a87888b80b14094493922c820c14ea5ed09c4e3b68dafb2ab8e8222d1c770352fb9abcc01180176210874e63db3a74aff579dfb47848e79cb478ef8cc90b8f7ab8e6cee13c482428b3edbf9140a5c686d103ac73542e3e133137b1258dae748866c1814c3ea4513b2ea4a894a66a6aa86f71c32d2a026cba813c12127f35900f2acf726eb6896b4c3f50c3eb4948f1da1d4951cf0b4eb5e092ff85889ec4b8f563e154d707297efd4527fc5e5ecccdd45ac77a4139704b03a2ebf63745b788378e3dfac7bacf1c76247da1bd63e9801974f1cb1eb4395aee8663652b244d80d5849697b44d84a4e700a7d5174df85b5c55eebcf870d922530dd915008878fde5e4988d483c0c25213a9686149fa93602794a6386fd3a4619871f025a02b90dd3998b4701293488c9f80ea6985b3492b492c989ccb049a2635f14352fff63cca443ae9f194c8fae8372b8f9b279ff212ce3c1449a787012535c8a0d1bbcd5a4396d123ec2dce1528cfb4310de9c279179f18afe7467c04c8959cf6927d70e540149132f7069a976e0f4b78dce2247a7a6571c3ae9d14e3e44dd047d57b0ae5fdd7e5f37e655c08a278dfdd3e1f9ff7732cc2b5f1b2e954dce319bd3253fbadb6ec8d6dfc40b4bf0911b191111b84eeb71a1735d952b8a72f3088f82ce21bc3f8fa26b11a3b3d141b663913e47eff5d40568922794511409e294db63b70eb9c5a3d3dc70008e0e2d19d7efa1c59cd561eff07123cdd1a6d79866b18b77aab9c3e823d2b3cd6b38a96fdbcb9fe6548791c2f30fcfbb75cc0abb56426e53f4446bccf86f5bbf9847f420f5de1df55a5423be62e7f38c5aaa9761e1fbd678f7e53619c6b285ff112dc4771f13e92a205d29e460b9af98d8b4a212dac0ba05be6cb8c6bae2ebacb16b584a7a11676ca6b0eaa39d1602c02b60410c87705591d384fdf14c6fb31ab5aebc25e1ad137ad7910e2932fc65c51a14fc9ead41582b9a129b0eb1245777a4a78a4541359972ec7c1ccaf422366704393f2aa3a25fd655d71d0d1f3dc3931adf479be116c25599d4d945a9f55791d6c2207a9fd90ec6702c2bfff405694351952a0c7d54981ac536a8e9a02f34f1d2fc484bb42a190f70fa7c087884b7a276a6883c48131635ba24bebfd4e3b71ba30e2a8e7d8747f9f5f13fa58a97a8dd532466900227e438613df0682dc270ee4ecf6da1beb25f54d98060caa6b4776edbd16084fc83f734ff2cc608256aafda444da67acb9d2a8cb95ad9bd3cdc9d72cef2bb4c4e662e25987b024571f190f552227096b4bb382821429349fcf078c13977619e0f214adb7e8f4558853e6cc24c50b4323963d39f50b5e1652b1d62604871bbf122ae1fc537f128067399897a166b1bf8d1142da7b7ac410dad208c596ffb0078ac918beff4e4ff5706f318518b6f795685c19ebede7a78a317a518bf555a981b0cd0db0f6805fbeae9047d40605078a32d50d0b2293bcb9b7148e2a91d94316fa71f8c3c1f90a932f61f91e891741f29803b23ac14ca96cefc365c1bac58d2fcd7349e3ffd4a65bb167b17d920163c9c75046f6598b247681680c898302e43f2f1f8a441bb74f6c2eb0c574217eccff74837b1f9dc5cec1bbc8d98709ae4de2a38e65a5a900065b5b297ab0095b32361bbc9c39e29afa4ecb4fd8dc3b35b4cbec72d7958056a618a0bb3da233751e3cf453e4708a81251bc9c4cc45d4bd16ebe43ffe09f36a2df6fdb2edb7e46ce0c16b3a92048a9833be292424419c8c553c21a26047fd88fe711b66bd27c4d85c5310252d969536e7092f5d4b09815c6f4e24de58f5bfbaad3544876032738ecc7e3d1e50d18222eed8e6a12fa9573522b4c9438f86abad5f4fa93358d1aa1170f050abfa21d5cf9ddabc4d4ce961b4c12838eea25ca4a1a782bef77d1d7ed8f7c085caf7d0bde7d7ef084508fe669e2b6b4e9232b1bbfb550f22bc07586540e64fb449cb72fa8076c3ead51b6811b78bfd98b41f04e64f4378dc29ed2aa05076170c29fd0579dc1779ff054a660df0c0d5e7105952343891b57c7927fbb13c36fddba3f13522b8657fd019add35087f4774b2a2e5b98a3992817faca1e48d2010caeeb8c444bcbfaff0fc69f6668500e6337af08c64f2452b0a82875753ab6a3c6d318b8afd301ce41eea3e50fe89aaf85811bc2afe092aede91967f1f931a8e1be994626b6dadb0ac4e8172190c02729dbdf5c11d74fa0ba219afff8b964596b08f9e97bc4213fb0c9ee754b96896f7ad9fccdd15d86efec4d832c020f69ec22767fd1a537134f67c099cf6d979421a400211f0c369e4a1381c4298caffa9170a6fbb28f5a821cffeae52c6717e5b77ad733c450f8a57f88db9fcc48530cfadc3cd36778f0f15855f7528b29cd8f6fb4899b191809979be1d045987fbe5a9e7db70e2fe5ce56ba6f6b5d0c1f6cab420094ce10c964579e77bd5d29243f84dba0217729d382e201915247b8ce1e2e4c995be57374eb663a2a04b806baf825b47fea2e2135269364924ed9d7e5f12e3b408040deb97ec0ac386cc496da5c29613dbe8bb36a4ffe426dac9c87cf52affdb1f4183e97807a08b4b434d639729df34703c81d12cf6d608501e6c0c8db29a992df8c474d9a4ed1095f996ce08e28d2dcc803894c05330bc3650a726f5e96182091ac57c5d34c741da3d51778e40a1106428e2c1fbc7b03d23fa37dfa28854f6198795cb877cf2394d52099e36d581f70cbe5926dc1861941bf3fafc8a968b7bbfb403244ea38acb7a40741e2cc0ad7c40dfb280b7517d16ab1076aeaa2341d177b91c040daa2fa55afed97babecbb743f73854b6a674392958bf0e0cee8b5cfcb736d696e5143e2a525aa19be2708c1c6b075dbaa54754f2d89dd73f045ded08ac60e01fae1026be0aa438c69e46c1a1355cfd9bc5e25b82cdcab414e8274cd5494a53bf360510e32dcd0f945509c14696ac4fa3bae8d2ee5792087e90bd6025c2b03f433b409011877f86370fd8d3f599be0115f3f4a640aba024ef39a1d7e65ea235a4d7810c0f61433847eaaefde67f978a8f9c64f222d22d4b57e49b0997703216f0d8b4832044857f9e321522ec6eb8317d9cab73303027bdaab35788edd7011f52d052b20c80c8e51f0add7e9b53c654861003a2d01ba929b76a85f139927c4a8a34f820b1b80ecbc7261e3ff0dd806ce134fcb69dd6e60ea409dbaa3aed79952651e66df5c1ab400d5dafdf14bc5174cc24ee15dac9f3bea089f0c00c283f8f1a9bf4991419d5a68f76e60c3d6848f882169ce5d4ef67283426f87af7cf7614c062bd9a7278a92b56a10739dd9744f8999c2ddb2c6f2c9c75dd38bc3f730e299fd25e885ae625b83aec23e6406caa94d097b97e4c04d93bb47f6385f3257f874cdb57f9044a36081eeae0fdc850a29ae288e6f2f972600ed1f8f26a0f83cb90f3755cbf2d2df0b36e1fe6eb027d203e5e21a79f5844e388a637b99d463eb2e7748edc541c1c4d8e9da27c0de97f01193d3fc508b9e685484a0d348e8b310082e0b43b290356ddac8a34b7ab42358fd74267e4ca95028de374e0ebc16b7bba3e225f9fdb25f202820a7984418a1c842b222572fd34a003f1df58c97421b157275ef8b52b1d0014961434fcfe241a830f1a2f7b9016131af3fab398f222789ef56f046c336ac2372e43135d67c791daf72a781ea5453044d6e9888f45756538dbab5b5d8f0c201d8950b9916c0b96331f7364477e42f09bddef2ccc82c575555691f4c037707a0f6034a09b806aea9adf38549429a2eddf5e582d7fe26d9cd5c155663648ccd94facbfc225ca40ad95ef5cbb13ec8faf95f8a443c639b45f351806c426bb35e67f710fdb07e77d0639ed401545699f632d66e5d28e04546067e1ad276be2d3eb843faeda32ec3ad2f5a04c85a521e8dd8cd2d1e7fe84a33dbdfc1f5a23dfcbd4246f42915ddfb45599e42e15294ebec2bbd5c84af8f38a50e9f1f170bfa8dba4a4b94c792c78e76d42072cbe177ec6787cfb9ff2faf7ecb043ad4a82180e19f671f610492fea09629c12eee94027282493b6ba6405bf421df466d99d536c23fb4ee29d5cec7e6196cf09e6df6ea160c62c5456869107b0b7a7155da9a0e78f38ecc55f41ca96cba01cd693b3ba769cb5621a1d456750ed14c7d6d68ff1f476256ccf5d3ddb4cc2b4c3da0896d4e422572643929594fde332ac108275b01fe093ee07329570b75abd36457a8cc3edcbdf060a950a3665beda8dd5abb244097fad70bcbd2382e6777e62d3b9463a8526d2cc2eae133e5d1cd63f8b46428487d1c5a2035b89ae74c74208e2ebf1597039953bbdc68ad8d7365d99158545fb1062c935f237b8c58dc12bb38e62eb3e6cc4fcc1292863ba319e8893bae9e5b9ece9f2cbbc5c2620f4a0a1ce3c98654506f958ff84201e44077d456879a5f7cb1194ba186201179b7ce8551c20702fb5c7bc62dfd24135f0db7405bb9b9e0267b3da8c007f2164d07786e4bda0b850d3abe39e8bc0a8a94acbcd9db554520b5b278b53d0ee6d0ddb2dc2f7778e917d45a76f6c4f7734016e1f062e86b29066541bd9413d28a5d1e1b6360f07279ab0058fd75c1e0935c3a11e1d3546f756743a40ace075323dbd286b2ee7a5adac3679f5ddaa53f48255cf7334ebcf3f801f4f477e4d7f431609cc031bdb1b9ac480aeaeac56c5b3f4942e112098882da2faf3429e6513c3f6ceadb2b9e9e4b49e2d1bfe0988d9069c0436f93fffb6b17bd47186d2621801b6513f9ac65c37a3cadeb2bc9fdd43e1eba52fb499d934b8fdcb10abe9e149210c235eefba50278e3a2bfe30cb4027e3a68b9de56bec59b70d85f6bf0fb885cef6d04c853e81c26fbda523f787df1bc83d2cd20cea72d397e1ed5236f4aaafc4e1d7c34b0dc577dedca263d4264bcd98f0b5aabc529a7520ffa1ead4b61c6d0fd05a0842adb0fd77c64e1b3ba00d50fe5a40f260c93da98540e7f86272464e4d314b59d65f839914e6d34606e2e2fb4e8867501a24b935df913afdb8ae65faf7614a9f7704b0619a43af37eb3711d2
+diff --git a/tests/instances/precompiles/fixtures/slh-shake-m0.hex b/tests/instances/precompiles/fixtures/slh-shake-m0.hex
+new file mode 100644
+index 0000000000000000000000000000000000000000..29eecf0943d2e7fb4f7bdddd99c68df7e5af620e
+--- /dev/null
++++ b/tests/instances/precompiles/fixtures/slh-shake-m0.hex
+@@ -0,0 +1 @@
++c24873f4722ed6c4dfa5bc50acd8505d000000000000000000000000000000003aab8287eecf4a619966b787db94e206000000000000000000000000000000009c786acd1effdb51cb15a6a247bc6a40df45f29bb84ea90563dafcd0b169b75a415715552037e42630d24584ad352748e7876730db408a92ba201fce87bb750bcf72e40cba5a4b1c0f72a6677d07fab532be95a486ac75b40e16d7e92f39188e42acf2753bf04c08b7f57b2d7ac4557fafd8f431379f082b1bc6f41384f37d8b0ea64da85cd0f15314a8aa5e2712f4c71d5fd1d0080222c0dc813df6bcf29db48020c65df84020cc9fc1f25d1c6ae8dfd81b343790acc674820e03bccefb15a18438773f906122775d0f64f19c09b14cf7814276e725412e9b6e1c3cb53eb23e1c19e3125ae1303a3665b004449eef34557d755610949f29f821f134a1abcb1dff83127de7ffcb615817eaee94e7e5d604d29042b5e711524c913042a72f7536382443925a2ede43b8d52afadc09a0ffb41e26520e5457f713ddd22ad903c1881ca5bf9cac8223f2f538f15b640b73de39fb30bdf97adc024cb129126e004e48d5aa0b11eab6df2da1245dd94c1651194a04aeea2f4437a2928f94057fa3158e30e76de7f86296f6f144ac44d50eb2d4bcf9f2ece96c4f3a08b4d58fd5f801a8e395b5e7d22135b0e503b86b8f9ab9db09bc07c6df2a1232d5fe62bf55473afb2a70e78736ebe6ee3205b77e1a3474d095df95a01ff7e0f01387ba99e0680ff8f12330f0a2e03c940d6b401958586a5066cf2dcd62c3073b6cf7c9aee014e301b7519feae4920acf769ad1b9ea2b6c82716ab2b2f32aa79719f67795c34d5427d495d87489fe62d9ecf336ee5d64bc286f61fa2f949dd5053c0a4026db8a2e691b291038c8aa82875e05e26848bea1d7bdfd02c2cfff2d1a1e02c3a29a3030c5431cb73f603328431fbf34e574bea03db7372db4260cc72cc9c6614210aab9a5d00c1456b2624b2592dd736f888be459c63191f08a7e3ea3275a75bc4f9f4f7a0c96162986de0acea51d7e44f134760830e6cf5f904dc93fbc73a5f5135fb440747b0800f42f97ff7459f75b4652fe1e26c71868e8219579dd06f649a2cdcda40f1c3c6072513b94c675361c5c11f170e935604f25965ba8e25466539abbb62434166ee351ab9636d9d195f89af33cb85961232836cce281d4303efa807ec58086f83362e3f9c608c855a8f6d7e7f3ca6630da125e4b39e2ed03242908d4c8fd2a920bdb954fd0bab5850a0828c96f9fefe4329058f755262cbe6048fb7bf46b37e6c54eec19161e9899456cfd6cef2f1ecabe0a93fc9b0e907e43c5c5096df967076acef7689b521dc77e6d8a7909b7618b06a31f6e8099dd660e91b31c2a28ece9cde14f412626afe8815f804d875bf0e4dfa8ff70b8d411376ccb1dab5713cc800c2efc1cdff346fd6e691df94f16aeb3d62b817cd6aa8a19a2e3a65c10da0ae83eeeb140e4f0326529023138044e88eb809ecfd9b6ee8caca1098f600739cae6e2f26871ec9b352b000b5fca2902355f514c785d752fcfc45c7b49c9d98cdf61f0dd64e9c5c420c2162678aa6af520e0006add64b9bbd6ecc7bfe6bda628bb4fa6c128ca2e5b0ae56b66ad77f144e9324ac4b21ffa932b0b32c9b9ba9970e620189686903523a11408ec0a167e304d7b577f0256f5f8b193bc7584f326a784cf9c9c6847eade7ffacfba43246351187d651a42b3cd2cd8da05446d21fa72bc6fac5c5960079da89675c785027aa6f26c72ad443aec51a57d076c9d7c3f4d2627fb44b73c1ed348051bb7c01c14357e8a53c8458aa5d0474c25d63e5ccab7af3051a3eba555aaaeed03acd1ff6756a826dac88a77aacbbd679e073aa33b605c18a72d23fbdfef23123e72d7efe8b590cea05d1bd9e33e8101ce3c344d5d6aa78a865fff08caa45cbbd75641f7b2c80a82098f8cffe300d33d2e8111816f162ea6675f02ea88c9b963becb3c7543ae7ea5afb1afebd14f208579ddec2da364d4fe4e0b651875beb3f2a166d50dba64f65d4d4791efaa3d792e8f1238b679bc0b8e95c045862d106d5013eed04251bd64448db8b8fe39a4f9d4a5af4b9a02435b4e02e64337acd0d17328dda3774e2312b1e2384ed1d11580914f773084f6192b129a9c348f91536629b5bfd823d72ea50816b799380083bb84f2acb16d278981a9eff5bc726dbd87044fd4d91e5a5a2ac843fd15ec6ea0df4a5a9c5e567f319a8a93c3a8f06e116a16d326611db44692a8fa8e04dbccbe2f96f9a7824cc8f56d56122dffa2ae69e3c72b40b760fe1bc36889ca3dec611ab957583120674147bd7653ca62a095b59dff985442e6f9ae51d227c30cd9442ac82082841f6f91f95acb72ece76a93bc7054665801f01a6e018eee93334fe9c9bc65bcf8e441dd03b5913f9f553cf32c6f6f74417202364803e907cf3b8ebaa9fe437abfa791000867ef1ce793238b1edbdcf9bbae30810a6b73d931286ca124266d75dae7a862898d8700862f544f14bed1d6b5a79327eac435c29c4c0646eabe21adb9e159022d8909f5b4ce2fa4efe5d876f568928f58923494ce68c13c63ad73f64842e29879989f3943e98f255021b41f02cc9fc2a9d5629323fcb5c252b9f08b5001ca5c19da0b70aa8b68f35aa78f2a867675e0ad9f28a9d6b1c8bba61749b8a88fc0167aa7f94f11a779d11f6092d329428aceeb500c52336f277d39ffac49d0be28edb18a6fe7d699e2534ce4881280bfbf3241361d7b2b0e250d8f627e2e611bcfc94f4db7d2f19cc3890b813410d4e7ea11c0bccc0d47b8f8fcde8f3515372c1832bbccadfbb1c0d276a7b49921259c1a723bd392764779e0a6e44ec3f8b8b0989b08fa522229106120e4b7c90d797d16a89c91f21c2705b66ece27644352b8845d3b1707c5135fcf89b50368d4dc2d7bcf39025fccd6397f8a2fc0a42fa91ef0c8b5dfb37a2f09f16cc5b7b2e256e82caeba1566bf364997b590bcab0b9d86684a27e7995ad8c9556b46d67a6c2bd5fb38a95eecc3a8caa2ef46804143aa2ef9d950a4bc17f88af533f9a17727a334fd26a1a227421a1d7b7700acaa9deca126b89b18453899a5417abd2db1351d6676612e186c91d2c3c426cad4c29db47c5f6670ca0e2fee4e05e450a4a1b98405229d1b3c4b6b1ad32973a03464c633491ae45bd421f89250ac71a46d0ffb66fe168551a19aa6f8beec662b58542f83777497c47faa6a2a2d723d267ee6201189768a3a922ee57e466fdf4420e5b85c98d82fdadb6557148b46a452fe3b1a7eca47e6642dceeb2ba2fdbf6b3a4991fcbaa0e24e946d1e6a968017403d3801ae4e53bfd527d42929a33970aad705f5ac58828d4ad63ecfecda9b0fadf37de9dab2436c28ae002417c204014f2a8c6de056d247a3988eed13b7b671b79ba421438a4b64483476d2370ab97afb9753487daed1476f21b2991b99ab9ae095a98fc52b53955e182d11d87eafd894780a6fecd03793648b5e0c6183601d1f26d4f9c86eacf70554333ab7ff9a70ebd91232ef97d2430c3221ae99f48eaf6474c64ae362c1df57aa0d005419cf8dbf96dc0af8af25cc2e6199b597b528f74000cc00ac9e6e09125f56d161ae0a4a8998cc33f83d37684177318c4e87e1592ed6674962da57beb65891f8adcfbcb4c81bebc93bc0de4bc66c90f6c3e0013019c4de1a531b6b327ce4f9bb6311a37445000bfc91462cb04818e8dbb0a4e93876845bc17afcd29cb5a5e111e0d5f8511e88e664cc4829e992dc2dad67172e92a56b9cd87eccd5d4ffdd78c04f201fed2883ac1bd484bf7b4607131faee40017dfc717aac187601804e377b95fb392c8fa9c41bef3dc6e655b967b6c0792d33809d819d518c6f8db51d01404d0eb3f2b71b122a2845e43ee3f015f13981cad136d2683a00e9d40623a6b81f23ca8570c465b100bab44de416460a873966ff48f8928c7ee37c3b8ef9224cb446cc053899f4342171400f170a4408f93ca8d694120f26edc33c0e43c643dc72a7508eb5eaa2d68e28c43056bdcfe1d37c8c9f5c04c564ba1dc169491ccbb52cd6a66678fcb6e6ff322e08d4f17251210f57d4dd5392cdc9fd45064d9a7c4861fef2ab3044d5398e9f4de7139f26eb03a3b27dd66dd041350e8af99a9c7d461dab881985da558ef52bb74aade13a6950b98048b8016ef17d605552341d6e2475bf5fb26e5dbbb2b6e6e8d643b8067e2eabf653e4923c9e9e6785a8857dabeacbe503e0a10b48105904ee3461870745cd6f86ea8690245f3c0498f70da864685453bb430aa74aa01f117105e8400c8cf0c1a5b7e14ac8d7d031bef9f01d4fb8d0f4a54242b3ef83d8fa6d26691ee129205db59fe42bc1db5df96878baacb8a071b113bd7611b9d07635795255ee9f23e1c2834ca7802477fddb9767091e0ea8305ac89114f55ba81ec6503caa07da8e786028fbfd2008a85310d4cd0191b11d20a7aa3f2fe4c91bffe85abd0aa462a61c1cad108f4c1ab9c46e64e490398c631d52add0c1a789e3c1169e47acb58b30d89d8ab62b7719df136f43f7d419f5fdc7c0c0bce626ed188e369a00ed39b868a633421bc68637ae4ff3d616d41eab7d8d96b2587c344d52f0eac74baf0a4c6e75f249668ce6b76cae7784c4611c20cec7513ebb0bd1118fb08349c9080cc0072ba61687bfb55837d91aaba0ce7549e58b651811ef7dccd3b0fc668726ee2757c751f20a09f70c02773de20b2a75f806a5cf1279bf581cbaca58e5d67e408a1f9314b503950ea9449b24177131ccf20fdbac5c91b61eb900626b4c358cbab253668658481be0b89a9ec4fd7c615eab6e70868001a1a5c5ba2e1b3c815c8bab5b1a6527465dc4bb07390d5659efbb69a7bbc5efd8b8b3b4bda308660702c5612e3e1ed75e678239a747528963e9ce725ad75eb8fa39f6b4ef56b10b227e3b8a1c6973c14dd729ab768b57b9177e95a5a988f9d6a2bd9812c0c414235fdaabba7dca827f5fa4f8aeaad5ea675c8b171eeca955acb5c04441dc3363efee0f9f4af81d3acb93ff81e60854ea6f6cd497260ee0ed3d1f1c19a6ee0a481f3fac6e3c4fd875f54affd19b47822c6b7821a3bdf7f5cca2a88bb2a2a3940057dfc91df8a310d880b7eb3bdb8f59f267ccc7f8c1601524a908a2ae79227e96bf65f0a257fff8faf884b09aaa5f8523bec23f3b5593ab05a5ba827da8cafdc86c07367daec82d68e05b30a4b719206ff42cf23fc67150206d1e1fa8a9c16917957ad6f354fb813d0c7fefe8bd57158a80ce16261070fefc78b74332d6b568442ae9f770cbe6c61ab0330d41ef825c7a73a8fc15f02058e9de4cee317e02df15cf40b1d4bc2f472c6a88a03e023e7a254c868aa78bf7a1ac19050c10ec6dfec5af5619c4fbdac8b3f082873cb61446d0c0f675233e519ded9c3baf305e123ba633e2857c37c344312988aec64285c266d0e787c5f5bc36ac49d609dd0a8a7b9776a683ae835bbac4f1790b338696c1c8ba93f42fe3de1f0e380c02ca4feb8bbecf0b8262978606d41909bc21ca1d30be1a96725a8
+diff --git a/tests/instances/precompiles/fixtures/slh-shake-m1.hex b/tests/instances/precompiles/fixtures/slh-shake-m1.hex
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fc04bdb3ea4e9650ad3caefa3e07413d90f9a01
+--- /dev/null
++++ b/tests/instances/precompiles/fixtures/slh-shake-m1.hex
+@@ -0,0 +1 @@
++c24873f4722ed6c4dfa5bc50acd8505d000000000000000000000000000000003aab8287eecf4a619966b787db94e20600000000000000000000000000000000d6d712a9f52a6cde767871708026cf9a17e2f4326ff6268747cbbdc96e7c2b0e374fe141afd85d58b1d79f9c0ff695fb39b59d06a52763143161c8c50c8a901f0001d06ca18eb92ac1fb859d0b5994534a900de5bd11259c79ee0281095fe226d92e66d63b97f16ee8a0da3f9598ed5c14ec04290d538565676517fbf299abd47351a868266e54ccc6ba98d868eb6967f9c2e303281f8faed1c0087480430d48d65f06001a11b4c3556b3ab4cb8b459615afda7ad53f8a6d6e82aa78532a1e4f21b472eceb99eaa2fb1585c7dfe30246425c32ff2f152263c12dab3cff2dbbd4fb899c729bc92d6b4012d0674c53cce81d27a9c855936162ec5479882cbb0c1c1ddcbd30fab66c85047325cab4a9cc287f2a5298b2e4d80c45303ab828c1d187e44118aa0f1c3f9e6b1a1422f43d9bebe468fbad64ab5f6d2b1c0c81f496df708dddc6d01f5383a21704cfb2ecd27419d6d522d82fa17f815c0abc6b33fd7825d1ef0e430b7cbca4cca03b539fd1e89f3820565e4de5618ecd474a061dfaa8679b264b467d8d1f3235b77b974c707be518964393b58edae5235de8d087048867a68e9a51bd560f4c4cb556b339fe6afdcbac895e674937665a47ccfe73a7896208618c36417b0027f2a5c67a49408964229720dc4015519e8a3ba75e58ee91fbc919da5e4662852b274c5a22bfbac02648e2117d2be31a76be84eb20a3cb07aff076a2502a7012dd02a39361b8aa76d4ce0a04232fde0969c373f95567dcdc28825a8c5e5314d4c4963ba9421ac09fdb14a6449a6c3d513ff9107f2889276b7dd68d6469d1eb7fc9763761c85fa7c65d7a66d38298246890fa4cf02c25880a2c6be5bde0b5b1d6878f768981b0ba8a82f399db7f7eff92060dae115adf0d414e8194f871127928962c001be77c24a48736cafdf9d73dd9e4f5057987ed030cc55d6e31c4524c8efbb47e1a081b8756d760965a3b8eebd266c1ee7ee0eeec8898d91152ee505aaf3e068d44a182bc7d6f1c147c17eaaae59ab178eff8645bf68366af642c1d79962000e8f05654f7fbf26047826b325676181ee510c0dfa7f84268b9d25b2c9e25f8a9a71560dee57df638a7571249550f981fc3fc2791464dd443bb310480b3e9b2aa63171c7debe5156472fc07ba3a1d6edce2c21242adb7cb79a94b2d09210bec3f1f657c28352c3fa0141219cf2921e1ae4b7ae8da5dd7d2298f5644c8ddfd7347ab2d294766469134e63a0b26d3f1ae4ebf03e866f605c1cf26f2bd63fb79b1346926c3b82382d78be8272e162cd20c39b228d38b52b41fa7880661ca62d3953e08656489d5926a25d849e7b7549c00ece7c9f0c58d2ffb4eeee05e4d2c8bf6f9ce95d9bac58354aed590e4612095984a5e80291c49e09c65d83b7b0e5cc7864104deee67d00a0a23e36e75aad2f3f2b5ebfafd198844827714b3a129d1c123f8fbf5e7ec78a64ab78c87fbd50637e2181c6ed3a510143b4e8d846903d5e546481e49aea819e9428f5319d11d4084dbc1dce3752a8eb99ec7cbe8305ccec3190fd1e0dd35b5f9f52d18ec2093bb8e3f154339cb8d718e20605a66efa62051b59eae76ec86110e24d749d8a5a560901570d2f437bb06b991a2a279e34e885bfa24f94ce4de719379757d3793a51c592a8a05dece318c364a3177b6569df02b3428d1baebb02eb73cdcb15436c5a244182497ea1b9483fe82c6ee71a31c00420105d35b0bb9b3421502a6a4ae4e76934194b3c5b306311f784e52639e88470c8b1532db88dc66f1a58ea6fdd9d4aed9109efd08e3a91054e80921317926cdd9dec1e174df3b2cb9131e389ffdb8ef30f7b6af70de91e82f5f7bb38e4f4e442b7fbed0c3414333656972e0be751177b17f649e119a80b0b8fedf78362de545e3f42652e9c497425b83a1f2d88b37133c1399701eeb75cd6bcc7f00fcd2c268a3cf01418ad6dfd559ad3e1f7ca89b9b05d8562e9cc45c447845b14e6809bf3bcc778077bc5ec2ae3a14c6002e902150872554910f85054949c983d8bff10bf51eb18307bff67cac297f7531d4164a107e78083d1dbf9fad6fd04e7ca7f84e4db30d7b1a85aa0221da94f7f6df47bf71632699ec831394925427864d66dc1344f15d1ffff5f3826f75a008f9157af29f7866b53731681a18a3d090de5b046959be0e1d50353c3191a077d85ebb9eb4c5d65f05a6333bc92f2fe7a90bae4fde2cfb009e6859e6cd915734a08e438e742ef1d446e4bb07cc3c6068e23b24f59eb34ae4c6ef0b15d813cafc8593fb9e83d104a3c1d67d95c131a9a7c04656aa69bf6e305e940e548b2fdddfce8ddbfe7198792ca13cdd2d0ebf02830e57c3ab3ffa76b48c6506a4ba3a2aabe31eca14290f87f53327dbf87de83eb6316455b68cebef970fb2664ba7f4cc788dbd4a6b029e7fa48b01259eb4e990ee5753a7e4911b8338e236b3dd8f0bbca3dd4252ebb8d40069c63d2e258936f87633d4d4d50887059154c6691485008ab1f67219c7db3fc24c7f8954b51fd21503b7231987ec53a17dc1e7629cc6b281b1e0e21c986f548fdec50c67e0b5c218309393a01584c85ad3b4735812f63094672b49808e7c3b3f938cf8312d2ea143b7960311f67295892808241a1a66beafe9f97d2480a43fedb77500d41ed2a09042aebdf9f1f320db72883cdbea4adf893860feae0235ade2a3c7f87fc18904ae16ffcb194fa5557ed631fe46a3a2f43de1fc717f31d887a404eab2ac03759346390511a370e58fd1c301a54b49f5987b8f6237a48b4164014dc644f49ad8f0dce414dd7b8351709e40bf175d1fc10ee4a100276b3151356327215f870e7807f5dd4cb3354fee1288e7a63d9eade83b5ddc8536c36aa538236d28e144032cc55dff057fdb93ede0835f6cdc06c22bf334de3fd9a28f8606ab6633cb9bc22ae37f427ae1423cf49aeb12a1438b1d3b7474dd5836c4ea1465333ae178cf444215a29ae36d0abb4d87c8b60d4451a82df61c0eed9095f9a297bd41e24de8b20aff6726c956795c1f7ce4a2885908f07a9affc9cd50997c5f9a7141192d2912bb30b14258f994379e93cebbed5c3cd96befd5a1a49a530713963b938007ed8185e7829e942d307a2cd26d58e31d4a252e55636c8a70496df9020c02017d6167db872d2a92129ac99373a0a4870b75355729492331a6e8474746a25a00d35464d99623c880841b5cbe1c62dd02d349ea266981d7dced3cf42c2d12d6180266f0310ecb5f8dca235ae2929e2ebc3edee4b4ab0d9c49a9248158720d18dd6b64f6e879d29a745e30f584d83d0b011431b8c44990973e56593996b10ff2dc444c2be44aa301346c96ae7676df89c25a9a6c08e4323ac19f755763fbff68c134b22cc3dc8012c3e287ab4fe6d2bca5b7e3a72e60a66b420c79c1e3ebe6a24f180fb4dd63870bf46b0ddea58d17c54564bd3399649974223fc5498ea22187e0d7d85b7842017544113af7986c9375f81547df1aa083e8c101dc9c0708a652b2fb0cd5df87bcd76634a1a31917207e5fd5f4fc044acbc2d4898f9caf3b0764247cd9b695df6a54c176f0690fc56b8607f40ce624376e4dad0dada7f83559d133122a11d1e9e1727e059b87ba59657c2796183dfd8df41d8709c19f13744a00d0e969a1ee2cd6023cded00c47b412d0e2c200195f031b67c5e3a8186117ca2db3e5a5bec14d0a714ad8d3a0bcd164fac3c1f4aa0d6d40b608fc3ae3466a4618794e4d54101dec4edca5a4ae48bd7fb4e9830eb96fb6864c56616f47ce6995218cb2a781a4166e71444a7c108aa871272b52b9d649a30054db497f0215f7ea916427be7bc67260e826d71bfa49d4eee3a8717682e0b976e32c7a16c50155e8cf317154e62c3936e7b26c9fbf2eed97efa68a803d93ed1068159333c2f7a1cb6f8952b8a7444d88cfcf20ebeab1657ff318023cf25656f4e7ba766f6a76506968ae95ab444f3ffa9c7f7ae15baf53c4ccc039a36eb2cee7402bbb316607612e85755e595161fb8c61e9903bbe90cf3ba9a3af7fea2eef18471f7d069f139826628e9187b43a65ca1e2f6c2e47e87d4c74031d0f4bb9d26f74111c8c3dfa763c5fa32ac3dcac2598484f8a561a270dfdd94870b25459d454a76792c5a3bbeb97405137afeff8ae967984a0f49618915afe324b0c4371a8a16b474e12253edb66db85b780953f9fe626b3943eea4ec5f8a2d7f090fb64a41dc2283cc56c8d3cab8ba2027c0195c3ef2833fbd90831fe19eb5bbdc7bfff4ceffb7ebab4428f2af540c6fd1b9b08da66204d404139bf1061c79506ef15605d356c6ebf5cd0b0806cf710dd67a54e56cb591ab1e1a7f4751a868acc12f177e1d8313226d67fcf406fcac352a0279407f4aeb2418081098ac1bc27e5adbf05749c08658fba769cad521614981ae47113578f9f6152a733ab31fc20f03c793baf20cc031d602aeb5da6eb713b703633ef2444e829c81643b6f67241d2eef9444a768bec16d5dcd6d54fdc83dd55da2b3b15be3d19083ad15af6a7ee42c3370168313b0783b9ea05f916980229a49c1309a80395abe73d5a04eb5befd8e0b2e5742188cf124081767c477eedd9becb42a42fd4f9f3d8179099fd2538f6b6611aaa514479f8cdc32048edf1898e9c965ccd0fbb46902ca74f197dae9cd7f41984d1493b9eba66c09068328f05ef25613b83f5321f4f72f566d9affefe21cca9c950ae98301bc91c9ba3d438d276b441d1e74c268d5628bdc869d2a3564c5ea93a2a13a76a628dd279b4fc717cbed75d13284d0585e4d5838134fb5c6071324a37b540ba7fd95e9d5cfb3cb481cf39d5a0b635a409ac4acaad8d790fef64374478b07cbe1fca36d0a1a3fb32b823336842608a8a698bd3cd7f2f0700b88532ad4fd2546497754649d84cbd71529fece517e1500d470025b5878c4ed91cc98ffdf41670603023b431667c3072aa2bf36b34505abcf63064510c0cf5349f08b5ce53efd5f1f6acad51894dd66590ea10ba0a9625bb2bef1735f585f216ca46820d162bbde4a7b18b26d3c9e0fc9efab0322d9a8878158c9d27f67b418058f47bcc86d154841a963bfdbb00eb0801abad9e20db8df9f31b573974fc10a8081c69d2999f6c616c9092bf43174fde25537e7d3a0ffafadf11eb2bba87a9acc17d1a0138861a441994a8eda2e378d122e128ec3339536e1a2a34009a73d19983cd538c7e83355d121c5f71846aeddf9fb69830e1a63447092e4feed490a5612f4d338f69b8370174b0194cebcca8a8ffc491fe52e8fb3f4bb3b8bd590a150987e9c2c6d706f5715921d336d7532941bf9057f474876e748e351ca53bd42cb9a710e165349f56fc9d4301c1718b339ca8c77428e1cacfeac7d145620a1e25f66dc0a76a792a4350c4b62d93ee1621c86a32b2a78095139b27bfbe35d603b99c7349b03833b06681a6510257dae11391e59a902dc1ae21fb31f5ae567f2873ec406ef2587b660e52
+diff --git a/tests/instances/precompiles/src/lib.rs b/tests/instances/precompiles/src/lib.rs
+index bb1c99401abcf439408134322714f2acc2565ba8..060a77a23eb765717d49b963595c486060b383c6 100644
+--- a/tests/instances/precompiles/src/lib.rs
++++ b/tests/instances/precompiles/src/lib.rs
+@@ -239,32 +239,32 @@ fn slh_dsa_sha2_128_24_ipd_counter0_input() -> Vec<u8> {
+     )
+ }
+ 
+-fn assert_slh_dsa_sha2_128_24_routes(input: &[u8], expected: &[u8]) {
+-    // SYSCOIN: REVM does not know the Syscoin-only 0x101 hook. The OS run
++fn assert_slh_routes(address: &str, input: &[u8], expected: &[u8]) {
++    // SYSCOIN: REVM does not know the Syscoin-only SLH hook. The OS run
+     // still executes both a direct call and a call through the forwarder.
+-    let output = run_precompile_inner(SLH_DSA_SHA2_128_24_PRECOMPILE, None, input, true);
++    let output = run_precompile_inner(address, None, input, true);
+     let mut results = output.tx_results.into_iter();
+     let direct = results
+         .next()
+-        .expect("direct 0x101 transaction is present")
+-        .expect("direct 0x101 call succeeds");
++        .expect("direct SLH transaction is present")
++        .expect("direct SLH call succeeds");
+     let forwarded = results
+         .next()
+-        .expect("forwarded 0x101 transaction is present")
+-        .expect("forwarded 0x101 call succeeds");
++        .expect("forwarded SLH transaction is present")
++        .expect("forwarded SLH call succeeds");
+     assert!(results.next().is_none());
+-    assert_eq!(direct.as_returned_bytes(), expected, "direct 0x101 output");
++    assert_eq!(direct.as_returned_bytes(), expected, "direct SLH output");
+ 
+     // `call_and_store` ABI-encodes `(success, return_data, return_data_hash)`.
+     // Validate the complete envelope rather than merely searching for the
+-    // expected word, so the forwarded path proves a successful 0x101 call.
++    // expected word, so the forwarded path proves a successful SLH call.
+     let returned = forwarded.as_returned_bytes();
+-    assert_eq!(returned.len(), 160, "forwarded 0x101 ABI length");
++    assert_eq!(returned.len(), 160, "forwarded SLH ABI length");
+     assert_eq!(U256::from_be_slice(&returned[0..32]), U256::ONE);
+     assert_eq!(U256::from_be_slice(&returned[32..64]), U256::from(96));
+     assert_eq!(&returned[64..96], keccak256(expected).as_slice());
+     assert_eq!(U256::from_be_slice(&returned[96..128]), U256::from(32));
+-    assert_eq!(&returned[128..160], expected, "forwarded 0x101 output");
++    assert_eq!(&returned[128..160], expected, "forwarded SLH output");
+ }
+ 
+ #[test]
+@@ -273,15 +273,38 @@ fn test_syscoin_slh_dsa_sha2_128_24_precompile_conformance_routing() {
+     expected[31] = 1;
+     // SYSCOIN: retain the existing repository test signature and require the exact
+     // reproducible IPD counter-0 vector on both direct and forwarded routes.
+-    assert_slh_dsa_sha2_128_24_routes(&slh_dsa_sha2_128_24_existing_test_vector_input(), &expected);
+-    assert_slh_dsa_sha2_128_24_routes(&slh_dsa_sha2_128_24_ipd_counter0_input(), &expected);
++    assert_slh_routes(
++        SLH_DSA_SHA2_128_24_PRECOMPILE,
++        &slh_dsa_sha2_128_24_existing_test_vector_input(),
++        &expected,
++    );
++    assert_slh_routes(
++        SLH_DSA_SHA2_128_24_PRECOMPILE,
++        &slh_dsa_sha2_128_24_ipd_counter0_input(),
++        &expected,
++    );
++}
++
++#[test]
++fn test_syscoin_slh_dsa_shake_128_24_profile_routing() {
++    const SHAKE: &str = "0000000000000000000000000000000000000102";
++    // PyCryptodome signed the same message under each SP 800-230 IPD profile.
++    // Independent slhdsa-c verification used revision 174c02e4.
++    let shake_input = hex::decode(include_str!("../fixtures/slh-shake-m0.hex").trim()).unwrap();
++    let sha2_input = hex::decode(include_str!("../fixtures/slh-sha2-m0.hex").trim()).unwrap();
++    let mut yes = [0; 32];
++    yes[31] = 1;
++    assert_slh_routes(SHAKE, &shake_input, &yes);
++    assert_slh_routes(SHAKE, &sha2_input, &[0; 32]);
++    assert_slh_routes(SLH_DSA_SHA2_128_24_PRECOMPILE, &shake_input, &[0; 32]);
++    assert_slh_routes(SLH_DSA_SHA2_128_24_PRECOMPILE, &sha2_input, &yes);
+ }
+ 
+ #[test]
+ fn test_syscoin_slh_dsa_sha2_128_24_precompile_malformed_input() {
+     // SYSCOIN: malformed ABI input is a canonical false result, not a panic
+     // or revert, and both address-routing paths must agree.
+-    assert_slh_dsa_sha2_128_24_routes(&[0x42; 3], &[0u8; 32]);
++    assert_slh_routes(SLH_DSA_SHA2_128_24_PRECOMPILE, &[0x42; 3], &[0u8; 32]);
+ }
+ 
+ #[test]
+@@ -310,7 +333,11 @@ fn bench_syscoin_slh_dsa_sha2_128_24_verify() {
+     cycle_marker::log_marker("Params: sp800_230_ipd_counter0:1");
+     let mut expected = [0u8; 32];
+     expected[31] = 1;
+-    assert_slh_dsa_sha2_128_24_routes(&slh_dsa_sha2_128_24_ipd_counter0_input(), &expected);
++    assert_slh_routes(
++        SLH_DSA_SHA2_128_24_PRECOMPILE,
++        &slh_dsa_sha2_128_24_ipd_counter0_input(),
++        &expected,
++    );
+ }
+ 
+ struct Test {
+diff --git a/zk_ee/src/system/base_system_functions.rs b/zk_ee/src/system/base_system_functions.rs
+index 6b82f448661c0040726707d110801d8dbff1659b..cd785e1d2bfd8fbe0d11dfd4b8ccb30fd6a2097f 100644
+--- a/zk_ee/src/system/base_system_functions.rs
++++ b/zk_ee/src/system/base_system_functions.rs
+@@ -16,6 +16,7 @@ define_subsystem!(Secp256r1AddProjective);
+ define_subsystem!(Secp256r1MulProjective);
+ define_subsystem!(P256Verify);
+ define_subsystem!(SlhDsaSha212824Verify); // SYSCOIN: typed boundary for precompile 0x101
++define_subsystem!(SlhDsaShake12824Verify);
+ 
+ define_subsystem!(Bn254Add,
+                   interface Bn254AddInterfaceError
+@@ -194,6 +195,7 @@ pub trait SystemFunctions<R: Resources> {
+     type P256Verify: SystemFunction<R, P256VerifyErrors>;
+     // SYSCOIN: typed system-function seam for the fixed SLH-DSA precompile.
+     type SlhDsaSha212824Verify: SystemFunction<R, SlhDsaSha212824VerifyErrors>;
++    type SlhDsaShake12824Verify: SystemFunction<R, SlhDsaShake12824VerifyErrors>;
+     type Bn254Add: SystemFunction<R, Bn254AddErrors>;
+     type Bn254Mul: SystemFunction<R, Bn254MulErrors>;
+     type Bn254PairingCheck: SystemFunction<R, Bn254PairingCheckErrors>;
+diff --git a/zksync_os/Cargo.lock b/zksync_os/Cargo.lock
+index 8e4e69b6b3a777ca508fb088b9fb0aef93329c6c..dd945c4f9f40864eaf3e2505564f2706f0b41824 100644
+--- a/zksync_os/Cargo.lock
++++ b/zksync_os/Cargo.lock
+@@ -520,10 +520,12 @@ dependencies = [
+  "airbender-crypto",
+  "arrayvec",
+  "cc-traits",
++ "common_constants",
+  "const-hex",
+  "cycle_marker",
+  "either",
+  "evm_interpreter",
++ "keccak 0.1.6",
+  "modexp",
+  "paste",
+  "ruint",
