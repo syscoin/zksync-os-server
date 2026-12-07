@@ -260,6 +260,7 @@ pub(super) async fn pick_snark_job(
                         );
                         None
                     }
+                    FriProof::DirectGkrReceipt { .. } => None,
                     FriProof::AlreadySubmittedToL1 => {
                         tracing::warn!(
                             "SNARK pick returned already submitted to L1 FRI at batch {} (range {}-{})",
@@ -370,13 +371,13 @@ pub(super) async fn peek_snark_job(
     for batch_number in from_batch_number..=to_batch_number {
         match state.proof_storage.get_batch_with_proof(batch_number).await {
             Ok(Some(env)) => {
-                vk_hash = env
-                    .batch
-                    .verification_key_hash()
-                    .expect("VK must exist")
-                    .to_string();
                 match env.data {
                     FriProof::Real(real) => {
+                        vk_hash = env
+                            .batch
+                            .verification_key_hash()
+                            .expect("VK must exist")
+                            .to_string();
                         fri_proofs.push(general_purpose::STANDARD.encode(real.proof()))
                     }
                     FriProof::Fake => {
@@ -390,6 +391,10 @@ pub(super) async fn peek_snark_job(
                             StatusCode::BAD_REQUEST,
                             format!("FRI proof for batch {batch_number} is fake"),
                         )
+                            .into_response();
+                    }
+                    FriProof::DirectGkrReceipt { .. } => {
+                        return (StatusCode::BAD_REQUEST, "batch uses direct GKR receipts")
                             .into_response();
                     }
                     FriProof::AlreadySubmittedToL1 => {

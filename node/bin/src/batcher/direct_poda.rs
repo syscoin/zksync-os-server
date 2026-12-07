@@ -22,7 +22,7 @@ pub(super) fn seal(
     sl_chain_id: u64,
     read_state: &impl ReadStateHistory,
     tree: MerkleTree<RocksDBWrapper>,
-) -> anyhow::Result<(PendingBatchInfo, SyscoinPodaBlobs)> {
+) -> anyhow::Result<(PendingBatchInfo, SyscoinPodaBlobs, B256, Vec<u32>)> {
     let first = blocks.first().context("empty direct batch")?;
     let last = blocks.last().context("empty direct batch")?;
     let native_blocks = blocks
@@ -42,14 +42,15 @@ pub(super) fn seal(
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let run = generate_syscoin_poda_batch_run(&native_blocks, read_state, tree)?;
-    run.seal_syscoin_poda_batch(
+    let (batch, blobs) = run.seal_syscoin_poda_batch(
         previous,
         batch_number,
         first.output.header.number..=last.output.header.number,
         &first.record.protocol_version,
         chain_id,
         sl_chain_id,
-    )
+    )?;
+    Ok((batch, blobs, run.batch_public_input_hash, run.prover_input))
 }
 
 fn core_hash(value: &str) -> anyhow::Result<B256> {
@@ -408,6 +409,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
         let journal = tempfile::tempdir().unwrap();
         let mut config = DirectPodaRehearsalConfig {
+            gkr_worker: None,
             rpc_url,
             rpc_user: "test".into(),
             rpc_password: "test".into(),
