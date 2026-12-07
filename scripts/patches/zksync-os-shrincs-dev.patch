@@ -2113,7 +2113,7 @@ index c53469f..b92d58a 100644
 +}
 diff --git a/scripts/development/build-private-payment-guest.py b/scripts/development/build-private-payment-guest.py
 new file mode 100644
-index 0000000..5446341
+index 0000000..b47b29f
 --- /dev/null
 +++ b/scripts/development/build-private-payment-guest.py
 @@ -0,0 +1,65 @@
@@ -2125,6 +2125,8 @@ index 0000000..5446341
 +from pathlib import Path
 +import shutil
 +import subprocess
++
++from guest_source import guest_source
 +
 +repo = Path(__file__).resolve().parents[2]
 +parser = argparse.ArgumentParser(description=__doc__)
@@ -2143,26 +2145,24 @@ index 0000000..5446341
 +    return subprocess.check_output(args, cwd=repo, text=True).strip()
 +
 +
-+if output(["git", "diff", "--name-only"]) or output(["git", "ls-files", "--others", "--exclude-standard"]):
-+    raise SystemExit("stage or remove unrecorded source changes before building the guest")
-+tree = output(["git", "write-tree"])
 +sysroot = Path(output(["rustc", toolchain, "--print", "sysroot"])).resolve()
 +cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve()
 +# Keep path-specific arguments out of Cargo's crate disambiguators. Cargo
 +# hashes RUSTFLAGS when deriving local crate identities, before rustc remaps
 +# paths. Inject just the remapping options at the compiler boundary instead.
-+wrapper = repo / "scripts/development/remap-guest-rustc.py"
-+# Cargo does not invalidate artifacts when a RUSTC_WRAPPER changes in place.
-+# Separate these outputs from ordinary (unmapped) builds and older wrappers.
-+recipe = sha256(wrapper.read_bytes() + Path(__file__).read_bytes()).hexdigest()[:16]
-+target = target / ("private-guest-" + recipe)
-+env = {**os.environ, "CARGO_TARGET_DIR": str(target), "RUSTC_WRAPPER": str(wrapper),
-+       "SHRINCS_SOURCE_PATHS": json.dumps([str(repo), str(cargo_home), str(sysroot), str(target)])}
-+subprocess.run(
-+    ["cargo", toolchain, "build", "--release", "--locked", "--offline", "--features",
-+     f"proving,for_tests,{feature}", "--bin", program],
-+    cwd=repo / "zksync_os", env=env, check=True,
-+)
++with guest_source(repo) as (tree, snapshot):
++    wrapper = snapshot / "scripts/development/remap-guest-rustc.py"
++    # Cargo does not invalidate artifacts when a RUSTC_WRAPPER changes in place.
++    # Separate these outputs from ordinary (unmapped) builds and older wrappers.
++    recipe = sha256(wrapper.read_bytes() + (snapshot / "scripts/development/build-private-payment-guest.py").read_bytes()).hexdigest()[:16]
++    target = target / f"private-guest-{recipe}-{tree}"
++    env = {**os.environ, "CARGO_TARGET_DIR": str(target), "RUSTC_WRAPPER": str(wrapper),
++           "SHRINCS_SOURCE_PATHS": json.dumps([str(snapshot), str(cargo_home), str(sysroot), str(target)])}
++    subprocess.run(
++        ["cargo", toolchain, "build", "--release", "--locked", "--offline", "--features",
++         f"proving,for_tests,{feature}", "--bin", program],
++        cwd=snapshot / "zksync_os", env=env, check=True,
++    )
 +destination.mkdir(parents=True, exist_ok=True)
 +elf = destination / "app.elf"
 +shutil.copyfile(target / triple / "release" / program, elf)
@@ -2178,16 +2178,63 @@ index 0000000..5446341
 +    manifest.extend([f"[{kind}]", f'path = "{name}"', f'sha256 = "{digest}"'])
 +branch = output(["git", "branch", "--show-current"])
 +revision = output(["git", "rev-parse", "HEAD"])
-+dirty = bool(output(["git", "status", "--porcelain"]))
++dirty = tree != output(["git", "rev-parse", revision + "^{tree}"])
 +manifest.extend(["[build]", 'profile = "release"', "git_branch = " + json.dumps(branch),
 +                 f'git_commit = "{revision}"', f'source_tree = "{tree}"', f'is_dirty = {str(dirty).lower()}'])
 +(destination / "manifest.toml").write_text("\n".join(manifest) + "\n")
+diff --git a/scripts/development/guest_source.py b/scripts/development/guest_source.py
+new file mode 100644
+index 0000000..3c19b66
+--- /dev/null
++++ b/scripts/development/guest_source.py
+@@ -0,0 +1,41 @@
++"""Materialize the tracked guest build inputs from immutable Git objects."""
++from contextlib import contextmanager
++from pathlib import Path
++import subprocess
++import tempfile
++
++
++@contextmanager
++def guest_source(repo):
++    def git(*args):
++        return subprocess.check_output(["git", *args], cwd=repo)
++
++    if git("diff", "--name-only", "-z"):
++        raise ValueError("stage tracked changes before building the guest")
++    tree = git("write-tree").decode().strip()
++    with tempfile.TemporaryDirectory(prefix="private-payment-source-") as temp:
++        root = Path(temp).resolve()
++        entries = git("ls-tree", "-rz", tree).split(b"\0")
++        with subprocess.Popen(["git", "cat-file", "--batch"], cwd=repo,
++                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
++            for entry in filter(None, entries):
++                meta, name = entry.split(b"\t", 1)
++                mode, kind, oid = meta.split()
++                if kind != b"blob" or mode not in (b"100644", b"100755"):
++                    raise ValueError(f"unsupported source entry {name!r}")
++                process.stdin.write(oid + b"\n")
++                process.stdin.flush()
++                got, kind, size = process.stdout.readline().split()
++                if got != oid or kind != b"blob":
++                    raise ValueError(f"unexpected source object {oid!r}")
++                data = process.stdout.read(int(size))
++                if len(data) != int(size) or process.stdout.read(1) != b"\n":
++                    raise ValueError("truncated Git object")
++                path = root / name.decode()
++                path.parent.mkdir(parents=True, exist_ok=True)
++                path.write_bytes(data)
++                path.chmod(0o755 if mode == b"100755" else 0o644)
++            process.stdin.close()
++            if process.wait():
++                raise RuntimeError("git cat-file failed")
++        yield tree, root
 diff --git a/scripts/development/private-payment-node.py b/scripts/development/private-payment-node.py
 new file mode 100644
-index 0000000..be1c6df
+index 0000000..54d858c
 --- /dev/null
 +++ b/scripts/development/private-payment-node.py
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,331 @@
 +#!/usr/bin/env python3
 +"""Serve one private 31337 payment ledger on numeric loopback (Python 3.11+, POSIX).
 +
@@ -2215,6 +2262,8 @@ index 0000000..be1c6df
 +import shutil
 +import sqlite3
 +import subprocess
++import socket
++import threading
 +import tempfile
 +import urllib.parse
 +
@@ -2223,12 +2272,28 @@ index 0000000..be1c6df
 +
 +
 +class Invalid(ValueError):
-+    pass
++    code = -32000
 +
 +
-+def require(condition, reason):
++class BadParams(Invalid):
++    code = -32602
++
++
++class BadEnvelope(Invalid):
++    code = -32600
++
++
++class BadJSON(Invalid):
++    code = -32700
++
++
++class UnknownMethod(Invalid):
++    code = -32601
++
++
++def require(condition, reason, error=Invalid):
 +    if not condition:
-+        raise Invalid(reason)
++        raise error(reason)
 +
 +
 +def canonical(value):
@@ -2247,16 +2312,16 @@ index 0000000..be1c6df
 +    try:
 +        return json.loads(data, object_pairs_hook=pairs, parse_constant=constant)
 +    except (ValueError, UnicodeError, RecursionError) as err:
-+        raise Invalid("invalid JSON") from err
++        raise BadJSON("invalid JSON") from err
 +
 +
-+def exact(value, keys):
-+    require(isinstance(value, dict) and value.keys() == set(keys), "unexpected fields")
++def exact(value, keys, error=BadParams):
++    require(isinstance(value, dict) and value.keys() == set(keys), "unexpected fields", error)
 +
 +
 +def hexstr(value, size):
 +    require(isinstance(value, str) and len(value) == 2 + 2 * size and
-+            re.fullmatch(r"0x[0-9a-f]+", value), "expected canonical lowercase hex")
++            re.fullmatch(r"0x[0-9a-f]+", value), "expected canonical lowercase hex", BadParams)
 +    return value
 +
 +
@@ -2314,7 +2379,7 @@ index 0000000..be1c6df
 +        db.execute("PRAGMA synchronous=FULL")
 +        db.execute("PRAGMA fullfsync=ON")
 +        db.execute("PRAGMA journal_mode=DELETE")
-+        require(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "damaged private ledger database")
++        require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "damaged private ledger database")
 +        db.execute("CREATE TABLE IF NOT EXISTS chain (id INTEGER PRIMARY KEY CHECK(id=1), genesis TEXT NOT NULL, height INTEGER NOT NULL, root TEXT NOT NULL)")
 +        db.execute("CREATE TABLE IF NOT EXISTS blocks (height INTEGER PRIMARY KEY, txid TEXT NOT NULL UNIQUE, raw TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL)")
 +        row = db.execute("SELECT genesis,height,root FROM chain WHERE id=1").fetchone()
@@ -2337,7 +2402,7 @@ index 0000000..be1c6df
 +    @staticmethod
 +    def check_raw(raw):
 +        require(isinstance(raw, str) and 4 <= len(raw) <= 16386 and len(raw) % 2 == 0 and
-+                re.fullmatch("0x06[0-9a-f]*", raw), "invalid native payment frame")
++                re.fullmatch("0x06[0-9a-f]*", raw), "invalid native payment frame", BadParams)
 +
 +    def execute(self, raw):
 +        response = self.native.call(op="submit", parent=self.root, raw=raw)
@@ -2357,7 +2422,7 @@ index 0000000..be1c6df
 +            exact(params, ("transaction_id",))
 +            row = self.db.execute("SELECT receipt FROM blocks WHERE txid=?", (hexstr(params["transaction_id"], 32),)).fetchone()
 +            return parse(row[0]) if row else None
-+        require(method == "zks_sendPrivatePayment", "unknown method")
++        require(method == "zks_sendPrivatePayment", "unknown method", UnknownMethod)
 +        exact(params, ("parent", "raw"))
 +        raw, parent = params["raw"], hexstr(params["parent"], 32)
 +        self.check_raw(raw)
@@ -2379,9 +2444,23 @@ index 0000000..be1c6df
 +        super().setup()
 +        self.connection.settimeout(4)
 +        self.nonce = None
++        # Socket timeouts apply to individual reads. Bound the whole exchange so
++        # a partial request cannot monopolize this serialized ledger.
++        self.deadline = threading.Timer(4, self.expire)
++        self.deadline.daemon = True
++        self.deadline.start()
++
++    def expire(self):
++        with contextlib.suppress(OSError):
++            self.connection.shutdown(socket.SHUT_RDWR)
++
++    def finish(self):
++        self.deadline.cancel()
++        super().finish()
 +
 +    def allowed(self):
-+        return (self.path == "/" and self.headers.get_all("Host") == [self.server.authority] and
++        return (self.path == "/" and len(self.headers.get_all("Host") or []) == 1 and
++                self.headers["Host"] in self.server.authorities and
 +                ("Origin" not in self.headers or self.headers.get_all("Origin") == [self.server.origin]))
 +
 +    def mac(self, direction, nonce, data):
@@ -2426,12 +2505,13 @@ index 0000000..be1c6df
 +        request_id = None
 +        try:
 +            q = parse(data)
-+            exact(q, ("jsonrpc", "id", "method", "params"))
-+            require(q["jsonrpc"] == "2.0" and type(q["id"]) in (str, int), "invalid RPC envelope")
++            exact(q, ("jsonrpc", "id", "method", "params"), BadEnvelope)
++            require(q["jsonrpc"] == "2.0" and type(q["id"]) in (str, int) and isinstance(q["method"], str),
++                    "invalid RPC envelope", BadEnvelope)
 +            request_id = q["id"]
 +            response = {"result": self.server.node.request(q["method"], q["params"])}
-+        except (Invalid, json.JSONDecodeError, UnicodeError, RecursionError) as err:
-+            response = {"error": {"code": -32000, "message": str(err)}}
++        except Invalid as err:
++            response = {"error": {"code": err.code, "message": str(err)}}
 +        except Exception as err:
 +            # Native execution precedes disk commit. Restart and replay if that
 +            # commit fails so no client can observe uncommitted in-memory state.
@@ -2462,17 +2542,22 @@ index 0000000..be1c6df
 +    auth = bytes.fromhex(encoded.decode())
 +    genesis = profile(args)
 +    args.datadir.mkdir(mode=0o700, parents=True, exist_ok=True)
-+    with (args.datadir / "writer.lock").open("a") as lock, tempfile.TemporaryDirectory() as tmp:
++    with (args.datadir / "writer.lock").open("a") as lock, contextlib.ExitStack() as resources:
 +        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-+        executable = Path(tmp) / "payment-ledger"
-+        shutil.copyfile(args.native, executable)
-+        require(digest(executable) == genesis["native_sha256"], "native digest mismatch")
-+        executable.chmod(0o700)
-+        with contextlib.closing(sqlite3.connect(args.datadir / "chain.sqlite")) as db, contextlib.closing(Native(executable)) as native:
++        with tempfile.TemporaryDirectory() as tmp:
++            executable = Path(tmp) / "payment-ledger"
++            shutil.copyfile(args.native, executable)
++            require(digest(executable) == genesis["native_sha256"], "native digest mismatch")
++            executable.chmod(0o700)
++            native = resources.enter_context(contextlib.closing(Native(executable)))
++        with contextlib.closing(sqlite3.connect(args.datadir / "chain.sqlite")) as db:
 +            node = Node(db, native, genesis)
 +            with http.server.HTTPServer(("127.0.0.1", args.port), Handler) as server:
 +                server.node, server.origin, server.fatal, server.key = node, args.allow_origin, None, auth
 +                server.authority = "127.0.0.1:" + str(server.server_port)
++                server.authorities = {server.authority}
++                if server.server_port == 80:
++                    server.authorities.add("127.0.0.1")
 +                print(canonical({"url": "http://" + server.authority + "/", **node.identity}), flush=True)
 +                while server.fatal is None:
 +                    server.handle_request()
@@ -2483,10 +2568,10 @@ index 0000000..be1c6df
 +    main()
 diff --git a/scripts/development/remap-guest-rustc.py b/scripts/development/remap-guest-rustc.py
 new file mode 100755
-index 0000000..1466fdd
+index 0000000..2a949c7
 --- /dev/null
 +++ b/scripts/development/remap-guest-rustc.py
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,25 @@
 +#!/usr/bin/env python3
 +"""Compiler wrapper for a reproducible development RV32 guest."""
 +from hashlib import sha256
@@ -2499,22 +2584,62 @@ index 0000000..1466fdd
 +sources = json.loads(os.environ["SHRINCS_SOURCE_PATHS"])
 +destinations = ["/src/os", "/src/cargo", "/src/rust", "/build"]
 +flags = [f"--remap-path-prefix={src}={dst}" for src, dst in zip(sources, destinations)]
-+# Standalone workspace path dependencies otherwise incorporate their absolute
-+# source identity into symbol disambiguators before rustc remaps debug paths.
++# Cargo's default crate disambiguators vary with checkout paths and build
++# host, including for alloc and registry crates. Stabilize only guest targets.
++# The pinned guest lock uniquely identifies every external crate by name and version.
 +manifest = Path(os.environ.get("CARGO_MANIFEST_DIR", "/"))
-+if manifest.is_relative_to(sources[0]) and "--crate-name" in args:
-+    identity = [manifest.relative_to(sources[0]).as_posix(), os.environ["CARGO_PKG_VERSION"]]
++if "--crate-name" in args and "--target" in args and os.environ.get("CARGO_PKG_NAME"):
++    location = (manifest.relative_to(sources[0]).as_posix() if manifest.is_relative_to(sources[0])
++                else os.environ["CARGO_PKG_NAME"])
++    identity = [location, os.environ["CARGO_PKG_VERSION"]]
 +    for option in ("--crate-name", "--crate-type", "--target", "--cfg"):
 +        identity.extend(sorted(args[i + 1] for i, arg in enumerate(args) if arg == option))
 +    digest = sha256(json.dumps(identity).encode()).hexdigest()[:16]
 +    args = [f"metadata={digest}" if arg.startswith("metadata=") else arg for arg in args]
 +os.execv(compiler, [compiler, *args, *flags])
+diff --git a/scripts/development/test-guest-source.py b/scripts/development/test-guest-source.py
+new file mode 100644
+index 0000000..9f3475a
+--- /dev/null
++++ b/scripts/development/test-guest-source.py
+@@ -0,0 +1,31 @@
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++from guest_source import guest_source
++
++
++class GuestSourceTest(unittest.TestCase):
++    def test_staged_inputs_are_immutable_and_untracked_files_are_excluded(self):
++        with tempfile.TemporaryDirectory() as temp:
++            repo = Path(temp)
++            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
++            tracked = repo / "program.rs"
++            tracked.write_text("indexed", encoding="utf-8")
++            subprocess.run(["git", "add", "program.rs"], cwd=repo, check=True)
++            (repo / "scratch").write_text("untracked", encoding="utf-8")
++            with guest_source(repo) as (tree, snapshot):
++                tracked.write_text("edited", encoding="utf-8")
++                subprocess.run(["git", "add", "program.rs"], cwd=repo, check=True)
++                self.assertNotEqual(tree, subprocess.check_output(["git", "write-tree"], cwd=repo, text=True).strip())
++                self.assertEqual((snapshot / "program.rs").read_text(), "indexed")
++                self.assertFalse((snapshot / "scratch").exists())
++            tracked.write_text("unstaged", encoding="utf-8")
++            with self.assertRaisesRegex(ValueError, "tracked changes"):
++                with guest_source(repo):
++                    self.fail("unstaged input accepted")
++
++
++if __name__ == "__main__":
++    unittest.main()
 diff --git a/scripts/development/test-private-payment-node.py b/scripts/development/test-private-payment-node.py
 new file mode 100644
-index 0000000..29763fd
+index 0000000..3dddcd9
 --- /dev/null
 +++ b/scripts/development/test-private-payment-node.py
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,128 @@
 +#!/usr/bin/env python3
 +"""Node restart and receipt checks using the signed fixtures of the private OS profile."""
 +import argparse
@@ -2525,12 +2650,14 @@ index 0000000..29763fd
 +import json
 +from pathlib import Path
 +import secrets
++import socket
 +import sqlite3
 +import subprocess
 +import sys
 +import tempfile
 +import urllib.error
 +import urllib.request
++import urllib.parse
 +
 +HERE = Path(__file__).resolve().parent
 +FIXTURES = HERE.parents[1] / "api/tests/fixtures"
@@ -2592,6 +2719,12 @@ index 0000000..29763fd
 +            startup_fails(args, "BlockingIOError")
 +            tip = rpc(url, key, "getPrivatePaymentProfile", {})
 +            assert tip["height"] == 0
++            assert rpc(url, key, "unknown", {}, error=True)["code"] == -32601
++            assert rpc(url, key, "getPrivatePaymentAccount", {}, error=True)["code"] == -32602
++            if success:
++                with socket.create_connection(("127.0.0.1", urllib.parse.urlsplit(url).port), timeout=7) as idle:
++                    assert idle.recv(1) == b""
++                assert rpc(url, key, "getPrivatePaymentProfile", {}) == tip
 +            req = dict(raw=birth, parent=tip["root"])
 +            assert rpc(url, key, "getPrivatePaymentReceipt", {"transaction_id": BIRTH_ID}) is None
 +            rpc(url, key, "sendPrivatePayment", dict(req, raw="0x0600"), error=True)
@@ -2636,7 +2769,7 @@ index 0000000..29763fd
 +    exercise(args.native, args.guest, "1028897001028897", False)
 +    print("Native payment, reverted action and durable replay passed.")
 diff --git a/scripts/security/dependency-review.json b/scripts/security/dependency-review.json
-index 5f96514..27b3e25 100644
+index 5f96514..387146e 100644
 --- a/scripts/security/dependency-review.json
 +++ b/scripts/security/dependency-review.json
 @@ -6,15 +6,16 @@
@@ -2655,7 +2788,7 @@ index 5f96514..27b3e25 100644
 -      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
 -      "graph_sha256": "bb9dcd948be2e782fe969bdda334c0429b01c4f8d597fca9f257985b912c98da",
 +      "lock_sha256": "787ddb79875451b6f3bcbc47bd561701f0e4f5c4383e4a65c47fb518f1c805f7",
-+      "source_sha256": "3da1aade7c99c1098a39b812df11d96a890324b810fdf910785faafae773be5e",
++      "source_sha256": "3491470ebe3dd6e50ec9939f818138b89e52cec62ac31077a97d807c830c3da5",
 +      "graph_sha256": "db7625ae5052909bd0b6cc7f7b820848e1c141bb01827192a8b6ba5ed88090b7",
        "packages": {
          "crypto-bigint": {
@@ -2677,7 +2810,7 @@ index 5f96514..27b3e25 100644
 -      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
 -      "graph_sha256": "0f9bb52f8a2ff9e5299dde4c6bb908133926441679e726b02f25715e4e5b8c17",
 +      "lock_sha256": "c843c4b5ebdfebae74c505f212acd883c45529b813ec437bd87760bcf8f86c22",
-+      "source_sha256": "3da1aade7c99c1098a39b812df11d96a890324b810fdf910785faafae773be5e",
++      "source_sha256": "3491470ebe3dd6e50ec9939f818138b89e52cec62ac31077a97d807c830c3da5",
 +      "graph_sha256": "05f3932221a546d79d51f74d1ccd3379c42048948cfee70223a80ae0a92f96ff",
        "packages": {
          "crypto-bigint": {

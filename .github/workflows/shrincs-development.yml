@@ -42,6 +42,7 @@ jobs:
           SHRINCS_PRIVATE_PAYMENT_GUEST: ${{ runner.temp }}/payment
           OVERRIDE_ZKSYNC_OS_PATH: ${{ runner.temp }}/claim
         run: |
+          python3 scripts/development/test-guest-source.py
           cargo fetch --locked
           (cd zksync_os && cargo build --locked --release --bin private_shrincs_payment --features proving,for_tests,dev-frame-payment)
           python3 scripts/development/build-private-payment-guest.py "$SHRINCS_PRIVATE_PAYMENT_GUEST"

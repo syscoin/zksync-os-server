@@ -83,13 +83,19 @@ startup and checks the resulting roots before accepting another payment.
 regression test inputs. Pali uses an encrypted account backup, pairs with the
 operator, and retrieves receipts after a restart.
 
-The guest builder normalizes source paths and crate identities. The manifest
-records the checked OS source tree and the exact binary, text and ELF hashes.
-Separate checkout directories on the same build host must produce the same
-binary and text. Pin the actual machine image for proving and verification.
-The pinned Rust nightly has produced different RV32 bytes on macOS arm64 and
-Linux x86-64 for these sources. Both executed the three fixture transitions
-with identical public outputs.
+The guest builder captures the indexed Git tree before compiling. It checks out those
+exact source bytes into a private directory and normalizes source paths and target
+crate identities. The manifest records the source tree and SHA-256 digests of the
+binary, text and ELF. The private payment machine uses the binary and text. A
+macOS arm64 build and a Linux x86-64 build produced matching bytes for both files.
+
+| Machine input | SHA-256 |
+| --- | --- |
+| `app.bin` | `c023a3a416fa65b0aaf9c84ee4c3622838e1f8ad5744d063f9a7b06ee48e3034` |
+| `app.text` | `d88e22a9af55834d2b82da46bd614041d24de0d7d95ccd35e18536d2adbe4342` |
+
+Each machine ran the funded first spend, stateless successor and reverted action.
+The build records the host-specific ELF separately for debugging.
 
 The separate development block API consumes a Pali-signed type-6 native payment
 from an OS transaction queue. It reads the funded sender from the parent state,
