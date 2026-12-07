@@ -30,12 +30,11 @@ pub(crate) fn generate_batch_run<ReadState: ReadStateHistory>(
     merkle_tree: MerkleTree<RocksDBWrapper>,
     scheme: DACommitmentScheme,
 ) -> anyhow::Result<NativeBatchRunOutput> {
-    anyhow::ensure!(
-        !blocks.is_empty(),
-        "batch prover input requires at least one block",
-    );
-
-    let first_replay_record = blocks[0].replay_record;
+    let (first_block, last_block) = blocks
+        .first()
+        .zip(blocks.last())
+        .context("batch prover input requires at least one block")?;
+    let first_replay_record = first_block.replay_record;
     // The chain config is frozen for the whole batch; chain id lives there now rather than in
     // per-block metadata. All blocks in a batch share the same chain.
     let chain_id = first_replay_record.block_context.chain_id;
@@ -110,6 +109,8 @@ pub(crate) fn generate_batch_run<ReadState: ReadStateHistory>(
     let upgrade_tx_hash = (upgrade_tx_hash != B256::ZERO).then_some(upgrade_tx_hash);
 
     Ok(NativeBatchRunOutput {
+        first_block_number: first_replay_record.block_context.block_number,
+        last_block_number: last_block.replay_record.block_context.block_number,
         prover_input: batch_run.prover_input,
         pubdata: batch_run.pubdata,
         previous_state_commitment: b256_from_bytes32(batch_public_input.state_before),

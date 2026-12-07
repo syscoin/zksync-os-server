@@ -537,7 +537,7 @@ mod tests {
         let state = MemoryStateHistory::from_genesis_state(&genesis);
         let dir = tempfile::tempdir().unwrap();
         let tree = genesis_tree(&genesis, dir.path());
-        let block = empty_tree_block(&tree, protocol);
+        let block = empty_tree_block(&tree, protocol.clone());
         let run = zksync_os_native_pig::generate_syscoin_poda_batch_run(
             &[NativeBatchBlock {
                 replay_record: &block.record,
@@ -559,7 +559,27 @@ mod tests {
             .chunks(2 * 1024 * 1024)
             .flat_map(|chunk| Blake2s256::digest(chunk).to_vec())
             .collect();
-        assert_eq!(run.da_commitment, keccak256(ids));
+        let (pending, publication) = run
+            .build_syscoin_poda_batch_info(BATCH_NUMBER, &protocol, CHAIN_ID, SL_CHAIN_ID)
+            .unwrap();
+        assert_eq!(
+            (pending.first_block_number, pending.last_block_number),
+            (Some(1), Some(1))
+        );
+        assert_eq!(pending.operator_da_input, ids);
+        assert_eq!(pending.da_commitment, keccak256(&ids));
+        assert!(publication.chunks().eq(framed.chunks(2 * 1024 * 1024)));
+        assert!(
+            run.build_syscoin_poda_batch_info(BATCH_NUMBER, &protocol, CHAIN_ID, SL_CHAIN_ID + 1)
+                .is_err()
+        );
+        let mut changed_run = run;
+        changed_run.batch_public_input_hash = !changed_run.batch_public_input_hash;
+        assert!(
+            changed_run
+                .build_syscoin_poda_batch_info(BATCH_NUMBER, &protocol, CHAIN_ID, SL_CHAIN_ID)
+                .is_err()
+        );
     }
 
     /// Utility (not a real test): runs the V8 native batch PIG for the simplest possible batch

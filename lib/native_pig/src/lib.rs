@@ -5,7 +5,9 @@
 
 use alloy::consensus::BlobTransactionSidecar;
 use alloy::primitives::{B256, keccak256};
-use zksync_os_batch_types::{BlockMerkleTreeData, CanonicalBatchCommitData, PendingBatchInfo};
+use zksync_os_batch_types::{
+    BlockMerkleTreeData, CanonicalBatchCommitData, PendingBatchInfo, SyscoinPodaBlobs,
+};
 use zksync_os_merkle_tree::{MerkleTree, RocksDBWrapper};
 use zksync_os_storage_api::{ReadStateHistory, ReplayRecord};
 use zksync_os_types::{ProtocolSemanticVersion, ProvingVersion, PubdataMode};
@@ -35,6 +37,8 @@ pub struct NativeBatchBlock<'a> {
 
 #[derive(Debug)]
 pub struct NativeBatchRunOutput {
+    pub first_block_number: u64,
+    pub last_block_number: u64,
     pub prover_input: Vec<u32>,
     pub pubdata: Vec<u8>,
     /// State commitment before the batch, as seen by the batch program (public input
@@ -98,6 +102,39 @@ impl NativeBatchRunOutput {
         chain_id: u64,
         sl_chain_id: u64,
     ) -> anyhow::Result<(PendingBatchInfo, Option<BlobTransactionSidecar>)> {
+        self.check_chain_ids(chain_id, sl_chain_id)?;
+
+        let (batch_info, blob_sidecar) = PendingBatchInfo::build_from_canonical_output(
+            batch_number,
+            pubdata_mode,
+            protocol_version,
+            self.canonical_commit_data(first_block_number, last_block_number),
+        )?;
+
+        self.check_public_input_hash(&batch_info, v32_chain_config_hash(chain_id)?)?;
+        Ok((batch_info, blob_sidecar))
+    }
+
+    /// Bind the direct NEVM publication and commit calldata to the same OS execution.
+    pub fn build_syscoin_poda_batch_info(
+        &self,
+        batch_number: u64,
+        protocol_version: &ProtocolSemanticVersion,
+        chain_id: u64,
+        sl_chain_id: u64,
+    ) -> anyhow::Result<(PendingBatchInfo, SyscoinPodaBlobs)> {
+        self.check_chain_ids(chain_id, sl_chain_id)?;
+        let (batch_info, blobs) = PendingBatchInfo::build_from_syscoin_poda_output(
+            batch_number,
+            protocol_version,
+            self.canonical_commit_data(self.first_block_number, self.last_block_number),
+        )?;
+        let chain_config_hash = B256::from(v33_chain_config(chain_id)?.hash());
+        self.check_public_input_hash(&batch_info, chain_config_hash)?;
+        Ok((batch_info, blobs))
+    }
+
+    fn check_chain_ids(&self, chain_id: u64, sl_chain_id: u64) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.chain_id == chain_id,
             "native batch run chain id mismatch: node has {chain_id}, batch program used {}",
@@ -108,17 +145,14 @@ impl NativeBatchRunOutput {
             "native batch run SL chain id mismatch: node has {sl_chain_id}, state has {}",
             self.sl_chain_id,
         );
+        Ok(())
+    }
 
-        let (batch_info, blob_sidecar) = PendingBatchInfo::build_from_canonical_output(
-            batch_number,
-            pubdata_mode,
-            protocol_version,
-            self.canonical_commit_data(first_block_number, last_block_number),
-        )?;
-
-        // Reconstruct the batch public input exactly as `verify_fri_proof_v8` will and compare
-        // it with the value the batch program computed; catches batch-output layout drift.
-        let chain_config_hash = v32_chain_config_hash(chain_id)?;
+    fn check_public_input_hash(
+        &self,
+        batch_info: &PendingBatchInfo,
+        chain_config_hash: B256,
+    ) -> anyhow::Result<()> {
         let reconstructed_public_input_hash = keccak256(
             [
                 self.previous_state_commitment.0,
@@ -134,7 +168,7 @@ impl NativeBatchRunOutput {
             self.batch_public_input_hash,
         );
 
-        Ok((batch_info, blob_sidecar))
+        Ok(())
     }
 }
 
@@ -224,6 +258,8 @@ mod tests {
     #[test]
     fn canonical_commit_data_preserves_native_batch_output() {
         let output = NativeBatchRunOutput {
+            first_block_number: 7,
+            last_block_number: 9,
             prover_input: vec![1, 2, 3],
             pubdata: vec![9, 8, 7],
             previous_state_commitment: B256::repeat_byte(0x77),

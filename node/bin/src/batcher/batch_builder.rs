@@ -385,6 +385,8 @@ mod tests {
             ProvingVersion::V8,
             PubdataMode::Calldata,
             Some(NativeBatchRunOutput {
+                first_block_number: 1,
+                last_block_number: 1,
                 prover_input: vec![7, 8, 9],
                 pubdata: vec![],
                 previous_state_commitment: B256::ZERO,
