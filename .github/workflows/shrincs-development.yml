@@ -5,8 +5,6 @@ on:
     paths:
       - '.github/workflows/shrincs-development.yml'
       - 'scripts/prepare-shrincs-dev-os.sh'
-      - 'scripts/apply-zksync-os-syscoin-v0.4.0-patch.sh'
-      - 'scripts/patches/**'
 permissions:
   contents: read
 jobs:
@@ -46,8 +44,7 @@ jobs:
           cargo fetch --locked
           (cd zksync_os && cargo build --locked --release --bin private_shrincs_payment --features proving,for_tests,dev-frame-payment)
           python3 scripts/development/build-private-payment-guest.py "$SHRINCS_PRIVATE_PAYMENT_GUEST"
-          git -c user.name=ci -c user.email=ci@localhost commit -qm 'Materialize checked private OS tree'
-          git clone --quiet --no-local . "$RUNNER_TEMP/rebuild-os"
+          bash "$GITHUB_WORKSPACE/scripts/prepare-shrincs-dev-os.sh" "$RUNNER_TEMP/rebuild-os" "$PWD"
           CARGO_TARGET_DIR="$RUNNER_TEMP/rebuild-target" python3 "$RUNNER_TEMP/rebuild-os/scripts/development/build-private-payment-guest.py" "$RUNNER_TEMP/rebuilt-payment"
           cmp "$SHRINCS_PRIVATE_PAYMENT_GUEST/app.bin" "$RUNNER_TEMP/rebuilt-payment/app.bin"
           cmp "$SHRINCS_PRIVATE_PAYMENT_GUEST/app.text" "$RUNNER_TEMP/rebuilt-payment/app.text"

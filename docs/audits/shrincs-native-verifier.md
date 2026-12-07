@@ -25,8 +25,7 @@ for stateless signing. Verification ranges from 467 to 2,792 compressions on a
 ## Reproduction
 
 Run `scripts/prepare-shrincs-dev-os.sh /path/to/new/checkout` from the server checkout.
-The preparation command verifies both the canonical V32 source tree and the resulting
-patched tree. The separate checkout exposes the `dev-shrincs-claim` build feature.
+This checks out the Syscoin OS fork at commit `7dec280158143aa4008d52bd3351627c44873bff`. The separate checkout exposes the `dev-shrincs-claim` build feature.
 The default release path omits this feature. With the repository's Cargo
 Airbender plugin installed, run these commands from the prepared OS checkout.
 
