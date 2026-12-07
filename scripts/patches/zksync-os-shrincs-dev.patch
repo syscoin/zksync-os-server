@@ -30,6 +30,1472 @@ index 37ae707..e8f1f11 100644
   "strum_macros",
   "zk_ee",
  ]
+diff --git a/api/Cargo.toml b/api/Cargo.toml
+index 091a139..827f685 100644
+--- a/api/Cargo.toml
++++ b/api/Cargo.toml
+@@ -23,4 +23,13 @@ zksync_os_interface = { workspace = true }
+ alloy-sol-types = { workspace = true }
+ 
+ 
++[dev-dependencies]
++basic_system = { path = "../basic_system", default-features = false, features = ["testing"] }
++
+ [features]
++dev-frame-payment = ["dev-frame-inspection", "basic_bootloader/dev-frame-payment"]
++dev-frame-inspection = ["basic_bootloader/dev-frame-inspection"]
++
++[[example]]
++name = "inspect_dev_frame"
++required-features = ["dev-frame-inspection"]
+diff --git a/api/examples/inspect_dev_frame.rs b/api/examples/inspect_dev_frame.rs
+new file mode 100644
+index 0000000..7b4511e
+--- /dev/null
++++ b/api/examples/inspect_dev_frame.rs
+@@ -0,0 +1,62 @@
++use alloy::hex;
++use ruint::aliases::U256;
++use std::io::Read;
++use zksync_os_api::dev_frame::{check_payment_authorization, inspect, SimulatedAccount};
++fn bytes<const N: usize>(s: &str) -> Result<[u8; N], String> {
++    hex::decode_to_array(s).map_err(|e| e.to_string())
++}
++fn number(s: &str) -> Result<u64, String> {
++    s.parse().map_err(|_| "invalid u64".into())
++}
++fn amount(s: &str) -> Result<U256, String> {
++    s.parse().map_err(|_| "invalid U256".into())
++}
++fn main() -> Result<(), String> {
++    let args: Vec<_> = std::env::args().skip(1).collect();
++    let network = number(args.first().ok_or("expected chain ID")?)?;
++    let mut input = String::new();
++    std::io::stdin()
++        .take(16400)
++        .read_to_string(&mut input)
++        .map_err(|e| e.to_string())?;
++    if input.len() >= 16400 {
++        return Err("input too large".into());
++    }
++    let raw = hex::decode(input.trim()).map_err(|e| e.to_string())?;
++    let claim = match &args[1..] {
++        [] => inspect(&raw, network).map_err(|e| format!("{e:?}"))?,
++        [address, nonce, rotation, installed, balance, base_fee, code] => {
++            let account = SimulatedAccount {
++                address: bytes(address)?,
++                nonce: number(nonce)?,
++                rotation: number(rotation)?,
++                installed_key: if installed == "birth" {
++                    None
++                } else {
++                    Some(bytes(installed)?)
++                },
++                balance: amount(balance)?,
++                has_code: match code.as_str() {
++                    "empty" => false,
++                    "code" => true,
++                    _ => return Err("expected empty or code".into()),
++                },
++            };
++            let result = check_payment_authorization(&raw, network, amount(base_fee)?, &account)
++                .map_err(|e| format!("{e:?}"))?;
++            println!("proposed_next_nonce={} proposed_next_rotation={} proposed_next_commitment=0x{} max_cost={}",result.next_nonce,result.next_rotation,hex::encode(result.next_commitment),result.max_cost);
++            result.claim
++        }
++        _ => return Err(
++            "expected chain [address nonce rotation birth|commitment balance base_fee empty|code]"
++                .into(),
++        ),
++    };
++    println!(
++        "signature_hash=0x{} transaction_id=0x{} claim_key=0x{}",
++        hex::encode(claim.signature_hash),
++        hex::encode(claim.transaction_id),
++        hex::encode(claim.claim_key)
++    );
++    Ok(())
++}
+diff --git a/api/src/dev_frame.rs b/api/src/dev_frame.rs
+new file mode 100644
+index 0000000..40784c5
+--- /dev/null
++++ b/api/src/dev_frame.rs
+@@ -0,0 +1,79 @@
++pub use basic_bootloader::bootloader::transaction::rlp_encoded::dev_frame::*;
++use basic_system::system_implementation::flat_storage_model::{
++    address_into_special_storage_key, AccountProperties, ACCOUNT_PROPERTIES_STORAGE_ADDRESS,
++};
++use forward_system::run::{PreimageSource, ReadStorage};
++use ruint::aliases::{B160, U256};
++use zk_ee::{common_structs::derive_flat_storage_key, utils::Bytes32};
++
++/// Domain-separated flat key for the development account extension. V32 does
++/// not populate this namespace. The account nonce is the rotation number.
++pub fn dev_commitment_key(sender: &[u8; 20]) -> Bytes32 {
++    derive_flat_storage_key(
++        &basic_bootloader::bootloader::constants::BOOTLOADER_FORMAL_ADDRESS,
++        &dev_commitment_slot(sender),
++    )
++}
++
++pub fn account_properties_key(sender: &[u8; 20]) -> Bytes32 {
++    let account_key = address_into_special_storage_key(&B160::from_be_bytes(*sender));
++    derive_flat_storage_key(&ACCOUNT_PROPERTIES_STORAGE_ADDRESS, &account_key)
++}
++
++pub fn read_dev_account(
++    storage: &mut impl ReadStorage,
++    preimages: &mut impl PreimageSource,
++    address: &[u8; 20],
++) -> Result<AccountProperties, InspectionError> {
++    let Some(hash) = storage
++        .read(account_properties_key(address))
++        .filter(|h| !h.is_zero())
++    else {
++        return Ok(AccountProperties::default());
++    };
++    let bytes = preimages
++        .get_preimage(hash)
++        .ok_or(InspectionError::InvalidAccountPreimage)?;
++    let properties = AccountProperties::decode(
++        &bytes
++            .as_slice()
++            .try_into()
++            .map_err(|_| InspectionError::InvalidAccountPreimage)?,
++    );
++    if properties.compute_hash() != hash {
++        return Err(InspectionError::InvalidAccountPreimage);
++    }
++    Ok(properties)
++}
++
++/// Resolve ownership using the same flat storage and preimage interfaces as
++/// the forward-running OS. Both readers must be pinned to the same state.
++pub fn authorize_from_storage(
++    raw: &[u8],
++    chain: u64,
++    base_fee: U256,
++    storage: &mut impl ReadStorage,
++    preimages: &mut impl PreimageSource,
++) -> Result<PaymentAuthorization, InspectionError> {
++    authorize_with_lookup(raw, chain, base_fee, |address| {
++        let account = read_dev_account(storage, preimages, &address)?;
++        let installed_key = storage
++            .read(dev_commitment_key(&address))
++            .filter(|v| !v.is_zero())
++            .map(|v| v.as_u8_array());
++        let snapshot = SimulatedAccount {
++            address,
++            nonce: account.nonce,
++            rotation: account.nonce,
++            balance: account.balance,
++            has_code: account.observable_bytecode_len != 0
++                || account.unpadded_code_len != 0
++                || account.versioning_data.is_delegated(),
++            installed_key,
++        };
++        Ok(snapshot)
++    })
++}
++
++#[cfg(feature = "dev-frame-payment")]
++pub mod block;
+diff --git a/api/src/dev_frame/block.rs b/api/src/dev_frame/block.rs
+new file mode 100644
+index 0000000..a907f62
+--- /dev/null
++++ b/api/src/dev_frame/block.rs
+@@ -0,0 +1,96 @@
++//! Single-payment private block runner. It uses zkOS's forward System and
++//! flushes its ordinary flat storage diffs. No V32 block header is produced.
++use super::payment::{execute_next, DevelopmentPayment};
++use basic_bootloader::bootloader::errors::{InvalidTransaction, TxError};
++use evm_interpreter::ERGS_PER_GAS;
++use forward_system::{
++    run::{
++        make_oracle_for_proofs_and_dumps_with_chain_config,
++        result_keeper::ForwardRunningResultKeeper, test_impl::NoopTxCallback, BlockContext,
++        NoFriProofSidecar, PreimageSource, ReadStorageTree,
++    },
++    system::system_types::ForwardRunningSystem,
++};
++use zk_ee::{
++    common_structs::derive_flat_storage_key,
++    system::{
++        metadata::{chain_config::ChainConfig, zk_metadata::ZkMetadata},
++        Computational, Ergs, IOTeardown, Resources, System, SystemTypes,
++    },
++    utils::Bytes32,
++};
++use zksync_os_interface::traits::{EncodedTx, TxListSource};
++
++pub struct DevelopmentBlockOutput {
++    pub payment: DevelopmentPayment,
++    pub storage_writes: Vec<(Bytes32, Bytes32)>,
++    pub preimages: Vec<(Bytes32, Vec<u8>)>,
++}
++
++/// The caller supplies trusted chain/block context and state at the parent
++/// block. Only a fully evaluated block yields applicable writes/preimages.
++/// One transaction per block keeps the two reservations independently bounded
++/// by the block gas limit. The additional native budget is a private test cap.
++pub fn run_development_payment_block<T: ReadStorageTree, P: PreimageSource>(
++    chain: ChainConfig,
++    context: BlockContext,
++    tree: T,
++    preimages: P,
++    transaction: EncodedTx,
++) -> Result<DevelopmentBlockOutput, TxError> {
++    type R = <ForwardRunningSystem as SystemTypes>::Resources;
++    let oracle = make_oracle_for_proofs_and_dumps_with_chain_config(
++        chain,
++        context,
++        tree,
++        preimages,
++        TxListSource {
++            transactions: vec![transaction].into(),
++        },
++        NoFriProofSidecar,
++        None,
++        None,
++        None,
++        false,
++        false,
++    );
++    let mut system = System::<ForwardRunningSystem>::init_from_metadata_and_oracle(
++        ZkMetadata {
++            block_level: context,
++            tx_level: Default::default(),
++            chain_config: chain,
++            _marker: Default::default(),
++        },
++        oracle,
++    )?;
++    let ergs = context
++        .gas_limit
++        .checked_mul(ERGS_PER_GAS)
++        .ok_or(InvalidTransaction::InvalidStructure)?;
++    let mut resources = R::from_ergs_and_native(
++        Ergs(ergs),
++        <R as Resources>::Native::from_computational(500_000_000),
++    );
++    let payment =
++        execute_next(&mut system, &mut resources).ok_or(InvalidTransaction::InvalidEncoding)??;
++    let mut keeper = ForwardRunningResultKeeper::<NoopTxCallback>::new(NoopTxCallback);
++    system.io.flush_caches(&mut keeper);
++    let storage_writes = system
++        .io
++        .storage
++        .storage_cache
++        .net_diffs_iter()
++        .map(|(k, v)| (derive_flat_storage_key(&k.address, &k.key), v.current_value))
++        .collect();
++    system.io.report_new_preimages(&mut keeper);
++    let preimages = keeper
++        .new_preimages
++        .into_iter()
++        .map(|(h, b, _)| (h, b))
++        .collect();
++    Ok(DevelopmentBlockOutput {
++        payment,
++        storage_writes,
++        preimages,
++    })
++}
+diff --git a/api/src/lib.rs b/api/src/lib.rs
+index 13aecf3..fbe952c 100644
+--- a/api/src/lib.rs
++++ b/api/src/lib.rs
+@@ -3,3 +3,6 @@
+ /// Runs the batch, and returns the output (that contains gas usage, transaction status etc.).
+ pub use forward_system::run::{generate_proof_input, run_block};
+ pub mod helpers;
++
++#[cfg(feature = "dev-frame-inspection")]
++pub mod dev_frame;
+diff --git a/api/tests/dev_frame.rs b/api/tests/dev_frame.rs
+new file mode 100644
+index 0000000..465c7d3
+--- /dev/null
++++ b/api/tests/dev_frame.rs
+@@ -0,0 +1,170 @@
++#![cfg(feature = "dev-frame-inspection")]
++#![feature(allocator_api)]
++use alloy::hex;
++use basic_bootloader::bootloader::transaction::rlp_encoded::RlpEncodedTransaction;
++use ruint::aliases::{B160, U256};
++use std::alloc::Global;
++use zk_ee::utils::UsizeAlignedByteBox;
++use zksync_os_api::dev_frame::{
++    check_payment_authorization, inspect, InspectionError, SimulatedAccount,
++};
++
++const CHAIN: u64 = 31337;
++fn input(s: &str) -> Vec<u8> {
++    hex::decode(s.trim()).unwrap()
++}
++const BIRTH: &str = include_str!("fixtures/shrincs-account-0.hex");
++const LATER: &str = include_str!("fixtures/shrincs-account-1.hex");
++const C1: [u8; 32] = hex!("b3a3dcf39e261ad27d6780632f920516740b670c0ac69547d12bcd226032a746");
++const C2: [u8; 32] = hex!("eb8610ac6d69bcf484c90ed6cf4d63d4f964caf4876e395d9d5302e2dabeeddf");
++fn snapshot() -> SimulatedAccount {
++    SimulatedAccount {
++        address: hex!("bf5d9ee295e5594811e5c8bdf55314f8a006814a"),
++        nonce: 0,
++        rotation: 0,
++        installed_key: None,
++        balance: U256::from(10u128.pow(18)),
++        has_code: false,
++    }
++}
++
++#[test]
++fn cross_client_hashes_and_live_admission() {
++    let cases = [
++        (
++            BIRTH,
++            "d30c21bb08c1116d44fc1d8852e735ce37ba0ea8ed0ebb919cc69e3ddf3d735c",
++            "be400a655fd4686ca2afa6da213a90bc6e1ff89e9bb93ee5be6e560e226a92ec",
++        ),
++        (
++            LATER,
++            "3d423aa833e86976599d44ce597d94233a0f63fbf993716235ddf816bbbfaeaf",
++            "90925c0dd6078dea16edb66855de1c6ae63eb255799aa4b5010b488c49c1281a",
++        ),
++        (
++            include_str!("fixtures/shrincs-claim-0.hex"),
++            "216b118ea0eab5dc28f192c5e8eed69983d963d20e5cbe8fd534c8d46d932bbb",
++            "9abbb6bddb5b48fcb84243f1f5cd46e133ab19d2a65c36999dbbe9d29bf7840a",
++        ),
++        (
++            include_str!("fixtures/shrincs-claim-1.hex"),
++            "5a5bcf3ea8023d4a48ac6a9012e8487cec0abace5667795729374ce74d89d9bb",
++            "a6a8015e70e616ecf09e5801a2576bbb2d8c06927985582aa620587ac991fc96",
++        ),
++    ];
++    for (fixture, digest, id) in cases {
++        let raw = input(fixture);
++        let verified = inspect(&raw, CHAIN).unwrap();
++        assert_eq!(hex::encode(verified.transaction_id), id);
++        assert_eq!(hex::encode(verified.signature_hash), digest);
++        assert!(RlpEncodedTransaction::parse_from_buffer(
++            UsizeAlignedByteBox::from_slice_in(&raw, Global),
++            CHAIN,
++            B160::from_be_bytes(verified.sender)
++        )
++        .is_err());
++        assert_eq!(inspect(&raw, CHAIN + 1), Err(InspectionError::Chain));
++        assert!(inspect(&raw[..raw.len() - 1], CHAIN).is_err());
++        let mut trailing = raw.clone();
++        trailing.push(0);
++        assert!(inspect(&trailing, CHAIN).is_err());
++        let mut other = raw;
++        other[0] = 2;
++        assert_eq!(
++            inspect(&other, CHAIN),
++            Err(InspectionError::UnsupportedShape)
++        );
++    }
++}
++#[test]
++fn birth_then_installed_key() {
++    let a = snapshot();
++    let b = check_payment_authorization(&input(BIRTH), CHAIN, U256::from(1), &a).unwrap();
++    assert_eq!(b.next_commitment, C1);
++    assert_eq!(b.next_nonce, 1);
++    assert_eq!(b.next_rotation, 1);
++    let installed = SimulatedAccount {
++        nonce: 1,
++        rotation: 1,
++        installed_key: Some(C1),
++        ..a
++    };
++    let s = check_payment_authorization(&input(LATER), CHAIN, U256::from(1), &installed).unwrap();
++    assert_eq!(s.next_commitment, C2);
++    assert_eq!(s.next_nonce, 2);
++    assert_eq!(s.next_rotation, 2);
++    assert_eq!(
++        check_payment_authorization(&input(BIRTH), CHAIN, U256::ONE, &installed),
++        Err(InspectionError::AccountMismatch)
++    );
++    assert_eq!(
++        check_payment_authorization(
++            &input(LATER),
++            CHAIN,
++            U256::ONE,
++            &SimulatedAccount {
++                installed_key: Some(C2),
++                ..installed.clone()
++            }
++        ),
++        Err(InspectionError::AccountMismatch)
++    );
++    assert_eq!(
++        check_payment_authorization(
++            &input(LATER),
++            CHAIN,
++            U256::ONE,
++            &SimulatedAccount {
++                address: [1; 20],
++                ..installed.clone()
++            }
++        ),
++        Err(InspectionError::AccountMismatch)
++    );
++    assert_eq!(
++        check_payment_authorization(&input(BIRTH), CHAIN, U256::MAX, &a),
++        Err(InspectionError::InsufficientFeeBudget)
++    );
++    assert_eq!(
++        check_payment_authorization(
++            &input(BIRTH),
++            CHAIN,
++            U256::ONE,
++            &SimulatedAccount {
++                balance: U256::ZERO,
++                ..a.clone()
++            }
++        ),
++        Err(InspectionError::InsufficientBalance)
++    );
++    assert_eq!(
++        check_payment_authorization(
++            &input(BIRTH),
++            CHAIN,
++            U256::ONE,
++            &SimulatedAccount {
++                has_code: true,
++                ..a.clone()
++            }
++        ),
++        Err(InspectionError::AccountMismatch)
++    );
++    let mut tampered = input(BIRTH);
++    let successor = tampered.windows(32).position(|s| s == C1).unwrap();
++    tampered[successor] ^= 1;
++    assert_eq!(
++        check_payment_authorization(&tampered, CHAIN, U256::ONE, &a),
++        Err(InspectionError::InvalidClaim)
++    );
++    let claim_only = input(include_str!("fixtures/shrincs-claim-0.hex"));
++    let c = inspect(&claim_only, CHAIN).unwrap();
++    let fake = SimulatedAccount {
++        address: c.sender,
++        nonce: c.nonce,
++        ..a.clone()
++    };
++    assert_eq!(
++        check_payment_authorization(&claim_only, CHAIN, U256::ONE, &fake),
++        Err(InspectionError::UnsupportedShape)
++    );
++}
+diff --git a/api/tests/dev_payment.rs b/api/tests/dev_payment.rs
+new file mode 100644
+index 0000000..5374f98
+--- /dev/null
++++ b/api/tests/dev_payment.rs
+@@ -0,0 +1,303 @@
++#![cfg(feature = "dev-frame-payment")]
++use alloy::hex;
++use basic_bootloader::bootloader::constants::BOOTLOADER_FORMAL_ADDRESS;
++use basic_system::system_implementation::flat_storage_model::AccountProperties;
++use forward_system::{
++    run::{
++        make_oracle_for_proofs_and_dumps_with_chain_config,
++        test_impl::{InMemoryPreimageSource, InMemoryTree},
++        BlockContext, NoFriProofSidecar,
++    },
++    system::system_types::ForwardRunningSystem,
++};
++use ruint::aliases::{B160, U256};
++use zk_ee::{
++    execution_environment_type::ExecutionEnvironmentType::NoEE,
++    system::{
++        metadata::{chain_config::ChainConfig, zk_metadata::ZkMetadata},
++        IOSubsystem, Resource, System, SystemTypes,
++    },
++};
++use zksync_os_api::dev_frame::*;
++use zksync_os_interface::traits::TxListSource;
++
++const CHAIN: u64 = 31337;
++const BIRTH: &str = include_str!("fixtures/shrincs-metered-0.hex");
++const NEXT: &str = include_str!("fixtures/shrincs-metered-1.hex");
++type R = <ForwardRunningSystem as SystemTypes>::Resources;
++fn seeded_storage(funds: U256) -> (InMemoryTree<false>, InMemoryPreimageSource) {
++    let raw = hex::decode(BIRTH.trim()).unwrap();
++    let sender = inspect(&raw, CHAIN).unwrap().sender;
++    let mut tree = InMemoryTree::<false>::empty();
++    let mut preimages = InMemoryPreimageSource::default();
++    let props = AccountProperties {
++        balance: funds,
++        ..Default::default()
++    };
++    let hash = props.compute_hash();
++    let key = account_properties_key(&sender);
++    tree.cold_storage.insert(key, hash);
++    tree.storage_tree.insert(&key, &hash);
++    let mut corrupted = props.encoding();
++    corrupted[47] ^= 1;
++    preimages.inner.insert(hash, corrupted.to_vec());
++    assert_eq!(
++        authorize_from_storage(&raw, CHAIN, U256::ONE, &mut tree, &mut preimages).unwrap_err(),
++        InspectionError::InvalidAccountPreimage
++    );
++    preimages.inner.insert(hash, props.encoding().to_vec());
++    assert_eq!(
++        authorize_from_storage(&raw, CHAIN, U256::ONE, &mut tree, &mut preimages)
++            .unwrap()
++            .next_nonce,
++        1
++    );
++    (tree, preimages)
++}
++fn boot(
++    funds: U256,
++    queue: Vec<zksync_os_interface::traits::EncodedTx>,
++) -> System<ForwardRunningSystem> {
++    let (tree, preimages) = seeded_storage(funds);
++    let chain = ChainConfig::new(CHAIN, false, 1 << 24).unwrap();
++    let context = BlockContext {
++        eip1559_basefee: U256::ONE,
++        coinbase: B160::from_be_bytes([0x96; 20]),
++        ..BlockContext::new_for_test()
++    };
++    let oracle = make_oracle_for_proofs_and_dumps_with_chain_config(
++        chain,
++        context,
++        tree,
++        preimages,
++        TxListSource {
++            transactions: queue.into(),
++        },
++        NoFriProofSidecar,
++        None,
++        None,
++        None,
++        false,
++        false,
++    );
++    System::init_from_metadata_and_oracle(
++        ZkMetadata {
++            block_level: context,
++            tx_level: Default::default(),
++            chain_config: chain,
++            _marker: Default::default(),
++        },
++        oracle,
++    )
++    .unwrap()
++}
++fn ledger(system: &mut System<ForwardRunningSystem>, sender: &[u8; 20]) -> (U256, u64, [u8; 32]) {
++    let mut r = R::FORMAL_INFINITE;
++    let a = B160::from_be_bytes(*sender);
++    (
++        system
++            .io
++            .get_nominal_token_balance(NoEE, &mut r, &a)
++            .unwrap(),
++        system.io.read_nonce(NoEE, &mut r, &a).unwrap(),
++        system
++            .io
++            .storage_read::<false>(
++                NoEE,
++                &mut r,
++                &BOOTLOADER_FORMAL_ADDRESS,
++                &dev_commitment_slot(sender),
++            )
++            .unwrap()
++            .as_u8_array(),
++    )
++}
++fn run(
++    s: &mut System<ForwardRunningSystem>,
++) -> Result<payment::DevelopmentPayment, basic_bootloader::bootloader::errors::TxError> {
++    payment::execute_next(s, &mut R::FORMAL_INFINITE.clone()).expect("next queued payment")
++}
++#[test]
++fn native_os_payments_and_revert() {
++    let birth = hex::decode(BIRTH.trim()).unwrap();
++    let next = hex::decode(NEXT.trim()).unwrap();
++    let parsed = inspect(&birth, CHAIN).unwrap();
++    let funds = U256::from(10u128.pow(18));
++    let quote = check_payment_authorization(
++        &birth,
++        CHAIN,
++        U256::ONE,
++        &SimulatedAccount {
++            address: parsed.sender,
++            nonce: 0,
++            rotation: 0,
++            balance: funds,
++            has_code: false,
++            installed_key: None,
++        },
++    )
++    .unwrap();
++    assert!(!parsed.value.is_zero());
++    for (initial, ok) in [(funds, true), (quote.max_cost, false)] {
++        let mut broken = birth.clone();
++        broken[120] ^= 1;
++        let from = alloy::primitives::Address::from(parsed.sender);
++        let mut queue = vec![zksync_os_interface::traits::EncodedTx::Rlp(
++            birth.clone(),
++            alloy::primitives::Address::ZERO,
++        )];
++        for raw in [&broken, &birth, &birth, &next] {
++            queue.push(zksync_os_interface::traits::EncodedTx::Rlp(
++                raw.clone(),
++                from,
++            ));
++        }
++        let mut system = boot(initial, queue);
++        let initial_state = ledger(&mut system, &parsed.sender);
++        assert!(run(&mut system).is_err());
++        assert_eq!(ledger(&mut system, &parsed.sender), initial_state);
++        assert!(run(&mut system).is_err());
++        assert_eq!(ledger(&mut system, &parsed.sender), initial_state);
++        let result = run(&mut system).unwrap();
++        assert_eq!(
++            result.transaction_id,
++            hex!("40c9e471f70eca589e682e46e6bbbdfd6f6b667047f995ba9daaa710ea641c10")
++        );
++        assert_eq!(result.action_succeeded, ok);
++        assert_eq!(result.transaction_id, parsed.transaction_id);
++        assert_eq!(result.state_gas, if ok { 281_520 } else { 97_920 });
++        let value = if ok { parsed.value } else { U256::ZERO };
++        let sender_after = ledger(&mut system, &parsed.sender);
++        assert_eq!(
++            sender_after,
++            (
++                initial - result.fee_burned - result.tip - value,
++                1,
++                quote.next_commitment
++            )
++        );
++        assert_eq!(ledger(&mut system, &parsed.recipient).0, value);
++        assert_eq!(ledger(&mut system, &[0x96; 20]).0, result.tip);
++        assert!(run(&mut system).is_err());
++        assert_eq!(ledger(&mut system, &parsed.sender), sender_after);
++        if ok {
++            let later = run(&mut system).unwrap();
++            assert!(later.action_succeeded);
++            assert_eq!(
++                later.transaction_id,
++                hex!("19433e4f4c379bd61fe8acaf360b812a305ad4abecd0319cf93572a8fb67999d")
++            );
++            assert_eq!(ledger(&mut system, &parsed.sender).1, 2);
++            assert_eq!(ledger(&mut system, &parsed.sender).2, later.next_commitment);
++        }
++    }
++}
++
++#[test]
++fn private_block_diffs_reopen_with_signed_successor() {
++    use block::run_development_payment_block;
++    use zksync_os_interface::traits::EncodedTx;
++    let birth = hex::decode(BIRTH.trim()).unwrap();
++    let next = hex::decode(NEXT.trim()).unwrap();
++    let c = inspect(&birth, CHAIN).unwrap();
++    let address = alloy::primitives::Address::from(c.sender);
++    let chain = ChainConfig::new(CHAIN, false, 1 << 24).unwrap();
++    let coinbase = [0x96; 20];
++    let context = BlockContext {
++        eip1559_basefee: U256::ONE,
++        coinbase: B160::from_be_bytes(coinbase),
++        gas_limit: 1 << 24,
++        ..BlockContext::new_for_test()
++    };
++    let ample = U256::from(10u128.pow(18));
++    let (mut tree, mut pre) = seeded_storage(ample);
++    let escrow = authorize_from_storage(&birth, CHAIN, U256::ONE, &mut tree, &mut pre)
++        .unwrap()
++        .max_cost;
++    for (funds, should_pay) in [(ample, true), (escrow, false)] {
++        let (mut tree, mut pre) = seeded_storage(funds);
++        let original_root = *tree.storage_tree.root();
++        let mut current_funds = funds;
++        let mut received = U256::ZERO;
++        let mut tips = U256::ZERO;
++        for (i, raw) in [&birth, &next].into_iter().enumerate() {
++            if i == 1 && !should_pay {
++                break;
++            }
++            let auth = authorize_from_storage(raw, CHAIN, U256::ONE, &mut tree, &mut pre).unwrap();
++            let envelope = EncodedTx::Rlp(raw.clone(), address);
++            let out = run_development_payment_block(
++                chain,
++                context,
++                tree.clone(),
++                pre.clone(),
++                envelope.clone(),
++            )
++            .unwrap();
++            assert_eq!(out.payment.action_succeeded, should_pay);
++            assert_eq!(out.payment.next_commitment, auth.next_commitment);
++            assert_eq!(out.payment.transaction_id, auth.claim.transaction_id);
++            // Independently calculated from the Pali wire, with a one-wei base fee.
++            let execution = if i == 0 { 558225u64 } else { 641889 };
++            let state = match (i, should_pay) {
++                (0, true) => 281520u64,
++                (0, false) => 97920,
++                _ => 0,
++            };
++            let burn = U256::from(execution + state);
++            let tip = burn * U256::from(1_000_000_000);
++            assert_eq!(
++                (out.payment.execution_gas, out.payment.state_gas),
++                (execution, state)
++            );
++            assert_eq!((out.payment.fee_burned, out.payment.tip), (burn, tip));
++            let moved = if should_pay {
++                auth.claim.value
++            } else {
++                U256::ZERO
++            };
++            current_funds -= burn + tip + moved;
++            tips += tip;
++            received += moved;
++            for (k, v) in out.storage_writes {
++                tree.cold_storage.insert(k, v);
++                tree.storage_tree.insert(&k, &v);
++            }
++            for (h, b) in out.preimages {
++                pre.inner.insert(h, b);
++            }
++            assert_ne!(*tree.storage_tree.root(), original_root);
++            let account = read_dev_account(&mut tree, &mut pre, &c.sender).unwrap();
++            assert_eq!(
++                (account.nonce, account.balance),
++                (i as u64 + 1, current_funds)
++            );
++            assert_eq!(
++                tree.cold_storage[&dev_commitment_key(&c.sender)].as_u8_array(),
++                auth.next_commitment
++            );
++            assert_eq!(
++                read_dev_account(&mut tree, &mut pre, &coinbase)
++                    .unwrap()
++                    .balance,
++                tips
++            );
++            assert_eq!(
++                read_dev_account(&mut tree, &mut pre, &c.recipient)
++                    .unwrap()
++                    .balance,
++                received
++            );
++            let before = *tree.storage_tree.root();
++            assert!(run_development_payment_block(
++                chain,
++                context,
++                tree.clone(),
++                pre.clone(),
++                envelope
++            )
++            .is_err());
++            assert_eq!(*tree.storage_tree.root(), before);
++        }
++    }
++}
+diff --git a/api/tests/fixtures/shrincs-account-0.hex b/api/tests/fixtures/shrincs-account-0.hex
+new file mode 100644
+index 0000000..d05a81e
+--- /dev/null
++++ b/api/tests/fixtures/shrincs-account-0.hex
+@@ -0,0 +1 @@
++06f90355827a698094bf5d9ee295e5594811e5c8bdf55314f8a006814af90329f902b50380940000000000000000000000000000000000000102c58307a1208080b90294ac713cfb36ce8c8142a0693bf00cafaeb909eb92d0def54842fd5409138b33fe000000000000000000000000000000000000000000000000000000000000000065828313f3b1d429d7fa7a6be9483927d7bc4f9a211cc42477c6ce733da5310c4d27ce5575370c73a2f89622b223d9adfece9affdccc5a1b83558e7185444c56cd0100168591c6cfa5dc37ae77e39cc11f038f904d5b436ce47b545eb6ed0d7281be2ab0db78b29bbe2b410035c118137ac6bca158c2b08601d8641eae8a77a7e660904efa8acb64e06ff2e8cb269a51446abee385c9dc75a02356d7f493b7c3f1608d00779972836e24ba2cb690946424ed55b935561ea71bb61fdcf36859e2fb454c2e961f36f843576e7ad316bc4da84f59476cfdfb4247df00a62b496740825b77acf62403e7002e6995c701a370532dbffdc780a705e6a060676bda28d6de3875ce700b2aecec9c1521295f0e15876c2658962dbb2b781af56c5ad926d6bf4196b4a4234d80ae3b5ce0bd5bbc638ff541dbf2509369910affd4f269a1bceabc678b597e352cb7b5ba20e87adbbea54a04ac74ed3d6062eb4f4a9d99e9ef15120afaedb87bd788fc03d24a64f473308cdcb2e7f32b5902f765344f7aa9f0c03b6059e6648e05d4a7f9504dcb5b15d40aa52c817ce722568e489f9d5e91d0a7d2f4cd651eb1fad4d0919e93eb6d3d8765bd7ea83a30838da79b2b72b41b823baff7e515854b5f3f165990fc476f5b2501201f60316388704698e0bc55f0068e57438ad405d8f9d3fa42f0d4b2aabc6a88d3393f6b2c12b6f5e74f9c680d75f3c92b4d194a3138f1819d55d879d7b5e0b8b5718f51c234210aa001d61a80b59e5696a65e8ee91d3451a3abe426ed7c7a5837f94652bcef1a313fd002eabb78996e916eb59008718363bec78d6e42de3ffc5cadf84c010380c5830100008080b840cebc20124d7127df6d5e6afe7376daa40df2ff444b05b93430ff2d458f40cd3bb3a3dcf39e261ad27d6780632f920516740b670c0ac69547d12bcd226032a746e20280942222222222222222222222222222222222222222c8830100008302cd306480ce880de0b6b3a7640000843b9aca00c0
+diff --git a/api/tests/fixtures/shrincs-account-1.hex b/api/tests/fixtures/shrincs-account-1.hex
+new file mode 100644
+index 0000000..c858737
+--- /dev/null
++++ b/api/tests/fixtures/shrincs-account-1.hex
+@@ -0,0 +1 @@
++06f917c2827a690194bf5d9ee295e5594811e5c8bdf55314f8a006814af91796f917220380940000000000000000000000000000000000000102c58307a1208080b917010a81254a5a00710cb3625eed1ed2146b8e761c906bb4b5c96dd0264a13c8537e000000000000000000000000000000000000000000000000000000000000000043ba0ba303cf58d553de0d4af21dd360ab23cbb1d71dc329de42d48fc603cf2654da2857eb659ec08c6cdfd33f8e0c78ff241d2a57a402f2ca38c218d42fe07cfa05d89cd0dd94ac53a57c47cc605482939bc7d4a3e4e818e3bf51c751bde35d5837f9a669ecdc016d76639f49c2bdc13525796201b13d97585b2d5339766f007fcac4be22a100ef26df29c1008e85cf37ac26bc8de5462185447da229bb47fd7b483205f41051dfe85a7f82ef5fa378b4ef8f33c69c549fd27664a34d9b090b9d5ba7f21db861fb91132d1789ac7e48f3a97f8c606e47fc4c5a287b95d007a49c724f926ad01716276dd90cb5c23f81f4672d994c4ae4ec3ad937e79cfe205d53709e6ff4013a075b9c70f509129ee4d9a163d5b91c418ca43e2df15617d582927f4091bae01145ade59d8b5ee14d2dc9c2a1ab109cd05d54e95955651d9f8e68911cc972fcb1cef692d5eb9a64d57b08398cc61963ff762e495145119a305b82e9e55b08e0e0792434316eb58dcdc2f9cd78e41b9ea472cdb4ebbe984ed1afc1e24e9eaefb80df76f7b1eb7a148fa6b7d557d038b46d94ac65ee0b2f9cb07182ebbb5f3a94602132234f14dcf22304fd8eab2c7a408c2a2770576e73af79125519a4c65c818f5b7400f3ee1299474f589198eddb2b345413873b6814beab9e0cd084b0f8fb2a965473d751a6d73dfe6d8f9d4ae7fbb382011fe80ca9a7ae044aaff79ee04c5b219aca7c523cf7f06ad333152691853f0f2174a176c609bce9ec7c2c6abbd491050cb5db6b05686c726282f35603912ea2e9dc33883d80cddcb937b50308561b1b2e5e6fb53e022c4a8b688431b5e7773dd85b45eaa05429601e192d8dee39404fdb5b69d1160b1ca5a31d08df9fb65584c3c3d0c741ff71c8c2f34ad33d9e238a2e1ff1ee890c52d093cbf81515f2b2efd902b76749d97c31302544d2402a23d06ccb563d16a3904215bc920b9491d33fa59376e8b0393801e395c7820db692b4de782b3b6308f33d08ac525bf5d0542b25698e141dec3b9d2fc4a8b8cfdeb8fc3c913d0b28fe98b5218c6115f14a84bbd3493d89687015ead247b1e478a8e5797bb9de411ae378cef78d4f26824989c043a4c9734c1e403efce9ae7b6363e172d2d026aacfd1bfb9ae9a674765dbba2d86cff29c0323b9dc00861e736c9c9664c52f34c587ec43c57254dc24fdbbb62e4d833bc2b9de5afa1b78dd9eb7582469b692d65674c3fb4169b2caf3743fafefac74eac3b4d8ebe229c179b1ed7386f66a90bc823f0272595321dc3fbadcafb358f01b4c9a3d8eb81402c523eb75de5ef293eb8bd08e100849dc5f6388ffcfec6a4bdc2a36fed099d2f62a6f1fbaa4038131e0f13227454bd49ec1faa1e65618ef721f0e5d24e7960aa0b06264172c46aacf5cd2879d63efed14c21b307d7cca0f3d52349dd07850700d3a18e55768e663e2abc9e8d4c8937fe690d74b7f64111df4ba5f3e02782defc39779d1e3bcb5bf4c2096caf4b79f006eb0dc9c358e96761728f3410a4230c07876893d7b0b4fafcfe46fcd6ada9ec44f6de09ef90688e63dbbd5cfd95424e4caf2195a5dce39ba60e3c5eb1f0b9a5e51c992bbdaff37b6f423f5b8a3f10858efbbd2d1de5072bad7022c131b156cbe9ca022d1cbe33f00cad6a8b9c32b8dc50bb0e04ddc0617a9b005be9228a3005c3f472251d8d1830418924d2e7685fc21a474d2ba10ad43e23c9e4688d6ebb44f26612a3b0ac596a2145b26671c09b040dfd023318ee4aa0a527663b46f091b8c4bb55bb1d0cec91c24ee6d6b55d15f72451b11cb48f4a2dcf73acfd72d6882f48cc94d516701ec67ae4d4f3f6e358d2414310c00b96c0780f5f22736fd2159904cb9d111b2bc3834f1bb75fbaa2ebf84382284f3d56ae583dcd0f50b016db1d2de3ea3fed6684257d3de08bd8625a69a1ad206a9ffd759c638f32023795bf6b712360bcead4ec5797471dcf9b86ef412809bcd7a130e769f6a369b1ddd436a98545b4b69ade6890984914d23ca6e65bbc069fcb4a068e88d981f42c1368426d1254c7874f49de364cb273a442d62ee0649649b3474655caf0af4c52cdaee1c466206ecce4d250047a9081267ffa1436ad6b2af99fdc16120adfb09f06a4e04211a523763a4eacd81612e8298f87e0e39b885ac1d0bb22b277ae0f943bd2031b99733956ad1882438c90a9232b564747fdaf1464fce49f1253182cc484fad191b16a20b8fa59c121eb32d02f7b201ce06fbf99534058b8e8c304fdb93f6845a54739f4e5f2a3cf534a2773542eb69870fe9a1af8c0876672660febbd19a69a74cac6a0f7926157175082ee571af296587374e88eecdccd91d2e14a26c320beeaf3bca99bd930d716331aa73f8d05bb2f6deaf663e2eec1af81fb3f69a114a0a8ac2a6f0e2456573e652c2079c495aba92517784841bb7b1dd9519e6415ae0fd600334c67d7e7acd796b8bb3f475c47560835a9385182551035b62778da70b2d5433a82eca3a9763c52d3d8623d62e8ab56b7f4e4db830ec90ba6fa58cef653725a9d800021636c2aabd1f45f7e641cd507f474196f1c55130471aaf8c5fe2b2a02b3bb4068fff27edfc03e647aae2132e2e11cee7235402f05b2968947e5f1566eb80ac8b20366ef4eb1093df68f48fa4d4b046bfce04a0e0065c8973869fd4e31dbfb8be5bd588ccbc76b33a160bab316017ba52f5e92473d3831872739328c658112a067320dc90ce18a91031ece75a0d55f3f82d238def5dd9c6c7345e255fb015d46580d955ee79b3b575e82c933d40fe5c9ff1fb3e5458d4962a5153873e9f3c114cd5898cf74426d4179f5425fa08f272220aa75c3a5d3778f8e7bbcc1ba3c3f6a507f3cf5f4cf4f3554b02b9cce92aa1a0b336a7f7db13a92e74095688db343c7fcdb14b624d4930134da85f1327228a74ec528d7d51fc030ad96ac72be3de58594865130a30e9a6e6620d690d246d5ff79bb72aeec1f0409cdd58f28f7ca48462695be054d67a0c9910a6ee1b8965a4b120e149380c8181fdc17fca98c9b3e488f79e760b3ab64a3e2324071a426625e68cdd942325084d12fbb43232106ee060e4a08ce8c9eb18e77ea746b2840954e2f48e674fe59e1b679dc07e3a6a982689b50b92f9cd0db3a428570c07f956e4818821a8628c4492e22884a45e15fc27a9c77854389019b6222113e698d56c696f2e4b9322c20cd5594c4b47ecd07c18663353e08e31edf3029cb9fc9f08a2cc53fd3b7524e9c833a3568a5ae6c780c3d39bc1a83483d13396d6c33ed436eca64c2bb7f4b50bb8d78e279aa2f63f700c3a515651a3988bc1cdacb5993f99ba5fa312d41b5149dbe6a3b8ad283abc4f6afd569ac7b3f1050067f13c8aa36a95544530cf6a7663fc62de1b04e57ac983f2d3e6fa61d1326b8383ed7e8c5030cacb93c5a40a998386bd5a7879e4e54b4c2659ed4e171b2869c086e9f5e31fd328bd8c4c3c8253f0101ba2aef120c98bba5a9ed8dfa048c281af3c44e15d99199fea2f8c593141fe1eaf4117aa3db8f6f52dca23308ef85cb2eb588ef369153ff3d737c9b54ff8e981fe119bd962c62f7ce35f488fab111f9c00e5afe2434ededf3aa5321659663710f42c5b3fa1d472bb16bb6b45ba5dcfe6de5ed2f04bfb160d872d20acdd918278e9f8e68a0d84f2dc6f2a5bbc2654a5b88f8623b8d094aa902dae9f7f9a2af2739e51a5e0e8157c69e151f25eea99060905f8325ad63778eb2e8c853e4d6377e30fee82f52e9f092b3e3f7e9da4175c5120de290618f4bab45c998fc4ad2a07a41699148e6f46db71dd27c1e6f487ecf2323ab40e8df61da7b4bb66d0c8e9b171aa4fe22011d74c50ad82f76a82289d6eb7edaa7348b0729c721f1ee1b21401fc59908cb9770241a982a3bb204ca7ba0d0a93f16e310cb8e76280897ff434add4c268927f29695cdc76dc55356fbb23d7a510e8de9cd8f82f7a11f0367c6f2fe70833c972b1691439e1b1abd7e799187042248d93af436c838baabd4a79f2ad197d701a0fd71f01b3348d69b6b019a599ea670422029d72b2634e20ca0407e96d5780dc45b65de87da43bdcde57d9d3f4f431b96f0caf2324c34017745ff8fab307cb8257743ee7073f0cb8dc487735237ca53b204215a36781568030151bfba9623e39b4dee5e96c0890ae058e7ad3ed797e41cea1701e48f8196fb06fa74b8e01af10da873d93d3cbab67663cb1d5e2e2f9ce4b447889e4a04cda0841f95609103a335d1ada78990c0d1df43dbc92ee589044804a457946681d6ad1d2b71084f935f13f110bfb2737cd7b744f60e782b9f5536021046ae02035bd0c8597bf0d66128c0de7736bc5b5fd87e17595e3c672af3df4f31b4e3c3daa0c8a592fc379a43954c86374d61ed67351399d9687054abfd4d5492b81e0f995f0fbfd7310999de49b1db1918c46697208062dc058ec5dda78dbe94be24ca5209ebf6355c55d40039ee426d3aa84974183988152ab36084ffee60750072b4d0718aef890fada13ad1191a1e2a920cf3f9f23de8f0335d1ce783befffe975f6c44828c805d6df2d5acaad8616cdc5493321b699585ef9fa81c498f56816126dd34fdce201e7c7cb5e9de38760e8ca15e312065096008e311e2b6ae008174a797430be0493f30774907b54e3ea8f705a9e9df3bfe395109a3e76bf3cd24f6c42e4cab3462025fe243f34fc4167dbad60ba4cc03cb0f8153126f269583d56eca86ab14758ca7819aa0c1a70a9093854016107e8e36abf4065a57e227a99efd6633822508df0db98487dca81284df19cadc4c07d324ff727c335dada05bf3cb07b0f5032acedaedc8d7574bb6580d7f5af23dc57c8fb1168b1828d10a5ab58676494fb4fe1b99f18e01b0eff2afef8adccbe37a67f7f1452e7d35856fab12d772ecb99e84824bf5eb5499714f001f53731013c5fda1cbf7258169973d9e8727f2a205b27c9073b2ca8d1bc8fe95d5d6931c03c378ebf9c2a4377e29465c6f8c9f12c19cb067ae557979e976a2a0ff2c68e73ea19e3434965ac3d5a75bd3cb437484352325a28cfd3983d5b98445b72029d47cdfb5626a6479c1bb7f27dc1d59630f3fb01ac99f531b4b4091e7e0faa52f1d3b2893a11d94e2dbfcc2d5b22af473ef04f3702dee7132e85467bc8ebaa123b77d1d2077ae580712d5bc669ce18b4330406004f6a16a47cb69ccce5bc94e3bdc9f3258d8755de53484456d19c603d5caa84b2ae64332fd4178b903684ecb8d63a7be4e94a6b8f1972d1f17f709bacf0bc2007a84ff793b1d38a4087f72fbf017b0207d7d837afdb603c21867edf00887442ce5c2705f5a96a98fd52591335192e5745d090cc086ec012116a59d0eaf3484fed2a6584e88f83b7dae55921a22b5f0c91342c2fc513bba5b8ba2652832d08ad34312062ce299e05204731d637306a383083a214c19a99f2540886a2b046e68da49d6427a3e629abfda03aa383b574e19458211c0e95e3c2528fd5adbb90423c3fc500c612176acbc6c1b9cee8051ea34f235cfbc3a603a1bbee8fe162929889f5f34b2adef2d1a64d785866bad4dbff457d8e8af9ca62a979e3e8823056fde6f7b8752581e57b2077d44bf4b42547179ad92304435004eaf381b3c8c9200a61907e987c9abf8fca7301a732239d22e1552365fbb55d8b5b9be167f5b7e02a7017ef53c9bd72961c626087e96c130860fdf5ee1c68eb9194f92281e82540a351976dcfe5064f5f86cb620829312d78a646619bacf481385eb8b18783a8c17bb6578a85a173620dcd1e56175251f719528018d1e81543f2f03dfbe330f7368929a0c5af215e275f8d19c35fdb48e90094880768e7afde6715198ef7ed875899382ac89a61da56480ee8bd167db2ea9b75ae17d2883ff71873609c208eb15850e9502cdbbc97b70c5c94b7bdc077fb302fb6003c17e1ed4f45e555825df3e089371072b863299688e5b48bd1a08ee0823f20a912371fe1127538836e2b349c23ef09925771ef75b904ee074ae01654e34e7a07d24040db97b3511aced923c250140ca67b8e3db575224b2f9efdbc2f5c1e6cada0e509fb1f46a27aeb8eb829a63bfc46ea9f5f19fc788355c0472e299e4eea4d1920b6c020dd40ff3545a46d55804ad355c23e3ee14c209bbaa4a33bb6aa9c246bb8a40c1ed591efee62d4ce6601169a5384fbb80e4141ce20e06ba7b9db377ccd04f2e8f82f0ecd786248d6b0847f81d818eba34cc956fb68e10585c15c59868dd53eabd552f65fd3805b4dbe0c5547d2f3966ac3c01fdab9fcd36b51cf47a368c594d46f25e1bc0abd98b24b6f46dd44f47c87be11eae8ae646b685c4346a8d3967998e9c4c0f96fef61e405d0842b9afd671c934c208855cf6eb7d1b6f80b0fdf1e58c3cb47d108edff9373d940b0fbe19c5cb1cc100b22df2fdb93818db6cf5155486ceeb9580970be7e0a1a185cc1c51ab17d98f72f776829081bcc1865d4790365c570a028d549f5c9ac3fa185c5ca7ad3a0e9f9483e3444464fa72f984bb80d493bc64dbcb0ce6717578ddb54d90d76ad8c2dfd9ffd66e5fb973a8608e638d152ae64d8961386ecdd456dc630903107e315141e4e54ef7011d0554e950379f6c4dc3f76d4e95312dcb779d548403dae14bf16d30f73753d9b535df2efc3662ea86fa5ecedee69924cadefb32506b7a2627b84c036b1449d1b5d3c62cdcdfecd14de1ee2583d798f3da54c0a40607f6eed8ce93ffd2a70b7486037f94dbba6c08f65e39c3c2fc3ddeb1de67942a1fdf1a7b879f6652da8b4e6b2a966f67cb441e493b331ce9f5846455efefc1f78436df1b04775da87cf5173895c39f9709d01cfbbb7940dd733af43ba8c9c4b4df866fdd28570b07cd45ea2cd8d321768e630ea8720ca1e78797962da58cbfc82152f64ee681152042cc2adfbee71cfb1d3846708bbb2900b6599c645c3a7fd01bdf68a79c95b0e053300f3ec449da38d86cfb36ab0608ca397a8950b7202b68974b593edbd4d75970e4a13a75ba2d7e394a8d0ae70b93e81c105857e91cb3da7b6f97d0b458cb321fb3c705470d4f19b2853408d3be993c0a407e52c8207ad615ebd7fd2e9420b0c7322979a3abafcb5126f823d2bd7262e188329d082ad9ffe2a495958975bf4b6ed99374859e02ee98f474e97e9f6fd84430a229defc729d301f96e3c191887e50e599103900a190c9c10b68e05119f97593aa6411c204665c28af9bd663ae77610451c7de8e0498f2b71da5212e9014f10d37762915591c3a9c2120f72b26427c0121a8b3f7c69d506a1ce07385f4ae520b66558b9f66ffd49294b3ef527983f7edd6d006217eb69f41ab01ee870ee5b6cfa3b6c0fec6dc8c246316b91ce9e4da2f702612392088fff6887df0b847b41227ee1d50b3210acfa4e45fcea30d79a7d631a5f5d2a5c22f8f75546f85238f42b051bf5e805b45b055fa713791d1acbb95b06118f5f016a92ed6369bdbbb1223d3fe04f3437d62e1f8b978a60aeb774228e694ec1434b9e75c94550550a20408c569d585f6bb9dc09efe8726ad3b6d49743b6dc7bf5b8cfac7a6f75ef08c446f7f9feb9e364cfa848b6c5b9855f850aec1ddd4b61e045c96542586d5972f73eb96102d67f26ab3ff30c6d8c4cea64194f0c1cb64a8e07ec119b504f736f79826f58daef92cbf8c592bc209d2b84b5bd76156b0936850e8cb8a874b960bdd609949cc85888648ae1d255bdce8cd21b9c4ad5ac94a5b3ee0074985d03c2f9b10b8e9398c96ce7396b9051d90f8881646ab27ce9264d5da36e662de2371bcaf634629460e6ce45543b775c08952f98611a36964d6e95ee495e8918e94b0b60310938f98d64b4b684e2e7b7603382b239a8f1a4cde2abfadb63c2e56540c63a6b43f83063d989cca4333cc4aec65f8d05238f38d9147fcfc19d2a4c36d6a3dd30e94993132893971d60a81d48d5c1432477f497e7cc8d7d5f2ccaddd27f95d671369dcbbf9b07d4b39a49a9cf6e44bc39d0240415c575d8e07886812c5f09ecbdb96d628ce7663ef871b1bf61895a2586659b7574a84caacff0c15b20cb5fc7be0570832a999b39bd6fa2a8ae74dc7e6f1b12329e5b7508e168199dc692ce27f634efffe686ce526fd51c57229eb2fc12640f18eee0091e3f43c2f6a8f084b1522a2735c5d469fec2f6a7e46ddd8895f39d60ba7f11f6a33a9caa392523f5cf62d7f84c010380c5830100008080b84048ff3b19cd46e9ed33ccd906cd134472b31fbb49a022b6fb545f72b67d927a9deb8610ac6d69bcf484c90ed6cf4d63d4f964caf4876e395d9d5302e2dabeeddfe20280942222222222222222222222222222222222222222c8830100008302cd306480ce880de0b6b3a7640000843b9aca00c0
+diff --git a/api/tests/fixtures/shrincs-claim-0.hex b/api/tests/fixtures/shrincs-claim-0.hex
+new file mode 100644
+index 0000000..cfa41d9
+--- /dev/null
++++ b/api/tests/fixtures/shrincs-claim-0.hex
+@@ -0,0 +1 @@
++06f90313827a6907941111111111111111111111111111111111111111f902e7f902b50380940000000000000000000000000000000000000102c58307a1208080b90294255d85e2b214b8336f04ecb990a0b3f97a2b1952847e646472c841a462b400c10000000000000000000000000000000000000000000000000000000000000000505152535455565758595a5b5c5d5e5f3a1d23e71c2456e5bbcd997a62474c192b65995caf2dab164f257071c23848bcfeadeec70b1a2216f1c41c3ccad6e67ed4010027d0898b9e6d4e0449c46334adc03d341c6e0d3d38e0fb87fe47624b9cd546661965f2a3a8b776225a4351cf213800c0f9fb5e85ce1dd8d3408e673ccf949ed740e9350c89652107f310115e6acfcb7ad886c1429f10f6eea6b4188ee2124527781cb0cd0f09f4ffb304811c38a235edeba629e58415293fb98a80c14bb3bab7810547080c7f5ffe14a1e367e6d67f67f6e4d93f12eba7f075daeb0fdccb671c49c391290f4813315718a144f033670a04d568b88cd99a76fe62aaabd07229e15ed2687bd7af38e95ecef19ab36ded1eb5fd04916b75e7abc569ce0d10b6ed4ea4e64ba3f4fee1f4774f6595f933929a7d0bcd819799d3539cb428fc35ec3abe9a53c27e3f930a942cf621a1cae1f0bdb52f714f8340633cb31e21e4a93692aec2c372a23084a19e5013385753d9d5e6555813a39e6231f208a9c7e6862a372d2670679da208893a9ff94ddbbfb3488e3f7e4743f45a5dd81f5672ddc591d741bd963e88c9a49bf4ef567b13d970081f8f740bed731daac43600f01ac0ebbf768cc13e07bb609cca4740cdbb68be6d95a2dab1e3c42622b277932095858ba540c881c8d7edc390a97595a941744f4178351c1c5fee82fe74e3ce18af68f63246e61c8e4fcd4950aabf40aea16536ed63b6eda968a168677bbfcd7d8c88b11d314be7c8612613b167e798db0649389b1e32a57482535a13af1f0f6b5cabcb5446fb245ea18f0300a987720013711d5e5652cb010380c583010000808080e20280942222222222222222222222222222222222222222c8830100008302cd306480ce880de0b6b3a7640000843b9aca00c0
+diff --git a/api/tests/fixtures/shrincs-claim-1.hex b/api/tests/fixtures/shrincs-claim-1.hex
+new file mode 100644
+index 0000000..c7809a2
+--- /dev/null
++++ b/api/tests/fixtures/shrincs-claim-1.hex
+@@ -0,0 +1 @@
++06f91780827a6907941111111111111111111111111111111111111111f91754f917220380940000000000000000000000000000000000000102c58307a1208080b91701255d85e2b214b8336f04ecb990a0b3f97a2b1952847e646472c841a462b400c10000000000000000000000000000000000000000000000000000000000000000505152535455565758595a5b5c5d5e5f3a1d23e71c2456e5bbcd997a62474c192b65995caf2dab164f257071c23848bcff365a8caa836a0b9b24e3114355be00267d3eed228da92f465df24041b2cb4f714f682ff7f30ca9892f394b223d89eee189aa51db0e20647490a12b46e05a22cbc24a0ad0b0bf2c4a60f7753f93d391bda940129f0ae90e9c9550df61c5e6042dae3c30e76e33e4eb8d5286c0f32c3d0953e1a687307b262d0a975259ec4c4af5f200708d038cdde2e6bec446c7bedd7565c1592469606f68ae604c644fe2c05b94bffe0dabdeb21528b61467c4a857c6a6126354b848f481fe032f0f8915edf32a52cc81d3dd7fccc03b4443694b538e5e6caf7c69e46340744291ad50c776cfe2c2850ba1c5709316214680c805af26d7e2e4541cb64ed2b1b920ec9b597a89eff4c1d768fe90cb2e1cf87d0125c3cc616b69aed4930ac77a5ead4ba3191c8c0cb6f7c72c34e13b455b06e602cb15dbea32b7167a5e06ee06f5377a485a29246f1ce3bab7dc45554ebd276bef20fdeb3b9be970e05466e89f97f62055c97e8ada725f59e43240a335caf41e51e972b8aafa2e55aad254b8c3f21c1c404ee049ad160061b81eb4485a50425fbc60b2c7347c34b4d28772467a65ec2f541a92223026c33309b6fd3e862816766c754db06bd87427c3874af723e9904f51a50246f7bf2e9286da46556a84b49633b5449eadc42d78eccf8820b960a929e19daea8fe98301d65ef81f70092e286bfffa0731e603ad599f3279055808d718cbea0fb5925e5b176d97fddbc33c769b932a84421bad402d42b8af8d7acb8b75c99a885d739fcc437f7775395675233c34dc1f83912ae1d0f442de4b2c8074af33bbfc084965bdfa8bb78559c4d16f148c2ffc150369a3319de8615ae8907f92b8cdb0e2e73033e22cee154821ecdc0e4cf658a9631533334111d5c490b47dc1a639de7eb5cfe081099a8af297fcdbf14f3d6e5da611387e6e4bd8b624c53b21a4412f9e5afd225b35ca4624fb8d765e310b8007655d05e398c64074585f23031485f8d69c86723064945c9e0ed8d591b2f1ca4296666943937ec0c489b31ae4545c3282751328713024130a9e4ffb2f44205f4ba00b56a11c09c6db325a1be6841b9c9bd786a26944bbf57a9588f0e39fb226ca703e090bb2421d8d79ca67c65285a1b9a46150b1e7f1fe4740c084ea4f9b472fb9c568315bc11529251dc81eb4b4f697a2db8ccbf691e1d52f6c65ee92c470829981a665a59dcaf9e341865711e7a370ee8660009f63f45bff3c08de7d8b668ff9f8306b92c07de73acf59d172b49f7e81084dc86607d48911acc16193953a7d2af416eef04cc5d1a5318fbcd576b381cad8dd7297835e2ec20726b954ee2f77aaad55c0ea062a87a5fdd1ab0a9f7a139292cfb596328131f4cd415a95fd862daa9d5e345b461d44c10a0652041cb1054572117d5a29e1e73006b4ae5e824a4e26b12476e741fdea8cef1803aad4bb16b0a4a1046fcaaa175fb5db306ced06e43be7f954e6716531856a09b4a03767cf9ecd428f9d3da59129e77c7bd06db7781fad643e073e4a8a7b2fa0b083635df2df24bae2cde623ad144e29daf878a384070e834c3b0cf78f9c3905a9826e501d72fa4c95110702acd19e391bd3eaef25bca2c333e77b7fee340b5bebe5f168c9b2c61f78ed8a1e2c142814f7aa99467501d0ef92e2450bb708d37707686e0751928cc3608506ffaa21289d0752eab45ca07b85b505f4739551d19b775b75a34cf31dd0143911e223ecea2dd824229cf56427e3963b085c6fdb1b890a6d1ccdaa0de2b4860c8ab2ecea5f8e0fd5b9c39db33dad713ef1f3aff8ffd662778d67cab9f470f6e07598f7c513e32569b73ceba8afaa3d54768b36b662019df3577e4998c1a78ba7e55a6bb8f228864cf99e8e95e84ed48792d40d42569a2d2ba511f2bf83f8a96345a92a398fceed0476e21c54f69e60975c2bf177862dcccf782c8722e7d7347d7d59a362e46e99f2cbb2a8b86a64b56291b63e9ae0852997e9130ee8a83d47c0028986d7d26418be3558276febf6766f7c7df7225aef477410855aa6878a987457faa37cc2591b839dd6456181a5d97d28f1d9c71ea8266bf962a5ca841aaaacde6131df1d39cfa69b8c5d25ea54152c6f2a9a93a18aadd4f97fc70037bd1f1960997f7bddc2c84d6d44b9dfacc5c74f67a893e65b4b2e041e8fc24293a7f7e1b07380f6d3158e470677af521703b6a91e195bcda6dca373cb302c6cba3c1bd0f407de02390ec49a0a45294e9d20c0a24755566b31b4d6294b5a04bd5b70b25a6e64549ecfb767c34c8e92fb3d2a573110e7e8e18653d741e1dc9ad8d09c14e0d40bcb53bb0cca5dc42f8fd006851241e34d83906b1f03fa955381cd6c03137f351467a23ebcdc756a57ed78ea9749bc78cd41bd950214ffa80ae8d8167d619282981922f024ae51e2d2705754395af839eb2f579a802a3dc1fff917902a93f4442b263876d72af5373e2c25ca61d2cda805b651b4ad4896f6437f726292d3914eef398edec7ca6cd3b3f4da9be45651d3473f3e03d917f50df41c80bcb306d8b03c50937e16f02a9da017b301124c8b94e0e5463b5c40a06e87de8c8bcfa101e5f64c8b5bb55be0a99f8171f14bd5f8745d139a19c945bb1ae93659cf7918ea23cdf102d7e8ef5544602cacb6da1740c681a87931cd5b6947ca5329d43e50ada4bd51734053c7adc01059fe169f6380e21bbbb401d6528b14378517c62416abb38ab1241d3f5a29a6d6aa1eda347410fc434393091d3052508683d0ed9e7be7de885f77c1a2fc2b3455ab933d73c74e99ffd6532d0ad3bd1f3708dd8225093e522457d5f511ef1e031bc7882ed929af7d16b882c2e520d81c6566bfd12a48a225df0938660ab2393a693a927fef20a5be30cba0c9ce29bba5a60deaeb3cc2a48072ce1ed3d454738f4c59f0bc65c565cd1dae880739e561b4f12c7c185d277391e73104c8132597b11df588e09bea2cd0fc2b08de01ef24b3a1a2173c759aa6b1189901d21fd88883bbad09b7628f7ccab21515d2412363623db5f484554edd21a1cf331c9d2b133cc62f600bb63b819accec6f77f25894f50a9edb8d1939e4c11d79c2cc1d992f852f53db45e1a4e806afcc56a2fe2e7a6b48fe3e7f31acb5e6f4a66534529346111680bbc559af5afc10ad896b2e3a1e629af2f0e6e0e1cf5932f9a136fd8c94cdcbe2c668c1f7429539cb6a8b414507c0ffe148673b78256d74cf89d4dfda3e6c5ba1f29ccb0063f220d377d4eb86f7a3f6a8aa3a904cc36aaa57f667606a1baeb3926304fa96bfa36ce9fa1fe065ac6ebc360f67f1bb69c255e6a34ae834bab6bea787026ba0feae35fc3223d8d4177205e5c26eb7303a4bef1fe037d836960967fcd59811da33f1a790c0de249609f91c4030229fe690165e0757cacfce1b62300dcbb6291bfdcde4fdb17134fb86ee81e009c370ae0d5131ff558cdf46e92949fbcbdb026e1cb2afb3370e8bc85f698d3b86658bc4138c3910c804cc77afd46e9e7f3b0ef658e70dc6ea6097aa3e6eb352ca69ac227cd35cf1299ffe37672615bde52edd3882b432ad462247f02a3c5e72cd4b7b1b0f96c44b3ce5eb1479a0b9f2f21f4597d9a41b52d0b1faf287c11e8e498fae669dcf996dd8533548159ce82a3d777da30d7cbf55964a622775fd359f63846e7a36c07cb0d02283540a55227844d8b8ad8b3e60427fcbf21e9c5315ad4b1cbcf941164fcbab449aff0e8c7a50746ff965d0c37282a7b8fe528df83a50f0a3e9a26532646eace705811e1a88013d508415b446237dd4f30ed647a6a8d8e257cca9dddaf50c9be888737d1196cc4c6578ff86f18ce7c6600326aad14962bb8e14d5173a60f1c68b691045e5252d892b0dc8fff9e0c71d550fa42219ff476cb0582c5ddddbaecec49f4d94e5529bf943d70207284bafaac619920cb14e646fab5f0fa43a1c99138f19b6a90ee7d558446b89b3172b9c97b63f571e22cb7859c74450a2174bad87229a21fb02d89cdcf7e81cf6914ffa6de9088d4be50494425347957d657f37cf4e27df46c17a5c7cf805df0c343cb1e8a1fea47e67de15698f7db711eb1e2f905df2fd2cee4dc422530ef5eac9b39374f9c79aec1f334c6ee0b9795cd4e1098830f789bd52a3db76e1b5f2dd8e28de33d57b3459bed48819de93c12f7e780b589a973ba0516a4e57fae16487496e79832eb47b82050a11ff2b92c8c27fed25d50186e7836a4102154f6665f4b80dbda3e79e0d8a686b1864f015da3596a92117d63ab72415ff6d918394b483c8a9b51e5646c7156ee3cd97ac294029339e66dd6b1a985fd71c4b0f8cd9813abb4ae7f8bb35ed699290ab3749e95da244d6e91c8c31399a343e73c114c9c227b8d924993aa82b4acca80fa7343294eea315405f3b68e83b121e0a8ea52d2fe22d09c19fc1c7622ce8249ae993d85797562e3b1280cce6a86da22f263c9ae6b84aa87ab0d2b35fa1c66d926e14bf3b10e9d42cc0e3295f3e353e68b921a13bf767e817d982b36dffa4fcb18d27f8344982840a7e26120a40277c8c5718cedceb5312c80708a100567b47d20a9cc2e2cfa5a7a3c00dfbdeb2fb416ca4d25393d4bdb2870430882f461cadc9d64904f3144d0b12e7fac29464cdba3b2cdb28501bafce29228b830c907e1970c1504867d56d87c6705f219dcd1ba86d4d0efc7a75a29f6473797d92ebf1549bf49da862fae0bab5511a4718f3cc5477d6792e6f5a6a2de25f9f884df74386f08e9898e2ee88d2b763e457339ea45a3c03ecb9c0db7601f30da08b84a8fba8ca1c6a61a43a5c62b49cab60037fc8221ca527a6ba5b21ddf78077abd87a3c3df319229881f28bbc86b06530a3bb6192d39682deefcdc6bd63cc5814116142a412085661e245962033c653f8df39af2378e8bed892d7246685148a8923d197f32defc7eeed4e40448b94aed5872081bd8e9b054ed0d2c3b027ec36599c8e19df7eee1acf4d57b079dd2681b95ea8f7e6aba03f396d0118d767575426937235f051147bf9c78284290615ba93fefcea0c03d5c64a8561ee10333c54bc9d21ccc295244e33eb744d8e424e211eb32c79ac001fbd872da9dad25bba9e1c777a51036a53c2e02080d18a19e1cffd10aa00455f95dfc7fa42cb557c2e013de3e18a7ba24c7b031a334d0b3aaef45fe3e2424f170a0b95f63e0473ab0837038dc258717e961ac4f2233d35a3eac0ff5722bf945c729c78b2f7f84e0234c6e9a53e8d6b4ab8c9fcdc4508e2ab7df1130dd766d5b0eac684b89a8301417dc571ac73ff0bb888e77a12012c5178b92a56a4124778606abb01cdcb561a7669e0621142785c43dcbe5634592f582c871bb036f87cf37cad3dd02d60907f6af838d9f738a35f012bc4075683bb4b496e9429d27851d829a3953a5ba16a1377fef52b41ad0aeb1e39f42db9dd94c48eadd7f98b5c3057fdec6d7df4c52879e0151bf02dc322baee623b54b57fc16c5a15e16930b1fe8052efab69d89f2d6a85b22965a40fe0daaa4feed7e2c0231c56213dbc80d1ac0894ba0e0d353411dffc8de59cd6b54ea974d10f3fab665af08b47b40a941713d90687277dea1e8a971ffc1d10865b6c2f390c61b25825c339631519508df3b2c7f68c55c9c11d9b4e91a54d9515a098a3a4fc84c273b968fb8a123ad658f258b1d3f614ff62f2eb7cd35eee1735724530d45aa2abab03ea987855541f26e7afd5978887a0a38b6d680387ece10d92c97ecd7fd148d690ed666d9517f07a13d49feb5924f7c2fb7944f9c18471b9394da63f151e09cfe01e3cdd6b6c161598d5f413d5ddd4cf2a0ae4f5003b343005866cc135f71b5d572549eb931ef5dc0839983ee2d8769d86ded24c755f719d39d2ed56d5df0afd6f36de3d01eafcfb82751efc4271c55de00ab5c1cd3b889a1150e6a2066d7f05f9931dbd5690549ae545ac52b6eedb1ec4c3dc1e5df271f93c45759b70288b0e0adc046b29c5eee2ce802a9d376efe3489beefd45b448f1199dec1f0b280128830f3e00f699b5740f61e0f71c1eb84ecd9124368d642c6a9b7a14071690889a596e9a873384e46ba8dd89bc9f3d19fd479456eec21ea8564952538c7050e381ef697bfb156d5c2f1f245a107b26db45f853532c04acdf2be76fc2a179fff01d1513d7df8649022f3096a376344b3b450cba9d55b489e1198494602436eb98a0ab965d7be470e6e522adc15666cde23e67ce9ea41a2ea1807e25c5439e78809dff519b4e398d3a2c2bc74fd54c5d60459ec3cfa29eaf4062cd4af6631172681109e71a465ef30760632c729391b7613932f9435a04b931cb9e015217905954e0e1650872709f04f62fc9258949846f0bbf4402a7eae251b206f2e896821e36a7666d03373a86e873afacbb4cc51e0ecc7862044547d9a644c529ae434d1745414ae0b0b391530f6b5a6ea7ea31795c0022a11f11f81a2fe4433159d97c584532a78b5f29d053155650a7e64504647b06ce79ff2b964eefd31e0ffa9610cb98b5a8334895a1e3c87c483cc63981ddc2f155f3091644d1e345018618116237da84651d18af5e4aa2064ef08657f4a002278c5a5b02767e7a4ed5aeb5348585e90fbbce52b3a65481fdf35c381a702c60068e58a303e434f7731bada9b983dabcc69bde66c391331240ff321c5a56031de8ad80de4e3fd038142e922f18c5bc3cfc72ff70554c0090fde1c9921fc35dce5c73684795da10954b7b1d57f491d8b5475333d2cb4b0ce17a53249ef80596792922c70feb28e7fba59d7a6c5a81f35b825dfd8b41cea613db99e16222b36a59e599dd144d0c351f78534c248f2b7edc90d4006377c4f8cf153e577ed8b6db1954cd25c783e8310f8c1649a49d23d5b2b9b73c699888088a82d841f791426b9629bdcce0d1e70a56e0cb0dff085ba40f9abad4e3730a465e7ce45f2d8672edab6f6c7c84458df051e97404beda52b232dd05c71dff85757ea71baa20fa0f5b081f3f48d997b1f7be4ad2d85c35c4dda80f7666a7e1f503f39a621efb87b744549913495dfe027a66c356ad1f5a10390bd332805ab7823a38a393fee4cd3b012d980475dfb720d1cfd6054a5a958408e85b616b9c3da8b5b8daea307b7247131329255cb0419828398789a7e21d37b013161befda188611f5677eba47ac12752ac0d25997af7b568de18a0e049416f9d09f1b0f2e5969d0c935a3090fd64fd20548ce7a6f9f821974f2ac2bdbb5b26adf5ef83b2b86087f9b1609eb211b9efa5a55bf5982933e19c664ea27ca3cfae9a08bc40206e2b018011ae1b61e0c89688387b2ea6869be0afbe08e21bc6af6b6512323fd70fe9e53528b8603e29f82fb23ba46c36408e2e0bc7ba9c7677b1fec2a459008ecd9f70d9d5bac26283698a429b19ccda201296e670fa36e9e8d45531f3b27f4f44c8575eaa6287e34ca71a6d0b8360cc2651025bd25d7f05fc58e7ddd6e63d8a170b29e73df8ba183577e17f584781168063eb20800e81d0dace3f340bd850d66f1f038e4f63d707df8f09c397d025d7fd5276b2443231a6eee0c742ec737863d8c2e381ee4fc1132d9dce190ef03f13044b45fd7da63aa4796b40ad8c36658abe3daf761bb5668ca1180fbd07f8e678a1739d269e1e9d7ef757b0767b0cfe28c75b1732c49d88f5f73fbc1c7f7c2ed3e70d225f59502f3e160b4abebe76740169b3146298c2a06d0d5c791b54b356824907deac9f1c805d366c71f0fdf7377a9e6485187ccc90c14c03ecfcb93e987b20826be40def7935a714825bc3152b1e623021fb40a0e03229eeff81edca407c33e9df6e3b19966659b7b1c43581e3928dd7d7d3e9ec7fce09ecf75748a16293f41ac7ebd731ee8eb0015da4a513e12e8fff8bf42f8fc88fae221647e6676f557c005753927f9dd8b051c31364dbc8635d6f22cab655fc031e04c495e980bc5e8f4c6ee04a920269378141bfb96b572b6907038c4115996d664c78b220aaf077d0a56992ca7cfb5c683ca3dc8e55a9d5f1397361d42aafb35289b9427968439c50f0c6b0efd3434c82845ac7ad863c4f331f5710067e741ceddfabbf1ca52bd95a744cfaa258bc9fa2ab417d1f4d20cf90763d7a22d4f67a9fde2f0ca185c9a341bac7edef59a50a22c059847dc3acf5f6e1ecc17f5895fbc00cb010380c583010000808080e20280942222222222222222222222222222222222222222c8830100008302cd306480ce880de0b6b3a7640000843b9aca00c0
+diff --git a/api/tests/fixtures/shrincs-metered-0.hex b/api/tests/fixtures/shrincs-metered-0.hex
+new file mode 100644
+index 0000000..b142179
+--- /dev/null
++++ b/api/tests/fixtures/shrincs-metered-0.hex
+@@ -0,0 +1 @@
++06f90358827a698094ad690fcfc8b240fbb97c469b1fdfe1eb4aa01d8ff9032cf902b50380940000000000000000000000000000000000000102c58307a1208080b90294729bb6203d9eaf5796d7b921aa676b7b1314e2e7084459f1292dd409282b24e10000000000000000000000000000000000000000000000000000000000000000a19201f18656227cbf89fa9dd63ca20bf97b136a34b36a6875e3ff468aabe40b37632721aefc680d7ad1a289ed3eab36feec92f1fef7b56cb058d1a663758f725401000229a8a57285b6a3d9c662f6c27e5a26bd474fbc853523c2ae4cd37bfeaeb47299b59ced9c1ec42c55e8bf58ceb035e91e555aed353e3bffe5643c3debfd04577dda87b24346f6a9662467bff72ce331313daed40aa5992ecf13d3b18acc38a9ba279572334a45071fc22d5fbfc7bf8a3028f88df76a0453b1925033b82658090203dd467620f633df082b7bf6f75fba3246058fe2307df0e6637a56ea0467ae24526f7c14783dd0fd30e165956e2a17ba567bbb972eca6c77e0ed5424d9b4f8addc3a701341b095d90e56a0d93aa13530bf1452f10a621bc47950a00384014f9789f78c3667c0a41ecb153ae695ce3e08188303b3cb443f5d79853b5c22c92f894b270299f82741d556cf9d50b4b323f52207bb554f151231783c912c006e252a92dbe5c79e5d25cbbb13697f0653662cd532c0a2b3e13aab074529ad35efa91e165e571e4d3ca8a5f290918745d4738cfd5cf223198497aa82c2111d8d84f228482ca4cb88f7bd0bea5517c187d95d672d0e5551137a61a47cf5995281d963297f90877e019adae26cf6b61f4ffb44d1cd24be0382d40c5f268cdd8dcbf259dd1915926ad5dd019a53848f714e0e7a9089139e3d5ced1e2e7dd5775169d571731b3e01694f04b665478762dc0dafb6f0b3f0406ad92b464a1aea88a10b0ac137fff473fb9a388b25b8eaed323e48fa0e8b1ff04bf8dde53b1aefd743313abc4d7071e4216fc4963700cf7ff9c7fa321df84f010380c8830100008302cd3080b840d068cb1bcb22e5e4b2203d8cd10e69699df6dd741df5e67b697d1f187cb215960d76c29f39aa4f77d42f92f2d0137ef81d424e947790b8031ae25687fba92355e20280942222222222222222222222222222222222222222c8830100008302cd306480ce880de0b6b3a7640000843b9aca00c0
+diff --git a/api/tests/fixtures/shrincs-metered-1.hex b/api/tests/fixtures/shrincs-metered-1.hex
+new file mode 100644
+index 0000000..b594d60
+--- /dev/null
++++ b/api/tests/fixtures/shrincs-metered-1.hex
+@@ -0,0 +1 @@
++06f917c5827a690194ad690fcfc8b240fbb97c469b1fdfe1eb4aa01d8ff91799f917220380940000000000000000000000000000000000000102c58307a1208080b9170155495852f429b62673f41dc064037d40a458a26c71ff673418662f7b7e6ba98a0000000000000000000000000000000000000000000000000000000000000000745d09a6256e85a763f6a589f5b283d3e4beb81a9bea277ecb99a6bc48f2c3197d587d44f9394e0c92977b37d1f92d2cff3c4cebeb25f94285ff3ecbb175fa240d74047ea566943bb606e390e9a0446834a02df7b0b6295408400f4d262b6e8a4565e8ff305e9282f3b8a77f2fcd898aa365addf9a790ba084e9b3e30d162b39acfa1e7a483c700dd10a28025e26d7e3a0cf724555546eb8eaed73ac29ab8e47319ccab63fcf698ee0f38ec2589a3b89942fab950a784620aae460492f36614b5411ee977a29919c86573afa5cd04abe6e70912b2c3ee7ccd89cdb844dde5de2d676841ca99be8d2956d2c2f5995d55a8a477ef6384b2110f6247294f097a35392cc49a634707d6d1eb0b879cab3bac3e2794782a6770ae26f1656d5bb0e1a096e6e1aca1fe12c4b01fcbb3a0b05cd3fd00e716b75c2188f798b2f3012b9ac7f2f94da00514c69552079895aa51ce3592c652c6830015d9c0124b57bdeb243d00a0b341063754a55c9157dafc00641962402a578f8d62fefa40d495c1d7c5001a0636ff36719b3c3e92a261a0324756d3a0afaebdd18efad1c572d4972a04a82da8fe998ec814d4d87617bfeb0999ce0dd16fa012245aa7af2a13e7482a661774d8a5409120f7b76bcb8033eae1e64d2ff136beb436a8c5cb3ab59a8f8c01a8b78e48a8b71fefd9791487f72ad24ba30a2bf00f3f1acc6c390db3c7d9694ee324e059e92f515f824f09521bf3cbc9c07a832ebe255e5e1e8f41316cbd94a0bcc688b2099839d04fb449962bec1b6ae4e3eaf8b10b3afee44a61b6d0ffbd52743d6845b6dfc1836cc0fc0c8e18472ab3760d21e2c42254e376b5950e43c4e1edce7ad66bcba845a4992de49eeda2cc099ea25c4e2fbbc788538b905a55665e0c7f717d45c9c631b3af046b44daff8f79c35664476bd1c579742ae93fbbef74522c7c1e4d01ea3d2dc9206ed57305d3ed6c4fb76dcbaf705804af74e53d54c62a82a82282e41874a3f481798142adccf5016e91420e98e808babd97e2768f7d6309b6b6a3ef183462b2c1879b28ce18cdae07de10561da788c37379f4439061babb669c6605870e233be5f5d7fd260519465c93851195206d8bc07f49cde73ab22952e1db3d42c59b0ac12833d7faea48ef58b8ece3c9263bce4499451b6c78ebcf10786b6f9cce288a2f8096d2bab10e2f8fcb7019ffee0401b9c380f14c2411f3e83749085e83fbd51ebcedfbc698975e8171244f55adb2bf67a0dea3a1dacb478db2e51b418dfbe2c05831addcc384b43776baa4a0cb47b6cee6dde33ade910165f24fcbb6832faff1e207886489b9f882d4dc04cc8dfef1ed3f98abba0303c3249afe55e552b1da5ecdecf164226191015ed27448961116fc787f6dd44a148a586c5b86d145bd936862e2e04e4168cdec9cbfa6d0403399f5cf02192062cb82631269df1e2d5301fcf8f8c1fd2df6873773e7e5cba81f27e9b6402b08a73edc96c7d6ec476f1b54e6e5c4dbf496d848a26fbd88a750ee4edf91af5d4f04ca352ed180b85860d3fc3eff927a60b0e315ce59a7324f4ddd84e292432262462835a0b22fdf15842510379b79ccdb70307c60024955cdd9dc6e8e9d6995e5447820e248b43ea4d775915d2f3a7f66224201f7348e4ec1d1f9f0190ebe49dc648898f79cb9ae1bc290d9c6cec501be4ccd09b9c3090bc271e15ee492dc47a0bb8d6689435bdf5f1bf00d9dc00b3aebd41e9efabe6e95198aae34c3b29c5ea75c93728576b8c3b9b0371f767f1aede15457ded49cd4d210ce9e58dbb9c8e992bfaeb5bac08eb3464313b5941e65e7802018d38f477b9d297822e4f438452620fc8c066b94ca6baecd1ff3abe975c1c367c8a048df0b5710ed161de4eac71592b55071abf89511e5bf22dc1098fa92d66e221618e0b5c476edb95202124a2d3390dacebd112e8f7d81c2c396f966484e4e96dd292e3ad45d4f94ccab2b7e33fea78a114bbf8093bdade820a23f072f375ccd2f1c46fbfab86b71c4a093b074686ebe55a7d4914be676000932d267b34da6b4fd207df4aee320594d6572f864331a4f2507fa7b6ea59fdb975f53aef0048a7da29d72eac1efcfd028a992771350c76b1158d7c61bc0e7819d9cb3dca3e1f8b4f4152b805411cd89d5ff07a5f715bb8d9316cfc5678c05acbc8503c1ee5c561467351c01357bd6dd62d46a975dd12dc4557fb01b995ed3793dcfe420b78a84d3b8cdfeace05b1179c6d2d6180ed740e9f91f33c3672b2ff6cdbb5ed6ccc2936620f67fd8aa01c1d25117dbacce647dca9d33322acf232ef4ebcd857c932b5b91431a48a82a0475b15bfeff9690195f4cfdaff74ee1cd05847676a6276293ba756e26f85da7d68b99abcb36d58d1282222f26890a11d24ecfa018b59d59e590b9116e3e061c3f8168abd9a0c55b010b6b364db6f976ad2c7cff060b7069100836b97febf1f25cda703fb20cc0c318847d53c13512aa7e8be5ce997aca2b5035a9e47b4bd6cd6914945a4681795948ae9910eaf3788b5e3d5aa87e8132af52da96b76e70146eb01aa501a362c6b8db4a3bc6b6e90ef219d7f6eba3224ffc374c53ade8657ded74798d94700bff3c3fbb016877f916a78715cdb153a6d9d02152d811508fc141a212ac9c68e8ae3e0ef98c0eb670a0eb3e13e2b3144dec29d6b2c097e4fddc7924d1c3c519f4fd346a5b0643c49ee8609cfcaf29089d0f3a60014b9dea3ab44b495d04b3fc24b0c7746f93ed9c6de1ef8808a0da818fb6a529f96e05c85bd78cd8b28a0ea375f56a63189d62f477fc2af5493decccc43819dcf2ae12385b2ef55825452db4e0c3598a51676054235e23e6de2cb452821bfb34df062708a278495f54a1812389d7d7a083bbbc58ca818a1438a12a47a3915813d94f8f19270165ee5f581c91f1028b63a2ae4802a9d3fc18a82d682929729a3aaf17ff37db43c1cde6f25102a86b954e377a23967f5ba6c6ab66cabd3d114784fea926913b7ccf6ff4b99e4c0564815c81e84def6f9acfc5396db258aeee2de1c2e881ada7a4effaf6c004e492914253afbddfbdc5f984cf7e43bdb1d83e9bf19ad46c2c5ac9c204e1186418b362f248ea38334d98a02e54b975b007073e6149d3e01153b14e2e7bd09061505e982261b210267e81f9fcbf0d033b929d7eb88ccf519d39ac9a5df1169e7a32660a9af2fbe5ce8baab7b880eff4f342b5ac6fbd8bbb1a7e91ee651717b4b68c3f6361da31d0ed63831d8fa4a2bdd473da5e3c26ef84a1cd77eb00b3e952f325c31a83a88bf2a89fffddc46d548fa0aead76039bf0e1b74e4ea1c45ea5ff9512489fc77bd5940b496a727f0769070085d0a2adb61c427f7c7f640c6e5320fb3bef5ac4974946ba41de3010e171b433d03d5e840fd0cc1f5754e3289999539e91bad3f90dbe212da04dcb92953e73a789c74e3f918b6ebad28d2bd49945c0a4d53495772a864dbc92d70740ab922b8122f6db875d3ec7ea03bc6f1deb87be283786c5b6c97ee3897044385c7f8b8ade78978dd062901d16536b43b085bada3b788a40131179bd28bd20ecba2ea866caf252d027a732d487a3f181f8c8431f30d0ee7965a8774a29106d4f0400f16d06dd67a4fcfe038e76bfc09e9fa4ea732e3b2674e7efd3fe7b0b532a85549ad76eeef34fa8998eaefaf42bdc888c760a221fd41ba63261140d8f23903ebfac64803afef81a7351125bfc03a18a89e1786ee5e0ef468a8a948ef1ad27c7d7a22f3de8198ba86aaee7a66bf3e395bf8ccfa67951182705045bed890f8514f8636f58ade0c00197ad60e97286f9127ea496a34390d3b8da6db4402eb19b6dd68ec8d9c4efcb7e98d0d60081ce769fc62195bc6c2cb151366181dfdf96690489ddca8bf558ac1e7d4045dc3472240419e560be3f8d5bef73d357d809f9df73d157ef6f94eeea12e32dc1edfdf1e3285266c3913887c87254d2ac618de9f55564009608b85b48973d4c9843040796e6135e6ecf11aef77b2602fccc9659c5d7f8c8a35e3cad95a1af3ed9957b00158da9a011b72332177a61198045faab47571c4076097471b489a66d971bf09db1ef2caf0077767daedb8cbcadee289d72a363ad3eaffbaaf143d45f8cca9db74c4e34711dbba2cc9877a90b11536d1e0262892be50c4fc1bc8a14cf76107402331a429eb49efea268e4234314d1c7a89a8f739cbf385cced99274f3b25068c95da109a361b7399d0ab9faca9716e18093d10834817b39a3149cf35a517600a1c4160ba59587907d6c9f198a4d45612306c94403b55cdacd29c6c180de14c7eebe45e259400c94327eba8fd192bb44860bbad786de81f0b21808047f77add52a6c5998cb87599f6d6aacd85a9c700c3b12a8f975a2805b36339f1e8ce92cadb0a1f390a53906fbd3938bc131f735a3ad716a930c3ec0320e414dc4ba42567d17a02c770222ec621c25cf75934c0cdc9ebcbffb9fff01c9c1d4565d08d42d55871533fb105c715e1ef2a7bcdff3b3c9db0687465cbf4cb519bdd45c1bd60d36c3710e4fb4a20ad20cacdf162af12ddd60326856c7c5a3d314b6359cd51dfcb3674d67616755582ce9c5734f7e39e88a471f04d1fcf8a19156d80001111197650099f2ad21631ae3f298e2237ae1ebdf5f0dba905650ff9b59e9d73ac10ee66b963436c2a1e6430416b178be2ec0a3ba97476035c7fcc2d3751e6fa0bc8b3fb5014f84fb41a88647499104b0df5989cfece31959bdc7c5ff168534538e65e3cdefaf100ace0ed7a8bf1294d242da3d6c23e91adfbb0a2517dbc29150bae1b902036525d17ded07ccd3a240c1c061b726d21048529f0a88684e79825bf46aa2d3c52c6e6f7b1a33a6c8007fd589af7c84243c85b877923b12734e72ee78f70ea720ed8fdd97645f01a595366110acb3f521ed18b2034b891c60e79f3f1ef9b87f4fae5dbc6bb1c707e57ad0e1dcb79eb715cc84b377968be1ca90560afe39f6e81cf1510c53c01726454b9754f7371a1a667a4bc564f5c69ee9070033b67a1ac3dc2d39031c2d6facb4ffedd390b7e5e8871ab860a4b32bdd20975ea68e2ce2464e0f0142a836cd080df74490a365d78bc0186a380832390a885b1591f7bce39a7a245739997e4362154952dc14061207f5e0e920243aaacc1da8ba08e8081a0510aad91ebba56152d0dc845cfd35814da9ffbb78c9a8d87b98aa485c1c28a60f0838f1662049371aaae6718561eab234dc2e7206af52ff711cbc3e7fc5c31eadfc45992c61f93449fe34a416988bf96080cd14142ee1b8d97c70ac9b8b5247ead5f9e84caf66ded6edc7ca0b2c60f85f15c7fb0b29738a33be8a30608b57e7a3f3b1d0d3dc635f8bda26f1ab3058f7e1d584a06eba7835e45cb2885679f353165e04461233722d0a3effc6fa546c7f81ad90802be4d6712a844df78f3cc51444737b404e3a60568e3e22f612865f44eec99f181846e3586dc2a2542dca393538d94b69a07c3c74f3222f700c71216b0acd5b77e944e6a08de70f741a411fffce22ec2f31877dbb44932778d62964a832ca247ddbe2e32e4bfc1ec607042df80be9fd19e7bbb6adbad8c4342656d3f6000a5f924734f793358b12f458d3ab8111baf52c6100bd2a761021d7a3ab1a009773c3848915b3692920bf89b4de4869e533197820f522a5c2fdb3f6d6000ff06136c7ea2b0cf7cc13eaacdb32c7a51362e7612cc297158547f5cf3c9f1c25861f35ef4a4606897187978d21db75422ab475a58c4428148e44d1c4fc192f2e749b6dc105fcf3f23521b0a2e1656a0a4d63dec42c4347fecf27d0655f5934f8c7d751c1209a6429d94eb6aab7985079eb8a484ed6d543292eecfa9e6db5648a63006db678162108d0bb861bc7f58e2ed304495ad38b804ae53100772cc6514bc0a15dc540d7f7775bc9af6833c74fbdca0a004f4cc3057bc6eb7cf3f69a5e670da121d3603d5f452a1cb0ee1140ef0304b2cc4c2c6d6ae2e8ed45ad6f6b1c1d95b47c696b2afb4b1af9c8b4d17ef14af5402c0a83412ab90c494fd7b0e7d720b85253fe4bf51c989e9491d83b7996f5389d09712b51e765bda3baa4bda41e3d1e632d52a1979b714d8f84f7702c0cf31b8a743191ae69ef0031ba8101e5dd1459e48d11145e0d3ca88c42a8aba7b5a3c40f710b34d7604c3ad64cbbd78ab6b93022d85b41cafa8480127183f3c37b8e903f3655ed4ff6599d378e1a502a70ce0b59751aa2a40a80795ca643749d3af43512afcbd128b5e2ce5517fd24eb56899f91c3e6a5f9edd62a7f00943bb118943d371b6fbc8a7eb1beca6df65911e2c83cab4c85de4667f5151e2fa33ea20e1f69a44cf050de86a35c244ba1a8d2fdaf16ac498ce3a8bbb4a95f1c1a1a7b98f3cf4b8894f1c5cfb72ba0ebb40d558a75d3505318afb268b4b206d41a01754eb234413eaff545f0a2728d2c98509d4db7248d8be95e798645a1f51af723ad168d19912f8ae53c4fc7a4752fb1d079992771ba68c33b4868a14e01af878449ad612045b5601e9e5b971f3edb93965cdebdaed6b397c92e01a026a60729be98a2df4f667b8c09b29f524288051ed19644009ca41dbc1476b2dc4bd0f396940dbe39e250c68d018efba0f0c6daa4672f6b10d1517bed24f429dfd43233d9f4d497ba58c93f22e5a775ce980e3ccf79032faf693307d6094530138a79a3015e9aea43104eecfc447947bc058c83c8f68a8da5450041419f9fa6c8322ce9b5d5d2930ee45cfa65d02164ac96080b959d4183ad8285713c9aa748cb21b91a63235a5419773cc742d399750aa039c8d086b3a982a71f78079c50b87341e5efb35e1747312abcdc57840e0db5ee152d9e41871655022c4e421de9a94074e2a92955eca323b2e85169a077ce3c753d5a798abf35839121916ac1d3d9d3bdc5988afcf9bee99b8b4467a3c14c51dfb7585864f177b9dc2caa474b8aebf8831d8871b279048596fe2e6004da722118c1746116bf0ea7565bea61a7fcfe17323b034cdc78064314ef47b9c61e59be767f5d9c810869662105c0004865c0cccbf36e650c3cfd21314e97712ade5e9b50b95662439d586b4e12a37d41e76a6f25322586b81f0e88f4b946b2dd2434ff18f24cff7deb3140005f342cb54823b70f72a85ce6bde3a8d3511f3d8128f1fbac34832fb890730b46add944a751631425761b1a46155cc6d4dec61b0cc60103b9c13de29743eaaf1471727b1cf95721792964de59bdb433f074826c3dc5c019be8bbbfa291d3a21a3f8036f1e9f6f863c28acd80224e8ea7e92e4bc94b00922461a03d348c73d9c0dd57d5bea7fd8d84430f19aef3097a3ac31f2cb7827c22364a107164b25762038f81dd7edcac6860f68af7b19ddc6d278c11b67b44cc6a800fe765fffddd6ab95be01432ba0462c774071163348fc03cf633cfd8e67f6973c0767bc272edbc6f19e15846cd0ba3c34b78b064fecbfa624ddf15ef06852ef642f7710bd9248c6dc78e2a420a10d5330e432ca662583cb3cefb6363b5353d57fe02961df90a81e2cd1072ea2af6a76be4a6dd5a0484a32f68081bff68fd9f70c54c25a384d2df41dcdf3fe27ec189efc5f772a96d1b10a91570d84d40723b0ad5bfea9e6c159882e4acc15a8eaba06b6ec0d0215669a3c4aac51909f54dde1bf5e303a2d8e7c8d6b90116036b1b3dd96fad8205c78ed73788f687635cbc1779983f6035d20d6f99ce7e273e4d435f07f2fd6686d1fe906acb0a2439321b0ce732663832e7eaa676a68947ef619aa66f73191ea1f77855ae736248a9aea56d19030101b247d0e9f6057a75b8b91b2db27a2bbb041cb11b58cfdbdae794c716bf43e51a57787604f27f9b5f7fb206053ead037c7f6a3912f4a15cc34ee33a62b1309227b70d02840c4fd5ae7108ef42ee124d4ba4b69edb0cd7da7c95026b55cfb4626ab93f3358e89fd433820ab54cdad1b8418dd22104dad700cc8c37e19d1e66a8df24eeb826a44d2812829117d9eea9514d49018f06e6abd082ab038d58a847ad0b41c5e83919b2e42396ac254e7558e88c57303d3e1d6724714fd6827406226a01158a1e61f13cf41415c49c439a717509f7f05b363d555e68e25e2022b2bbe227cce1f585410ade8bfa2099a69c69c2b4d098e40646132e6a4b8bac196990c8d9bd20fc629b234653adcdef88019614bb96a2176c0d84aa78761176e6976a39f8d8f36265bf84f84f010380c8830100008302cd3080b840f3139cd9d4716c24b734087da8102bd80673d5a01e8d1a0c62f0f83399389835bdedd0268cb4e10edc372bf5fd45678a93e9a35c78c5aa8f464dcae2acff5966e20280942222222222222222222222222222222222222222c8830100008302cd306480ce880de0b6b3a7640000843b9aca00c0
+diff --git a/basic_bootloader/Cargo.toml b/basic_bootloader/Cargo.toml
+index 44336e7..f87c1a8 100644
+--- a/basic_bootloader/Cargo.toml
++++ b/basic_bootloader/Cargo.toml
+@@ -41,6 +41,8 @@ alloy-primitives = { workspace = true, features = ["arbitrary"] }
+ proptest = { workspace = true }
+ 
+ [features]
++dev-frame-payment = ["dev-frame-inspection"]
++dev-frame-inspection = ["system_hooks/dev-shrincs-verifier"]
+ serde = ["dep:serde", "ruint/serde"]
+ testing = ["zk_ee/testing", "evm_interpreter/testing", "basic_system/testing", "hex", "serde"]
+ default = ["testing"]
+diff --git a/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame.rs b/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame.rs
+new file mode 100644
+index 0000000..ed9f3a1
+--- /dev/null
++++ b/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame.rs
+@@ -0,0 +1,369 @@
++//! Read-only inspection of the development SHRINCS payment shape.
++use crate::bootloader::errors::InvalidTransaction;
++use crate::bootloader::transaction::rlp_encoded::{
++    rlp::minimal_rlp_parser::Rlp, verify_resolved_claim,
++};
++use arrayvec::ArrayVec;
++use crypto::{sha3::Keccak256, MiniDigest};
++use ruint::aliases::U256;
++
++const TX_GAS_CAP: u64 = 1 << 24;
++const TYPE: u8 = 6;
++const PROOF_TARGET: [u8; 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2];
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum InspectionError {
++    InvalidAccountPreimage,
++    Encoding,
++    Chain,
++    UnsupportedShape,
++    GasLimit,
++    InvalidClaim,
++    AccountMismatch,
++    InvalidSuccessor,
++    InsufficientFeeBudget,
++    InsufficientBalance,
++}
++impl From<InvalidTransaction> for InspectionError {
++    fn from(_: InvalidTransaction) -> Self {
++        Self::Encoding
++    }
++}
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct VerifiedFrameClaim {
++    pub sender: [u8; 20],
++    pub nonce: u64,
++    pub claim_key: [u8; 32],
++    pub signature_hash: [u8; 32],
++    pub transaction_id: [u8; 32],
++    pub verify_data: ArrayVec<u8, 64>,
++    pub recipient: [u8; 20],
++    pub value: U256,
++    public_key: [u8; 48],
++    max_gas: u64,
++    max_fee: U256,
++    priority_fee: U256,
++    proof_execution_limit: u64,
++    verify_limits: [u64; 2],
++    send_limits: [u64; 2],
++    intrinsic_gas: u64,
++    floor_gas: u64,
++}
++struct Frame<'a> {
++    mode: u8,
++    flags: u8,
++    target: &'a [u8],
++    execution: u64,
++    state: u64,
++    value: U256,
++    data: &'a [u8],
++    header: &'a [u8],
++    encoded: &'a [u8],
++}
++fn finish(cursor: Rlp<'_>) -> Result<(), InspectionError> {
++    if cursor.is_empty() {
++        Ok(())
++    } else {
++        Err(InspectionError::Encoding)
++    }
++}
++fn frame<'a>(outer: &mut Rlp<'a>) -> Result<Frame<'a>, InspectionError> {
++    let start = outer.mark();
++    let mut f = outer.list()?;
++    let mode = f.u8()?;
++    let flags = f.u8()?;
++    let target = f.bytes()?;
++    let mut limits = f.list()?;
++    let execution = limits.u64()?;
++    let state = limits.u64()?;
++    finish(limits)?;
++    let value = f.u256()?;
++    let header = f.consumed_since(0);
++    let data = f.bytes()?;
++    finish(f)?;
++    Ok(Frame {
++        mode,
++        flags,
++        target,
++        execution,
++        state,
++        value,
++        data,
++        header,
++        encoded: outer.consumed_since(start),
++    })
++}
++// Elision leaves at most a 64-byte claim, 64 VERIFY bytes, the fixed frame
++// headers, and bounded fee/chain fields. Keep every intermediate fallible.
++type EncodingBuffer = ArrayVec<u8, 1024>;
++fn encode(parts: &[&[u8]], list: bool) -> Result<EncodingBuffer, InspectionError> {
++    let mut out = EncodingBuffer::new();
++    let n: usize = parts.iter().map(|part| part.len()).sum();
++    let base = if list { 0xc0 } else { 0x80 };
++    if list
++        || n != 1
++        || parts
++            .first()
++            .and_then(|p| p.first())
++            .is_none_or(|x| *x >= 0x80)
++    {
++        if n < 56 {
++            out.push(base + n as u8);
++        } else {
++            let bytes = n.to_be_bytes();
++            let ix = bytes.iter().position(|b| *b != 0).unwrap();
++            out.push(base + 55 + (bytes.len() - ix) as u8);
++            out.try_extend_from_slice(&bytes[ix..])
++                .map_err(|_| InspectionError::Encoding)?;
++        }
++    }
++    for part in parts {
++        out.try_extend_from_slice(part)
++            .map_err(|_| InspectionError::Encoding)?;
++    }
++    Ok(out)
++}
++fn hash(parts: &[&[u8]]) -> [u8; 32] {
++    let mut h = Keccak256::new();
++    for part in parts {
++        h.update(part);
++    }
++    h.finalize()
++}
++fn tokens(data: &[u8]) -> u64 {
++    data.iter().map(|b| if *b == 0 { 1 } else { 4 }).sum()
++}
++
++/// Checks a signature claim in a canonical three-frame payment. A claim alone
++/// grants no authority over the encoded sender. No ledger writes occur.
++pub fn inspect(raw: &[u8], expected_chain: u64) -> Result<VerifiedFrameClaim, InspectionError> {
++    use InspectionError::*;
++    let (kind, body) = raw.split_first().ok_or(Encoding)?;
++    if *kind != TYPE || raw.len() > 8192 {
++        return Err(UnsupportedShape);
++    }
++    let mut wire = Rlp::new(body);
++    let mut tx = wire.list()?;
++    finish(wire)?;
++    if tx.u256()? != U256::from(expected_chain) {
++        return Err(Chain);
++    }
++    let nonce = tx.u64()?;
++    if nonce == u64::MAX {
++        return Err(Encoding);
++    }
++    let sender = *tx.bytes_exact::<20>()?;
++    let prefix = tx.consumed_since(0);
++    let mut frames = tx.list()?;
++    let proof = frame(&mut frames)?;
++    let verify = frame(&mut frames)?;
++    let send = frame(&mut frames)?;
++    finish(frames)?;
++    let end_frames = tx.mark();
++    let mut fees = tx.list()?;
++    let max_fee = fees.u256()?;
++    let priority_fee = fees.u256()?;
++    finish(fees)?;
++    finish(tx.list()?)?;
++    let suffix = tx.consumed_since(end_frames);
++    finish(tx)?;
++    if (proof.mode, proof.flags) != (3, 0)
++        || proof.target != PROOF_TARGET
++        || proof.state != 0
++        || !proof.value.is_zero()
++        || proof.data.len() < 112
++        || (verify.mode, verify.flags) != (1, 3)
++        || !(verify.target.is_empty() || verify.target == sender)
++        || !verify.value.is_zero()
++        || !matches!(verify.data.len(), 0 | 64)
++        || (send.mode, send.flags) != (2, 0)
++        || !send.data.is_empty()
++    {
++        return Err(UnsupportedShape);
++    }
++    let recipient: [u8; 20] = send.target.try_into().map_err(|_| UnsupportedShape)?;
++    let claim_key: [u8; 32] = proof.data[..32].try_into().map_err(|_| Encoding)?;
++    if claim_key == [0; 32] || proof.data[32..64] != [0; 32] {
++        return Err(UnsupportedShape);
++    }
++    let witness = &proof.data[64..];
++    let value_cost = if recipient != sender && !send.value.is_zero() {
++        6000
++    } else {
++        0
++    };
++    let base = 12000 + 475 * 3 + value_cost;
++    let calldata_tokens =
++        tokens(&proof.data[..64]) + 4 * witness.len() as u64 + tokens(verify.data);
++    let total_exec = proof
++        .execution
++        .checked_add(verify.execution)
++        .and_then(|n| n.checked_add(send.execution))
++        .ok_or(GasLimit)?;
++    let total_state = verify.state.checked_add(send.state).ok_or(GasLimit)?;
++    let intrinsic = base + 4 * calldata_tokens;
++    let floor = base + 16 * 4 * (proof.data.len() + verify.data.len()) as u64;
++    let execution_envelope = intrinsic
++        .checked_add(total_exec)
++        .ok_or(GasLimit)?
++        .max(floor);
++    if execution_envelope > TX_GAS_CAP {
++        return Err(GasLimit);
++    }
++    let max_gas = execution_envelope
++        .checked_add(total_state)
++        .ok_or(GasLimit)?;
++    let claim = encode(&[&proof.data[..64]], false)?;
++    let length = (witness.len() as u64).to_be_bytes();
++    let proof_len = encode(
++        &[&length[length.iter().position(|b| *b != 0).unwrap_or(length.len())..]],
++        false,
++    )?;
++    let elided = encode(&[&claim, &proof_len], true)?;
++    let proof_frame = encode(&[proof.header, &elided], true)?;
++    let frames = encode(&[&proof_frame, verify.encoded, send.encoded], true)?;
++    let signature_hash = hash(&[&[TYPE], &encode(&[prefix, &frames, suffix], true)?]);
++    verify_resolved_claim(&claim_key, &signature_hash, witness).map_err(|_| InvalidClaim)?;
++    let witness_hash = hash(&[&hash(&[witness])]);
++    let id = hash(&[
++        &[TYPE],
++        &encode(
++            &[
++                &encode(&[&signature_hash], false)?,
++                &encode(&[&witness_hash], false)?,
++            ],
++            true,
++        )?,
++    ]);
++    Ok(VerifiedFrameClaim {
++        sender,
++        nonce,
++        claim_key,
++        signature_hash,
++        transaction_id: id,
++        verify_data: ArrayVec::try_from(verify.data).map_err(|_| Encoding)?,
++        recipient,
++        value: send.value,
++        max_gas,
++        proof_execution_limit: proof.execution,
++        verify_limits: [verify.execution, verify.state],
++        send_limits: [send.execution, send.state],
++        intrinsic_gas: intrinsic,
++        floor_gas: floor,
++        max_fee,
++        priority_fee,
++        public_key: witness[..48].try_into().map_err(|_| Encoding)?,
++    })
++}
++
++/// Caller-supplied snapshot of the sender account in a development ledger.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct SimulatedAccount {
++    pub address: [u8; 20],
++    pub nonce: u64,
++    pub rotation: u64,
++    pub installed_key: Option<[u8; 32]>,
++    pub balance: U256,
++    pub has_code: bool,
++}
++/// Proposed authorization transition. No transfer, fee debit or ledger write occurs.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct PaymentAuthorization {
++    pub claim: VerifiedFrameClaim,
++    pub next_commitment: [u8; 32],
++    pub next_nonce: u64,
++    pub next_rotation: u64,
++    pub max_cost: U256,
++}
++pub fn account_commitment(chain: u64, rotation: u64, salt: &[u8; 32], key: &[u8; 48]) -> [u8; 32] {
++    use crypto::sha256::{Digest, Sha256};
++    let tag = Sha256::digest(b"zkSYS/SHRINCS/AccountKey/dev1");
++    let mut h = Sha256::new();
++    h.update(tag);
++    h.update(tag);
++    h.update(U256::from(chain).to_be_bytes::<32>());
++    h.update(rotation.to_be_bytes());
++    h.update(salt);
++    h.update(key);
++    h.finalize().into()
++}
++/// Checks the signed rotation against an independently obtained account snapshot.
++pub fn check_payment_authorization(
++    raw: &[u8],
++    chain: u64,
++    base_fee: U256,
++    account: &SimulatedAccount,
++) -> Result<PaymentAuthorization, InspectionError> {
++    check_verified_authorization(inspect(raw, chain)?, chain, base_fee, account)
++}
++
++pub fn authorize_with_lookup(
++    raw: &[u8],
++    chain: u64,
++    base_fee: U256,
++    lookup: impl FnOnce([u8; 20]) -> Result<SimulatedAccount, InspectionError>,
++) -> Result<PaymentAuthorization, InspectionError> {
++    let claim = inspect(raw, chain)?;
++    let account = lookup(claim.sender)?;
++    check_verified_authorization(claim, chain, base_fee, &account)
++}
++
++fn check_verified_authorization(
++    claim: VerifiedFrameClaim,
++    chain: u64,
++    base_fee: U256,
++    account: &SimulatedAccount,
++) -> Result<PaymentAuthorization, InspectionError> {
++    use InspectionError::*;
++    if claim.sender != account.address || claim.nonce != account.nonce || account.has_code {
++        return Err(AccountMismatch);
++    }
++    if claim.verify_data.len() != 64 {
++        return Err(UnsupportedShape);
++    }
++    let salt = claim.verify_data[..32].try_into().map_err(|_| Encoding)?;
++    let successor: [u8; 32] = claim.verify_data[32..].try_into().map_err(|_| Encoding)?;
++    let current = account_commitment(chain, account.rotation, salt, &claim.public_key);
++    match account.installed_key {
++        None if account.nonce == 0 && account.rotation == 0 && current[12..] == claim.sender => (),
++        Some(installed) if account.nonce > 0 && account.rotation > 0 && installed == current => (),
++        _ => return Err(AccountMismatch),
++    }
++    if successor == [0; 32] || successor == current {
++        return Err(InvalidSuccessor);
++    }
++    if claim.proof_execution_limit < 250_000 {
++        return Err(GasLimit);
++    }
++    let gas = U256::from(claim.max_gas);
++    let required = base_fee.checked_mul(gas).ok_or(InsufficientFeeBudget)?;
++    let headroom = claim
++        .max_fee
++        .checked_sub(required)
++        .ok_or(InsufficientFeeBudget)?;
++    let max_cost = required + claim.priority_fee.saturating_mul(gas).min(headroom);
++    if account.balance.is_zero() || account.balance < max_cost {
++        return Err(InsufficientBalance);
++    }
++    let next_nonce = account.nonce.checked_add(1).ok_or(AccountMismatch)?;
++    let next_rotation = account.rotation.checked_add(1).ok_or(AccountMismatch)?;
++    Ok(PaymentAuthorization {
++        claim,
++        next_commitment: successor,
++        next_rotation,
++        next_nonce,
++        max_cost,
++    })
++}
++
++/// The slot resides in the reserved bootloader address, outside user account storage.
++pub fn dev_commitment_slot(sender: &[u8; 20]) -> zk_ee::utils::Bytes32 {
++    use crypto::{blake2s::Blake2s256, MiniDigest};
++    let mut h = Blake2s256::new();
++    h.update(b"zkSYS/SHRINCS/InstalledCommitment/dev1");
++    h.update(sender);
++    zk_ee::utils::Bytes32::from_array(h.finalize())
++}
++
++#[cfg(feature = "dev-frame-payment")]
++pub mod payment;
+diff --git a/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame/payment.rs b/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame/payment.rs
+new file mode 100644
+index 0000000..1831216
+--- /dev/null
++++ b/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame/payment.rs
+@@ -0,0 +1,244 @@
++//! Isolated development transaction on an initialized OS System. The V32 tx
++//! loop does not dispatch here. The native approval extension installs a
++//! successor under the bootloader address while incrementing the nonce.
++use super::*;
++use crate::bootloader::{
++    constants::BOOTLOADER_FORMAL_ADDRESS,
++    errors::{BootloaderSubsystemError, InvalidTransaction, TxError},
++};
++use ruint::aliases::B160;
++use zk_ee::system::Resource;
++use zk_ee::{
++    execution_environment_type::ExecutionEnvironmentType::NoEE,
++    system::{
++        AccountDataRequest, EthereumLikeTypes, IOSubsystem, IOSubsystemExt, Resources, System,
++    },
++    utils::Bytes32,
++    wrap_error,
++};
++
++/// Subject to re-pricing before any protocol proposal. The first commitment
++/// is one new slot (64 state bytes at the development CPSB of 1530).
++const INSTALL_STATE_GAS: u64 = 97_920;
++const CREATE_ACCOUNT_STATE_GAS: u64 = 183_600;
++const VERIFY_EXECUTION: u64 = 25_000;
++#[derive(Debug)]
++pub struct DevelopmentPayment {
++    pub transaction_id: [u8; 32],
++    pub sender: [u8; 20],
++    pub action_succeeded: bool,
++    pub next_nonce: u64,
++    pub next_commitment: [u8; 32],
++    pub execution_gas: u64,
++    pub state_gas: u64,
++    pub fee_burned: U256,
++    pub tip: U256,
++}
++fn invalid() -> TxError {
++    InvalidTransaction::InvalidStructure.into()
++}
++
++/// Reads exactly one entry from the native OS transaction source. This is a
++/// separate development queue consumer, with no dispatch from the V32 tx loop.
++pub fn execute_next<S: EthereumLikeTypes>(
++    system: &mut System<S>,
++    resources: &mut S::Resources,
++) -> Option<Result<DevelopmentPayment, TxError>>
++where
++    S::IO: IOSubsystemExt,
++{
++    use crate::bootloader::transaction::{TxEncodingFormat, TxEncodingFormatQuery, TxFromQuery};
++    use zk_ee::{oracle::simple_oracle_query::SimpleOracleQuery, utils::UsizeAlignedByteBox};
++    let allocator = system.get_allocator();
++    let item = system.try_begin_next_tx(move |size| {
++        UsizeAlignedByteBox::preallocated_in(size.min(8192), allocator)
++    })?;
++    Some((|| {
++        let (_, raw) = item.map_err(|_| invalid())?;
++        if !matches!(
++            TxEncodingFormatQuery::get(system.io.oracle(), &())?,
++            TxEncodingFormat::Rlp
++        ) {
++            return Err(invalid());
++        }
++        let declared_from = TxFromQuery::get(system.io.oracle(), &())?;
++        let outcome = execute(system, raw.as_slice(), resources, declared_from)?;
++        system.finish_valid_tx()?;
++        Ok(outcome)
++    })())
++}
++
++/// All mutations, including fee settlement, remain inside the outer checkpoint.
++/// Unsupported targets or failed authorization reject without leaving writes.
++/// A signed transfer that exceeds the post-escrow balance reverts the action.
++fn execute<S: EthereumLikeTypes>(
++    system: &mut System<S>,
++    raw: &[u8],
++    resources: &mut S::Resources,
++    declared_from: B160,
++) -> Result<DevelopmentPayment, TxError>
++where
++    S::IO: IOSubsystemExt,
++{
++    let snapshot = system.start_global_frame()?;
++    let outcome = execute_inner(system, raw, resources, declared_from);
++    system.finish_global_frame(if outcome.is_err() {
++        Some(&snapshot)
++    } else {
++        None
++    })?;
++    outcome
++}
++fn execute_inner<S: EthereumLikeTypes>(
++    system: &mut System<S>,
++    raw: &[u8],
++    resources: &mut S::Resources,
++    declared_from: B160,
++) -> Result<DevelopmentPayment, TxError>
++where
++    S::IO: IOSubsystemExt,
++{
++    use zk_ee::system::{Computational, Ergs};
++    resources.charge(&S::Resources::from_ergs_and_native(
++        Ergs(250_000 * evm_interpreter::ERGS_PER_GAS),
++        <S::Resources as Resources>::Native::from_computational(100_000_000),
++    ))?;
++    let chain = system.get_chain_id();
++    let base_fee = system.get_eip1559_basefee();
++    let claim = inspect(raw, chain).map_err(|_| invalid())?;
++    let sender = B160::from_be_bytes(claim.sender);
++    if sender != declared_from {
++        return Err(invalid());
++    }
++    let to = B160::from_be_bytes(claim.recipient);
++    // No precompile/system-account dispatch and no contract execution in this profile.
++    if claim.sender[..18] == [0; 18] || claim.recipient[..18] == [0; 18] {
++        return Err(invalid());
++    }
++    let state = system.io.read_account_properties(
++        NoEE,
++        resources,
++        &sender,
++        AccountDataRequest::empty()
++            .with_nonce()
++            .with_has_bytecode()
++            .with_is_delegated()
++            .with_nominal_token_balance(),
++    )?;
++    let recipient = system.io.read_account_properties(
++        NoEE,
++        resources,
++        &to,
++        AccountDataRequest::empty()
++            .with_nonce()
++            .with_has_bytecode()
++            .with_is_delegated()
++            .with_nominal_token_balance(),
++    )?;
++    if recipient.has_bytecode() || recipient.is_delegated.0 {
++        return Err(invalid());
++    }
++    let slot = dev_commitment_slot(&claim.sender);
++    let installed =
++        system
++            .io
++            .storage_read::<false>(NoEE, resources, &BOOTLOADER_FORMAL_ADDRESS, &slot)?;
++    let account = SimulatedAccount {
++        address: claim.sender,
++        nonce: state.nonce.0,
++        rotation: state.nonce.0,
++        balance: state.nominal_token_balance.0,
++        has_code: state.has_bytecode() || state.is_delegated.0,
++        installed_key: (!installed.is_zero()).then_some(installed.as_u8_array()),
++    };
++    let auth =
++        check_verified_authorization(claim, chain, base_fee, &account).map_err(|_| invalid())?;
++    let c = &auth.claim;
++    let install_gas = if installed.is_zero() {
++        INSTALL_STATE_GAS
++    } else {
++        0
++    };
++    if c.verify_limits[0] < VERIFY_EXECUTION
++        || c.verify_limits[1] < install_gas
++        || c.max_gas > system.get_gas_limit()
++    {
++        return Err(invalid());
++    }
++    let coinbase = system.get_coinbase();
++    let access = if to == sender || to == coinbase {
++        100
++    } else {
++        2600
++    };
++    let insufficient = account.balance - auth.max_cost < c.value;
++    let create = to != sender
++        && !c.value.is_zero()
++        && recipient.nonce.0 == 0
++        && recipient.nominal_token_balance.0.is_zero();
++    let exceptional = c.send_limits[0] < access
++        || (!insufficient && create && c.send_limits[1] < CREATE_ACCOUNT_STATE_GAS);
++    let success = !exceptional && !insufficient;
++    let state_gas = install_gas
++        + if success && create {
++            CREATE_ACCOUNT_STATE_GAS
++        } else {
++            0
++        };
++    let execution_gas = (c.intrinsic_gas
++        + c.proof_execution_limit
++        + VERIFY_EXECUTION
++        + if exceptional {
++            c.send_limits[0]
++        } else {
++            access
++        })
++    .max(c.floor_gas);
++    let gas = U256::from(execution_gas + state_gas);
++    let burn = gas.checked_mul(base_fee).ok_or_else(invalid)?;
++    let tip = c
++        .priority_fee
++        .saturating_mul(gas)
++        .min(auth.max_cost.checked_sub(burn).ok_or_else(invalid)?);
++    let refund = auth.max_cost - burn - tip;
++    system
++        .io
++        .increment_nonce(NoEE, resources, &sender, 1)
++        .map_err(|e| -> BootloaderSubsystemError { wrap_error!(e) })?;
++    system.io.storage_write::<false>(
++        NoEE,
++        resources,
++        &BOOTLOADER_FORMAL_ADDRESS,
++        &slot,
++        &Bytes32::from_array(auth.next_commitment),
++    )?;
++    system
++        .io
++        .update_account_nominal_token_balance(NoEE, resources, &sender, &auth.max_cost, true, false)
++        .map_err(|e| -> BootloaderSubsystemError { wrap_error!(e) })?;
++    if success && !c.value.is_zero() && to != sender {
++        system
++            .io
++            .transfer_nominal_token_value(NoEE, resources, &sender, &to, &c.value)
++            .map_err(|e| -> BootloaderSubsystemError { wrap_error!(e) })?;
++    }
++    for (who, amount) in [(sender, refund), (coinbase, tip)] {
++        if !amount.is_zero() {
++            system
++                .io
++                .update_account_nominal_token_balance(NoEE, resources, &who, &amount, false, false)
++                .map_err(|e| -> BootloaderSubsystemError { wrap_error!(e) })?;
++        }
++    }
++    Ok(DevelopmentPayment {
++        transaction_id: c.transaction_id,
++        sender: c.sender,
++        action_succeeded: success,
++        next_nonce: auth.next_nonce,
++        next_commitment: auth.next_commitment,
++        execution_gas,
++        state_gas,
++        fee_burned: burn,
++        tip,
++    })
++}
+diff --git a/basic_bootloader/src/bootloader/transaction/rlp_encoded/mod.rs b/basic_bootloader/src/bootloader/transaction/rlp_encoded/mod.rs
+index 934ebea..e8d8d40 100644
+--- a/basic_bootloader/src/bootloader/transaction/rlp_encoded/mod.rs
++++ b/basic_bootloader/src/bootloader/transaction/rlp_encoded/mod.rs
+@@ -21,8 +21,12 @@ use crate::bootloader::transaction::rlp_encoded::{
+ };
+ use zk_ee::utils::Bytes32;
+ 
++#[cfg(feature = "dev-frame-inspection")]
++pub mod dev_frame;
+ mod eip_2718_tx_envelope;
+ pub mod rlp;
++#[cfg(feature = "dev-frame-inspection")]
++pub use system_hooks::call_hooks::dev_shrincs_claim::verify_resolved_claim;
+ mod transaction;
+ pub mod transaction_types;
+ 
 diff --git a/evm_interpreter/Cargo.toml b/evm_interpreter/Cargo.toml
 index 77f4cb5..bffb1fd 100644
 --- a/evm_interpreter/Cargo.toml
@@ -78,14 +1544,15 @@ index 7b704e9..3e90650 100644
  default = ["testing"]
  error_origins = ["zk_ee/error_origins"]
 diff --git a/proof_running_system/Cargo.toml b/proof_running_system/Cargo.toml
-index 0001dbe..1643fcd 100644
+index 0001dbe..ec7709a 100644
 --- a/proof_running_system/Cargo.toml
 +++ b/proof_running_system/Cargo.toml
-@@ -29,6 +29,7 @@ hex = { workspace = true }
+@@ -29,6 +29,8 @@ hex = { workspace = true }
  fastrand = "2.0.2"
  
  [features]
-+dev-shrincs-claim = ["system_hooks/dev-shrincs-claim","global-alloc"]
++dev-frame-payment = ["basic_bootloader/dev-frame-payment"]
++dev-shrincs-claim = ["system_hooks/dev-shrincs-claim"]
  testing = ["zk_ee/testing", "evm_interpreter/testing", "basic_system/testing", "basic_bootloader/testing"]
  default = ["testing"]
  proving = ["crypto/proving", "basic_system/proving", "delegation"]
@@ -236,17 +1703,50 @@ index 0000000..0e259d4
 +    this CC0 or use of the Work.
 diff --git a/supporting_crates/dev-shrincs/README.md b/supporting_crates/dev-shrincs/README.md
 new file mode 100644
-index 0000000..991c0fb
+index 0000000..052f740
 --- /dev/null
 +++ b/supporting_crates/dev-shrincs/README.md
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,40 @@
 +# Development SHRINCS claim verifier
 +
 +This local copy comes from [AppliedPQC/shrincs-rs at 0ba917d9](https://github.com/AppliedPQC/shrincs-rs/tree/0ba917d9f0a9989d033d9fc2a31b97de9e1de35f). It carries the no_std/alloc changes and the eight zero bytes before the counter in H_grind from the corrected guest implementation, aligned with [draft 0dc3bf32](https://github.com/SHRINCS/shrincs-bip/tree/0dc3bf328c2e20527e726a8b09f76b4613740c7e). The feature only exposes the SHA-256 suite. The vendored sources are CC0.
 +
 +The opt-in dev-shrincs-claim feature registers the native development hook at 0x0102. Its input is a 32-byte public-key alias, a 32-byte already-resolved message, a 48-byte raw SHRINCS public key and one raw draft signature. The key alias must equal SHA256(raw_pk). The signature verifies the supplied 32 bytes with the empty draft context. Stateful and stateless signatures follow the draft discriminator and length checks. Success returns zero bytes. A malformed claim, mismatched alias or failed signature is a typed interface error and produces a failed EVM call.
 +
-+Account ownership must be established separately. The hook has no account, frame, transaction or rollover state and cannot resolve a zero-message sentinel. Its ordinary-call registration exists for development testing. EIP-8141 protocol addresses require dedicated claim-only dispatch. The local fixed price of 250,000 gas and 100,000,000 native units is a test setting. Production metering requires a worst-case guest bound. This reference uses the guest global allocator, enabled only through the opt-in proof-system feature.
++Account ownership must be established separately. The hook has no account, frame, transaction or rollover state and cannot resolve a zero-message sentinel. Its ordinary-call registration exists for development testing. EIP-8141 protocol addresses require dedicated claim-only dispatch. The local fixed price of 250,000 gas and 100,000,000 native units is a test setting. Production metering requires a worst-case guest bound. The hook calls the fixed-parameter verifier in src/fixed.rs. Its working arrays have draft-defined bounds and its verification paths perform no heap allocation. The generic implementation remains available for reference and test signing.
++
++## Private payment block
++
++The separate `zksync_os_api/dev-frame-payment` feature exposes
++`zksync_os_api::dev_frame::block::run_development_payment_block`. A private
++node passes one raw RLP transaction, its trusted block context, and flat state
++and preimage readers at the parent block. This runner uses zkOS's native
++transaction oracle, fee balances, nonce, storage journal, and cache flush.
++An accepted block returns the payment result, flat writes, and associated
++preimages. The caller must apply these atomically to the same parent snapshot.
++A validation error returns no writes. The fee payer is always the signed
++sender. The private API rejects contract, delegated, and reserved payment
++targets. The normal V32 block entry and the public network do not dispatch
++this runner. The development hook for ordinary EVM calls is a separate feature.
++
++The supported type-6 payment carries PROOF, VERIFY, and SENDER frames. The
++signed VERIFY data is the current salt and successor commitment. The native
++approval extension updates the sender's nonce and installed key in the
++bootloader's reserved storage. An action revert keeps the authorization and
++fee effects. The published EIP executes VERIFY in a static context and
++restricts its state changes to APPROVE's specified effects. This metadata
++update requires a zkSYS extension for both birth and subsequent transactions.
++It is outside the ordinary public mempool rules for VERIFY.
++
++The block runner uses a provisional 25,000 execution-gas native approval and
++charges 97,920 state gas for its first commitment slot. Development uses a
++fixed state-byte price of 1,530. A transfer creating a recipient costs
++183,600 state gas. The sender prepays the signed maximum cost and receives
++the balance after actual fees. The native block exposes a private payment
++result and state diff. Consensus headers, EIP-7708 transfer logs and frame
++receipts, multi-transaction two-dimensional block accounting, guest batch
++proving of this block entry, RPC admission and a network activation remain
++unimplemented.
 diff --git a/supporting_crates/dev-shrincs/src/adrs.rs b/supporting_crates/dev-shrincs/src/adrs.rs
 new file mode 100644
 index 0000000..4bbe6ff
@@ -364,9 +1864,301 @@ index 0000000..4bbe6ff
 +        self
 +    }
 +}
+diff --git a/supporting_crates/dev-shrincs/src/fixed.rs b/supporting_crates/dev-shrincs/src/fixed.rs
+new file mode 100644
+index 0000000..41a29a8
+--- /dev/null
++++ b/supporting_crates/dev-shrincs/src/fixed.rs
+@@ -0,0 +1,286 @@
++//! Allocator-free verification of the draft SHA256 profile with empty context.
++//! Array lengths follow the fixed draft parameters. The reference signer and
++//! generic FIPS parameter sets live in the other modules.
++use crate::{
++    adrs::*,
++    fxmss::index_fits,
++    hash::{Hash, HashSuite, Sha256},
++    params::*,
++    PublicKey,
++};
++use sha2::{Digest, Sha256 as Hasher};
++
++fn tweak(pk_seed: &[u8], adrs: &Adrs, parts: &[&[u8]]) -> Hash {
++    let mut hash = Hasher::new();
++    hash.update(pk_seed);
++    hash.update([0; 48]);
++    hash.update(adrs.as_bytes());
++    for part in parts {
++        hash.update(part);
++    }
++    hash.finalize()[..N].try_into().unwrap()
++}
++fn parent(pk_seed: &[u8], adrs: &Adrs, left: &[u8], right: &[u8]) -> Hash {
++    tweak(pk_seed, adrs, &[left, right])
++}
++fn tweak_one(pk_seed: &[u8], adrs: &Adrs, node: &[u8]) -> Hash {
++    tweak(pk_seed, adrs, &[node])
++}
++fn digits<const COUNT: usize>(x: &[u8], width: usize) -> [u32; COUNT] {
++    let (mut j, mut acc, mut bits) = (0usize, 0u64, 0usize);
++    core::array::from_fn(|_| {
++        while bits < width {
++            acc = (acc << 8) | x[j] as u64;
++            j += 1;
++            bits += 8;
++        }
++        bits -= width;
++        ((acc >> bits) & ((1u64 << width) - 1)) as u32
++    })
++}
++fn wots_root(
++    values: &[u8],
++    idx: &[u32],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++    chain_type: u8,
++    pk_type: u8,
++) -> Hash {
++    let mut chains = [0u8; WOTS_TW_CHAINS_SIZE];
++    for (i, (&index, value)) in idx.iter().zip(values.chunks_exact(N)).enumerate() {
++        adrs.set_payload1(i as u32);
++        let mut node: Hash = value.try_into().unwrap();
++        adrs.set_type(chain_type);
++        for step in index..15 {
++            adrs.set_payload2(step);
++            node = tweak_one(pk_seed, adrs, &node);
++        }
++        chains[i * N..(i + 1) * N].copy_from_slice(&node);
++    }
++    adrs.set_type(pk_type).zero_payload12();
++    tweak_one(pk_seed, adrs, &chains[..idx.len() * N])
++}
++fn wots_tw_pubkey_from_sig(
++    wots_sig: &[u8],
++    message: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++) -> Hash {
++    let mut idx = [0u32; WOTS_TW_CHAIN_COUNT];
++    idx[..WOTS_TW_CHAIN_COUNT1].copy_from_slice(&digits::<WOTS_TW_CHAIN_COUNT1>(message, 4));
++    let mut sum = WOTS_TW_CHECKSUM_MAX as u32 - idx.iter().sum::<u32>();
++    for n in idx[WOTS_TW_CHAIN_COUNT1..].iter_mut().rev() {
++        *n = sum & 15;
++        sum >>= 4;
++    }
++    wots_root(
++        wots_sig,
++        &idx,
++        pk_seed,
++        adrs,
++        SL_WOTS_TW_HASH,
++        SL_WOTS_TW_PK,
++    )
++}
++fn wots_c_pubkey_from_sig(
++    sig: &[u8],
++    digest: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++) -> Option<Hash> {
++    adrs.set_type(SF_WOTS_C_GRIND);
++    let hashed = Sha256::h_grind(pk_seed, adrs, digest, u16::from_be_bytes([sig[0], sig[1]]));
++    let idx = digits::<WOTS_C_CHAIN_COUNT>(&hashed, 4);
++    if idx.iter().sum::<u32>() != WOTS_C_CONSTANT_SUM as u32 {
++        return None;
++    }
++    adrs.zero_payload0();
++    Some(wots_root(
++        &sig[2..],
++        &idx,
++        pk_seed,
++        adrs,
++        SF_WOTS_C_HASH,
++        SF_WOTS_C_PK,
++    ))
++}
++
++fn shr(x: u64, n: u32) -> u64 {
++    if n >= 64 {
++        0
++    } else {
++        x >> n
++    }
++}
++fn fxmss_pubkey_from_sig(
++    leaf_index: u64,
++    leaf_height: u8,
++    sig: &[u8],
++    digest: &[u8],
++    pk_seed: &[u8],
++) -> Option<Hash> {
++    let leaf_depth = (FXMSS_HEIGHT - leaf_height) as u32;
++    let head = 2 + WOTS_C_CHAINS_SIZE;
++    if sig.len() != head + (leaf_depth as usize) * N || !index_fits(leaf_index, leaf_depth) {
++        return None;
++    }
++    let (wots_sig, auth) = sig.split_at(head);
++    let mut adrs = Adrs::new();
++    adrs.set_node_height(leaf_height).set_node_index(leaf_index);
++    let mut node = wots_c_pubkey_from_sig(wots_sig, digest, pk_seed, &mut adrs)?;
++    adrs.set_type(SF_FXMSS_TREE).zero_payload();
++    for k in 0..leaf_depth {
++        adrs.set_node_height(adrs.node_height() + 1);
++        adrs.set_node_index(shr(leaf_index, k + 1));
++        let sib = &auth[(k as usize) * N..((k as usize) + 1) * N];
++        node = if shr(leaf_index, k) & 1 == 1 {
++            parent(pk_seed, &adrs, sib, &node)
++        } else {
++            parent(pk_seed, &adrs, &node, sib)
++        };
++    }
++    Some(node)
++}
++fn xmss_pubkey_from_sig(
++    keypair: u32,
++    sig: &[u8],
++    message: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++    p: &SlhParams,
++) -> Hash {
++    let (wots_sig, auth) = sig.split_at(WOTS_TW_CHAINS_SIZE);
++    adrs.set_payload0(keypair);
++    let mut node = wots_tw_pubkey_from_sig(wots_sig, message, pk_seed, adrs);
++    adrs.set_type(SL_XMSS_TREE).zero_payload0();
++    for k in 0..p.h_prime {
++        adrs.set_payload1((k + 1) as u32)
++            .set_payload2(keypair >> (k + 1));
++        let sib = &auth[k * N..(k + 1) * N];
++        node = if (keypair >> k) & 1 == 1 {
++            parent(pk_seed, adrs, sib, &node)
++        } else {
++            parent(pk_seed, adrs, &node, sib)
++        };
++    }
++    node
++}
++fn hypertree_verify(
++    message: &[u8],
++    sig: &[u8],
++    pk_seed: &[u8],
++    mut tree: u64,
++    mut leaf: u32,
++    sl_root: &[u8],
++    p: &SlhParams,
++) -> bool {
++    let mut adrs = Adrs::new();
++    let mut msg: Hash = message.try_into().unwrap();
++    for j in 0..p.d {
++        adrs.set_layer(j as u8).set_tree_address(tree);
++        let layer = &sig[j * p.xmss_signature_size()..(j + 1) * p.xmss_signature_size()];
++        msg = xmss_pubkey_from_sig(leaf, layer, &msg, pk_seed, &mut adrs, p);
++        if j < p.d - 1 {
++            leaf = (tree % (1 << p.h_prime)) as u32;
++            tree >>= p.h_prime;
++        }
++    }
++    msg.as_slice() == sl_root
++}
++fn fors_pubkey_from_sig(
++    sig: &[u8],
++    digest: &[u8],
++    pk_seed: &[u8],
++    adrs: &mut Adrs,
++    p: &SlhParams,
++) -> Hash {
++    let idx = digits::<SPHX_FORS_COUNT>(digest, SPHX_FORS_HEIGHT);
++    let mut offset = 0usize;
++    let mut roots = [0u8; SPHX_FORS_COUNT * N];
++    for (i, &index) in idx.iter().enumerate() {
++        let pre = &sig[offset..offset + N];
++        offset += N;
++        let tree_index = (i as u32) * (1 << p.a) + index;
++        adrs.set_type(SL_FORS_TREE)
++            .set_payload1(0)
++            .set_payload2(tree_index);
++        let mut node = tweak_one(pk_seed, adrs, pre);
++        for j in 0..p.a {
++            adrs.set_payload1((j + 1) as u32)
++                .set_payload2(tree_index >> (j + 1));
++            let sib = &sig[offset..offset + N];
++            offset += N;
++            node = if (index >> j) & 1 == 1 {
++                parent(pk_seed, adrs, sib, &node)
++            } else {
++                parent(pk_seed, adrs, &node, sib)
++            };
++        }
++        roots[i * N..(i + 1) * N].copy_from_slice(&node);
++    }
++    adrs.set_type(SL_FORS_ROOTS).zero_payload12();
++    tweak_one(pk_seed, adrs, &roots)
++}
++fn fallback(message: &[u8], sig: &[u8], pk_seed: &[u8], sl_root: &[u8], sf_root: &[u8]) -> bool {
++    if sig.len() != SPHX_SIGNATURE_SIZE {
++        return false;
++    }
++    let p = &SHRINCS_SL;
++    let r = &sig[..N];
++    let inner = Sha256::digest(&[r, pk_seed, sl_root, &[0, 0], sf_root, message]);
++    let digest = Sha256::digest(&[r, pk_seed, &inner, &[0; 4]]);
++    let (fors, rest) = digest.split_at(FORS_DIGEST_SIZE);
++    let tree = u64::from_be_bytes([0, 0, 0, rest[0], rest[1], rest[2], rest[3], rest[4]])
++        & ((1 << SPHX_TREE_INDEX_BITS) - 1);
++    let leaf = u16::from_be_bytes([rest[5], rest[6]]) as u32 & ((1 << SPHX_XMSS_HEIGHT) - 1);
++    let mut adrs = Adrs::new();
++    adrs.set_tree_address(tree).set_payload0(leaf);
++    let (fors_sig, ht) = sig[N..].split_at(FORS_SIGNATURE_SIZE);
++    let root = fors_pubkey_from_sig(fors_sig, fors, pk_seed, &mut adrs, p);
++    hypertree_verify(&root, ht, pk_seed, tree, leaf, sl_root, p)
++}
++
++pub fn verify(message: &[u8], sig: &[u8], pk: &PublicKey) -> bool {
++    if sig.is_empty() {
++        return false;
++    }
++    let (pk_seed, sl_root, sf_root) = (&pk[0..16], &pk[16..32], &pk[32..48]);
++    let indicator = sig[0];
++
++    if indicator == FXMSS_HEIGHT {
++        return fallback(message, &sig[1..], pk_seed, sl_root, sf_root);
++    }
++    if !(SF_SIGNATURE_SIZE_MIN..=SF_SIGNATURE_SIZE_MAX).contains(&sig.len()) {
++        return false;
++    }
++    let leaf_height = indicator;
++    let leaf_depth = (FXMSS_HEIGHT - leaf_height) as u32;
++    let index_len = (leaf_depth as usize).min(64).div_ceil(8);
++    if sig.len() < 1 + N + index_len {
++        return false;
++    }
++    let r = &sig[1..1 + N];
++    let mut idx = [0u8; 8];
++    idx[8 - index_len..].copy_from_slice(&sig[1 + N..1 + N + index_len]);
++    let leaf_index = u64::from_be_bytes(idx);
++    if !index_fits(leaf_index, leaf_depth) {
++        return false;
++    }
++
++    let mut adrs = Adrs::new();
++    adrs.set_node_height(leaf_height).set_node_index(leaf_index);
++    let a9 = &adrs.as_bytes()[..9];
++    let inner = Sha256::digest(&[r, pk_seed, sf_root, a9, &[0, 0], sl_root, message]);
++    let digest = Sha256::digest(&[r, pk_seed, &inner, a9]);
++
++    match fxmss_pubkey_from_sig(
++        leaf_index,
++        leaf_height,
++        &sig[1 + N + index_len..],
++        &digest,
++        pk_seed,
++    ) {
++        Some(root) => root == sf_root,
++        None => false,
++    }
++}
 diff --git a/supporting_crates/dev-shrincs/src/fxmss.rs b/supporting_crates/dev-shrincs/src/fxmss.rs
 new file mode 100644
-index 0000000..cef8536
+index 0000000..802d7d5
 --- /dev/null
 +++ b/supporting_crates/dev-shrincs/src/fxmss.rs
 @@ -0,0 +1,197 @@
@@ -379,12 +2171,12 @@ index 0000000..cef8536
 +//! and climbs; nothing in that walk consults the shape. The shape instead
 +//! enters key derivation, through the two structure bytes that `PRF` sees.
 +
-+use alloc::vec::Vec;
 +use crate::adrs::*;
 +use crate::hash::{Hash, HashSuite};
 +use crate::params::*;
 +use crate::wots::{wots_c_pubkey_from_sig, wots_c_pubkey_gen, wots_c_sign};
 +use crate::Structure;
++use alloc::vec::Vec;
 +
 +/// Shifting a `u64` by 64 or more is undefined in Rust but well defined in the
 +/// specification's integer model, where the result is zero. FXMSS depths reach
@@ -569,7 +2361,7 @@ index 0000000..cef8536
 +}
 diff --git a/supporting_crates/dev-shrincs/src/hash.rs b/supporting_crates/dev-shrincs/src/hash.rs
 new file mode 100644
-index 0000000..56c06b6
+index 0000000..d7fe7f9
 --- /dev/null
 +++ b/supporting_crates/dev-shrincs/src/hash.rs
 @@ -0,0 +1,258 @@
@@ -602,9 +2394,9 @@ index 0000000..56c06b6
 +//! the draft describes, and the free functions at the crate root are aliases
 +//! for it, so the specified behaviour is what you get by default.
 +
-+use alloc::vec::Vec;
 +use crate::adrs::Adrs;
 +use crate::params::N;
++use alloc::vec::Vec;
 +
 +pub type Hash = [u8; N];
 +
@@ -833,10 +2625,10 @@ index 0000000..56c06b6
 +}
 diff --git a/supporting_crates/dev-shrincs/src/lib.rs b/supporting_crates/dev-shrincs/src/lib.rs
 new file mode 100644
-index 0000000..24ed736
+index 0000000..5218e26
 --- /dev/null
 +++ b/supporting_crates/dev-shrincs/src/lib.rs
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,401 @@
 +//! SHRINCS: a semi-stateful hash-based signature scheme.
 +//!
 +//! A reference implementation of the draft BIP posted to bitcoin-dev on
@@ -861,7 +2653,7 @@ index 0000000..24ed736
 +//! used alone.
 +//!
 +//! ```
-+//! use shrincs::{keygen, sign, verify, Structure};
++//! use dev_shrincs::{keygen, sign, verify, Structure};
 +//! let seed = [7u8; 48];
 +//! let (sk, pk) = keygen(&seed, Structure::balanced(3).unwrap()).unwrap();
 +//!
@@ -882,6 +2674,7 @@ index 0000000..24ed736
 +use alloc::string::String;
 +use alloc::vec::Vec;
 +pub mod adrs;
++pub mod fixed;
 +pub mod fxmss;
 +pub mod hash;
 +pub mod params;
@@ -1379,7 +3172,7 @@ index 0000000..6167c44
 +};
 diff --git a/supporting_crates/dev-shrincs/src/stateless.rs b/supporting_crates/dev-shrincs/src/stateless.rs
 new file mode 100644
-index 0000000..d44b11c
+index 0000000..2dcbaf7
 --- /dev/null
 +++ b/supporting_crates/dev-shrincs/src/stateless.rs
 @@ -0,0 +1,322 @@
@@ -1389,11 +3182,11 @@ index 0000000..d44b11c
 +//! supplying the randomiser, which is the point: the fallback inherits the
 +//! standard's analysis rather than asking for a new one.
 +
-+use alloc::vec::Vec;
 +use crate::adrs::*;
 +use crate::hash::{base_2b, Hash, HashSuite};
 +use crate::params::*;
 +use crate::wots::*;
++use alloc::vec::Vec;
 +
 +// ------------------------------- XMSS ------------------------------------
 +
@@ -1707,7 +3500,7 @@ index 0000000..d44b11c
 +}
 diff --git a/supporting_crates/dev-shrincs/src/wots.rs b/supporting_crates/dev-shrincs/src/wots.rs
 new file mode 100644
-index 0000000..fd28ae9
+index 0000000..c2ce99c
 --- /dev/null
 +++ b/supporting_crates/dev-shrincs/src/wots.rs
 @@ -0,0 +1,354 @@
@@ -1729,10 +3522,10 @@ index 0000000..fd28ae9
 +//! The spec-named functions below are thin wrappers over the shared core, so
 +//! the code still reads beside the draft while the walking logic exists once.
 +
-+use alloc::vec::Vec;
 +use crate::adrs::*;
 +use crate::hash::{base_2b, Hash, HashSuite};
 +use crate::params::*;
++use alloc::vec::Vec;
 +
 +fn chain<S: HashSuite>(
 +    node: Hash,
@@ -2066,7 +3859,7 @@ index 0000000..fd28ae9
 +    pubkey_from_sig::<S, WotsC>(sig, digest, pk_seed, adrs)
 +}
 diff --git a/system_hooks/Cargo.toml b/system_hooks/Cargo.toml
-index c25afd6..ada5836 100644
+index c25afd6..496be2e 100644
 --- a/system_hooks/Cargo.toml
 +++ b/system_hooks/Cargo.toml
 @@ -10,6 +10,8 @@ keywords.workspace = true
@@ -2078,20 +3871,21 @@ index c25afd6..ada5836 100644
  zk_ee = { path = "../zk_ee", default-features = false }
  ruint = { workspace = true, default-features = false }
  arrayvec = { workspace = true, default-features = false }
-@@ -20,6 +22,7 @@ strum_macros = { workspace = true }
+@@ -20,6 +22,8 @@ strum_macros = { workspace = true }
  paste = { workspace = true }
  
  [features]
-+dev-shrincs-claim = ["evm_interpreter/dev-shrincs-claim","dep:dev-shrincs","dep:sha2"]
++dev-shrincs-verifier = ["dep:dev-shrincs", "dep:sha2"]
++dev-shrincs-claim = ["evm_interpreter/dev-shrincs-claim", "dev-shrincs-verifier"]
  slh_dsa_precompile = ["evm_interpreter/slh_dsa_precompile"] # SYSCOIN: precompile 0x101
  cycle_marker = ["cycle_marker/log_to_file"]
  delegation = ["zk_ee/delegation", "evm_interpreter/delegation"]
 diff --git a/system_hooks/src/call_hooks/dev_shrincs_claim.rs b/system_hooks/src/call_hooks/dev_shrincs_claim.rs
 new file mode 100644
-index 0000000..b834d9f
+index 0000000..95f6fba
 --- /dev/null
 +++ b/system_hooks/src/call_hooks/dev_shrincs_claim.rs
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,49 @@
 +use evm_interpreter::ERGS_PER_GAS;
 +use sha2::{Digest, Sha256};
 +use zk_ee::common_traits::TryExtend;
@@ -2117,36 +3911,41 @@ index 0000000..b834d9f
 +            Ergs(250_000 * ERGS_PER_GAS),
 +            R::Native::from_computational(100_000_000),
 +        ))?;
-+        let (header, signature) = input
-+            .split_at_checked(112)
++        let (header, proof) = input
++            .split_at_checked(64)
 +            .ok_or_else(|| interface_error!(ClaimError::InvalidEncoding))?;
-+        let (key, rest) = header.split_at(32);
-+        let (digest, raw_key) = rest.split_at(32);
-+        let pk: &[u8; 48] = raw_key
-+            .try_into()
-+            .map_err(|_| interface_error!(ClaimError::InvalidEncoding))?;
-+        if &Sha256::digest(pk)[..] != key {
-+            return Err(interface_error!(ClaimError::KeyMismatch));
-+        }
-+        if !dev_shrincs::verify(digest, signature, b"", pk) {
-+            return Err(interface_error!(ClaimError::InvalidSignature));
-+        }
-+        Ok(())
++        let (key, digest) = header.split_at(32);
++        verify_resolved_claim(key, digest, proof).map_err(|error| interface_error!(error))
 +    }
 +}
++
++/// Shared by the charged hook and the read-only raw frame inspector.
++pub fn verify_resolved_claim(key: &[u8], digest: &[u8], proof: &[u8]) -> Result<(), ClaimError> {
++    if key.len() != 32 || digest.len() != 32 {
++        return Err(ClaimError::InvalidEncoding);
++    }
++    let (pk, signature) = proof
++        .split_first_chunk::<48>()
++        .ok_or(ClaimError::InvalidEncoding)?;
++    if &Sha256::digest(pk)[..] != key {
++        return Err(ClaimError::KeyMismatch);
++    }
++    if !dev_shrincs::fixed::verify(digest, signature, pk) {
++        return Err(ClaimError::InvalidSignature);
++    }
++    Ok(())
++}
 diff --git a/system_hooks/src/call_hooks/mod.rs b/system_hooks/src/call_hooks/mod.rs
-index 2c4c228..42a0637 100644
+index 2c4c228..c66f066 100644
 --- a/system_hooks/src/call_hooks/mod.rs
 +++ b/system_hooks/src/call_hooks/mod.rs
-@@ -2,6 +2,8 @@ pub mod contract_deployer_temp;
+@@ -1,4 +1,6 @@
+ pub mod contract_deployer_temp;
++#[cfg(feature = "dev-shrincs-verifier")]
++pub mod dev_shrincs_claim;
  #[cfg(feature = "fri_precompile")]
  pub mod fri_precompile;
  pub mod l1_messenger;
-+#[cfg(feature = "dev-shrincs-claim")]
-+pub mod dev_shrincs_claim;
- pub mod precompiles;
- pub mod set_bytecode_on_address;
- // TODO: temporary solution, should be removed before the release
 diff --git a/system_hooks/src/lib.rs b/system_hooks/src/lib.rs
 index 91cddd1..6773607 100644
 --- a/system_hooks/src/lib.rs
@@ -2224,10 +4023,10 @@ index 0000000..62e6a33
 @@ -0,0 +1 @@
 +255d85e2b214b8336f04ecb990a0b3f97a2b1952847e646472c841a462b400c1216b118ea0eab5dc28f192c5e8eed69983d963d20e5cbe8fd534c8d46d932bbb505152535455565758595a5b5c5d5e5f3a1d23e71c2456e5bbcd997a62474c192b65995caf2dab164f257071c23848bcfeadeec70b1a2216f1c41c3ccad6e67ed4010027d0898b9e6d4e0449c46334adc03d341c6e0d3d38e0fb87fe47624b9cd546661965f2a3a8b776225a4351cf213800c0f9fb5e85ce1dd8d3408e673ccf949ed740e9350c89652107f310115e6acfcb7ad886c1429f10f6eea6b4188ee2124527781cb0cd0f09f4ffb304811c38a235edeba629e58415293fb98a80c14bb3bab7810547080c7f5ffe14a1e367e6d67f67f6e4d93f12eba7f075daeb0fdccb671c49c391290f4813315718a144f033670a04d568b88cd99a76fe62aaabd07229e15ed2687bd7af38e95ecef19ab36ded1eb5fd04916b75e7abc569ce0d10b6ed4ea4e64ba3f4fee1f4774f6595f933929a7d0bcd819799d3539cb428fc35ec3abe9a53c27e3f930a942cf621a1cae1f0bdb52f714f8340633cb31e21e4a93692aec2c372a23084a19e5013385753d9d5e6555813a39e6231f208a9c7e6862a372d2670679da208893a9ff94ddbbfb3488e3f7e4743f45a5dd81f5672ddc591d741bd963e88c9a49bf4ef567b13d970081f8f740bed731daac43600f01ac0ebbf768cc13e07bb609cca4740cdbb68be6d95a2dab1e3c42622b277932095858ba540c881c8d7edc390a97595a941744f4178351c1c5fee82fe74e3ce18af68f63246e61c8e4fcd4950aabf40aea16536ed63b6eda968a168677bbfcd7d8c88b11d314be7c8612613b167e798db0649389b1e32a57482535a13af1f0f6b5cabcb5446fb245ea18f0300a987720013711d5e5652
 diff --git a/tests/instances/precompiles/src/lib.rs b/tests/instances/precompiles/src/lib.rs
-index bb1c994..8ed025f 100644
+index bb1c994..d436eef 100644
 --- a/tests/instances/precompiles/src/lib.rs
 +++ b/tests/instances/precompiles/src/lib.rs
-@@ -7027,3 +7027,67 @@ fn test_regression_p256_is_warm() {
+@@ -7027,3 +7027,92 @@ fn test_regression_p256_is_warm() {
          rig::zksync_os_interface::types::ExecutionResult::Success { .. }
      ));
  }
@@ -2264,35 +4063,60 @@ index bb1c994..8ed025f 100644
 +        long.push(0);
 +        cases.push((long, false));
 +    }
-+    let txs = cases
++    // The guest storage-diff commitment covers a separate pair of slots for every
++    // input. Adding one to success keeps a failed call observable in empty storage.
++    let probe = address!("1000000000000000000000000000000000000102");
++    let bytecode = concat!(
++        "365f5f37",                         // copy calldata; its first word selects the slot pair
++        "5f5f60203603602061010262061a80fa", // staticcall 0x0102 with 400,000 gas
++        "806001015f3560011b55",             // sstore(2*index, success+1)
++        "3d5f5f3e3d5f20",                   // copy and hash returndata
++        "805f3560011b60010155",             // sstore(2*index+1, hash)
++        "6020525f5260405ff3",               // return (success, hash)
++    );
++    tester = tester.with_evm_contract(probe, &hex::decode(bytecode).unwrap());
++    let make_tx = |nonce: usize, to, input: Vec<u8>, gas_limit| {
++        ZKsyncTxEnvelope::from_eth_tx(
++            TxLegacy {
++                chain_id: 37u64.into(),
++                nonce: nonce as u64,
++                gas_price: 25_000,
++                gas_limit,
++                to: TxKind::Call(to),
++                value: Default::default(),
++                input: input.into(),
++            },
++            wallet.clone(),
++        )
++    };
++    let mut txs: Vec<_> = cases
 +        .iter()
 +        .enumerate()
-+        .map(|(nonce, (input, _))| {
-+            ZKsyncTxEnvelope::from_eth_tx(
-+                TxLegacy {
-+                    chain_id: 37u64.into(),
-+                    nonce: nonce as u64,
-+                    gas_price: 25_000,
-+                    gas_limit: 500_000,
-+                    to: TxKind::Call(target),
-+                    value: Default::default(),
-+                    input: input.clone().into(),
-+                },
-+                wallet.clone(),
-+            )
-+        })
++        .map(|(i, (input, _))| make_tx(i, target, input.clone(), 500_000))
 +        .collect();
++    for (i, (input, _)) in cases.iter().enumerate() {
++        let mut data = U256::from(i).to_be_bytes::<32>().to_vec();
++        data.extend_from_slice(input);
++        txs.push(make_tx(cases.len() + i, probe, data, 900_000));
++    }
 +    let result = tester.execute_block(txs);
-+    assert_eq!(result.tx_results.len(), cases.len());
-+    for (tx, (_, valid)) in result.tx_results.iter().zip(cases) {
-+        let execution = &tx.as_ref().unwrap().execution_result;
-+        match (valid, execution) {
-+            (true, ExecutionResult::Success(_)) => {
-+                assert!(tx.as_ref().unwrap().as_returned_bytes().is_empty())
-+            }
++    assert_eq!(result.tx_results.len(), 2 * cases.len());
++    for (i, (_, valid)) in cases.iter().enumerate() {
++        let direct = result.tx_results[i].as_ref().unwrap();
++        match (valid, &direct.execution_result) {
++            (true, ExecutionResult::Success(_)) => assert!(direct.as_returned_bytes().is_empty()),
 +            (false, ExecutionResult::Revert(_)) => (),
-+            other => panic!("unexpected claim result {other:?}"),
++            other => panic!("unexpected direct claim result {other:?}"),
 +        }
++        let observed = result.tx_results[cases.len() + i].as_ref().unwrap();
++        assert!(observed.is_success());
++        let encoded = observed.as_returned_bytes();
++        assert_eq!(encoded.len(), 64);
++        assert_eq!(
++            U256::from_be_slice(&encoded[..32]),
++            U256::from(*valid as u8)
++        );
++        assert_eq!(&encoded[32..], keccak256([]).as_slice());
 +    }
 +}
 diff --git a/zksync_os/Cargo.lock b/zksync_os/Cargo.lock
@@ -2328,13 +4152,14 @@ index 8e4e69b..7c984cb 100644
   "zk_ee",
  ]
 diff --git a/zksync_os/Cargo.toml b/zksync_os/Cargo.toml
-index 3ca671f..29eb525 100644
+index 3ca671f..a39fa31 100644
 --- a/zksync_os/Cargo.toml
 +++ b/zksync_os/Cargo.toml
-@@ -45,6 +45,7 @@ panic = "abort"
+@@ -45,6 +45,8 @@ panic = "abort"
  debug = false
  
  [features]
++dev-frame-payment = ["proof_running_system/dev-frame-payment"]
 +dev-shrincs-claim = ["proof_running_system/dev-shrincs-claim"]
  scalloc = ["proof_running_system/scalloc"]
  print_debug_info = ["proof_running_system/error_origins", "proof_running_system/global-alloc"]

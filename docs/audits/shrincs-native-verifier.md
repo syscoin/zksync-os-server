@@ -40,16 +40,30 @@ The two positive fixtures use Pali development signatures over EIP-8141 frame
 signing hashes. The hook receives the resolved digest. The test invokes it with
 ordinary signed transactions.
 
-The same 16-call corpus passed in forward execution and native prover-input
-execution. Two valid claims succeeded with empty output and 14 invalid ones
-failed. The RISC-V run matched the forward batch storage-diff hash. The test
-guest app.bin SHA-256 was
-`fd80e292d3378c21d7cbb86552723357a606653f68b65bcf44b39e38d4a30632`.
-This was guest execution. Generating a proof for a new guest and verifying it
-against settlement are separate release checks.
+Each of the 16 cases also ran through a contract that recorded the success bit and
+a hash of the return data in storage. Forward execution and the RISC-V guest agreed
+on those writes. The test guest with the fixed-size SHA-256 verifier had app.bin
+SHA-256 `4fd480d2c2e881455192767cf6575b0a316e8ccef7c9b01cdc313e17d0f758d1`.
 
-The candidate supplies the cryptographic claim check. An end-to-end native frame
-transaction still needs type-6 decoding and signing-hash rules in the server and
-guest, stateful mempool validation, frame execution and receipts, and authenticated
-nonce and key rotation across a reverted user call. A future release of that
-program needs a matching guest, verifier key and settlement proof.
+## Private payment block
+
+In the prepared checkout, run the locked tests for the optional payment profile.
+
+```sh
+ZKSYNC_USE_CUDA_STUBS=1 cargo test --locked --release -p zksync_os_api \
+  --features dev-frame-payment --test dev_frame --test dev_payment
+```
+
+The separate development block API consumes a Pali-signed type-6 native payment
+from an OS transaction queue. It reads the funded sender from the parent state,
+checks the proof and the previously installed commitment, charges fees, advances
+the nonce and writes the signed successor. The tests reopen the returned state for
+a second spend. When the action cannot pay the transfer after fee escrow, the
+nonce and key rotation persist. A failed authorization leaves the ledger untouched.
+
+This profile supports one payment per private block and plain value transfers to
+accounts without code. The authorization write is a zkSYS extension. The draft
+executes VERIFY as STATICCALL and only APPROVE has protocol-defined side effects.
+The profile has its own test gas schedule. Public V32 RPC admission, Ethereum
+frame receipts and a settlement proof for this payment program are outside the
+verified path. [EIP-8141 validation rules](https://eips.ethereum.org/EIPS/eip-8141)
