@@ -171,10 +171,11 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> ProverInputGenerator<
             block_number,
             replay_record.transactions.len(),
         );
+        let proving_version = ProvingVersion::try_from(replay_record.protocol_version.clone());
         if replay_record.protocol_version.is_direct_poda_v33()
-            || ProvingVersion::try_from(replay_record.protocol_version.clone())
-                .expect("invalid protocol version")
-                >= ProvingVersion::V8
+            || proving_version
+                .as_ref()
+                .is_ok_and(|&v| v >= ProvingVersion::V8)
         {
             // V8 prover input is generated natively at batch seal time; pass the block's tree
             // data along so the batch run can serve tree queries without I/O.
@@ -188,6 +189,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> ProverInputGenerator<
             return result_rx;
         }
 
+        let proving_version = proving_version.expect("invalid protocol version");
         let versioned_tree = VersionedMerkleTree::new(self.merkle_tree.clone(), block_number - 1);
 
         let mut handle = tokio::task::spawn_blocking(move || {

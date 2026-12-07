@@ -1503,6 +1503,8 @@ pub struct DirectPodaRehearsalConfig {
     pub rpc_password: SecretString,
     /// Existing funded Core wallet.
     pub wallet_name: String,
+    /// Existing persistent directory shared by rehearsal processes using this Core wallet.
+    pub publication_journal: std::path::PathBuf,
     /// Expected getblockhash(0) of the Core chain hosting the NEVM settlement.
     pub core_genesis_hash: alloy::primitives::B256,
     /// Expected NEVM settlement chain ID.
