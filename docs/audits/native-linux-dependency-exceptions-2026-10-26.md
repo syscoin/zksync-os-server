@@ -578,7 +578,7 @@ pass on the resulting head.
 
 The batcher arms a Tokio timer after it observes canonical blocks and reaches
 the replay frontier. It selects the deadline using the existing transaction
-classifier, timestamp conversion and monotonic clock. This change touches the
-batch scheduler and its configuration help. The existing Linux dependency graph,
+classifier, sequencer clock offset, timestamp conversion and monotonic clock.
+The sequencer exposes its existing clock calculation to the batch scheduler. The existing Linux dependency graph,
 build inputs and callers covered by the libz-sys and crypto-bigint dispositions
 still apply.

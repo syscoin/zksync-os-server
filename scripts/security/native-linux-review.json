@@ -1,11 +1,11 @@
 {
   "schema": 1,
-  "reviewed_source_commit": "fd9d0b21f871467ea991811ddacbbf4cb4d74264",
+  "reviewed_source_commit": "4b3ad372dc0b950d4db4e584c31c9d91395e5ff3",
   "review_document": "docs/audits/native-linux-dependency-exceptions-2026-10-26.md",
   "target": "x86_64-unknown-linux-gnu",
   "rustc_commit": "771916f9028e7fe56d2685f2c4f698de5d7d6a45",
   "lock_sha256": "633e7dc1a3672e81378fcb339329b544579c33c5519980c5effb630ea2e67e5d",
-  "source_sha256": "fa253196021470b27d019c05ec00153ca0d8e66ed76332d0648c654be516e640",
+  "source_sha256": "15ef775bd8ed6d90bb76dc62832f275ba756a6b1ff88a2ecbb418ec78e744f65",
   "graph_sha256": "0c2a3bd63518a1cd9f5dadfd8e467ac73fd791c1552fc780042da24768b6c9b8",
   "packages": {
     "cc": {
