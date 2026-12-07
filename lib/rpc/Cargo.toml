@@ -31,6 +31,8 @@ zksync_os_evm_errors.workspace = true
 zksync_os_interface.workspace = true
 zk_os_evm_interpreter.workspace = true
 zk_os_api.workspace = true
+zk_ee_0_5_6.workspace = true
+zk_os_api_0_5_6 = { workspace = true, features = ["dev-frame-block"] }
 zk_ee.workspace = true
 
 reth-rpc-eth-types.workspace = true

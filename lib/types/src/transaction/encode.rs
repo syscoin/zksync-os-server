@@ -127,8 +127,9 @@ impl<T: L1TxType> From<L1Envelope<T>> for TransactionData {
 
 // This logic is not used for new transactions. Only needed for to generate historical ABI
 // representation expected by pre-0.1.0 versions of ZKsync OS.
-impl From<L2Transaction> for TransactionData {
-    fn from(l2_tx: L2Transaction) -> Self {
+impl TryFrom<L2Transaction> for TransactionData {
+    type Error = &'static str;
+    fn try_from(l2_tx: L2Transaction) -> Result<Self, Self::Error> {
         let (l2_tx, from) = l2_tx.into_parts();
         let nonce = U256::from_be_slice(&l2_tx.nonce().to_be_bytes());
 
@@ -158,7 +159,7 @@ impl From<L2Transaction> for TransactionData {
             })
             .unwrap_or_default();
 
-        TransactionData {
+        Ok(TransactionData {
             tx_type: U256::from(l2_tx.tx_type() as u8),
             from,
             to: l2_tx.to().unwrap_or_default(),
@@ -180,10 +181,14 @@ impl From<L2Transaction> for TransactionData {
                 U256::ZERO,
             ],
             data: l2_tx.input().to_vec(),
-            signature: l2_tx.signature().as_bytes().to_vec(),
+            signature: l2_tx
+                .ecdsa_signature()
+                .ok_or("private payments have no historical ABI representation")?
+                .as_bytes()
+                .to_vec(),
             factory_deps: vec![],
             paymaster_input: vec![],
             reserved_dynamic: encoded_access_list,
-        }
+        })
     }
 }

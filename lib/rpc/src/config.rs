@@ -1,5 +1,5 @@
 use crate::limits::Limits;
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -121,6 +121,9 @@ pub struct RpcConfig {
 
     /// List of L2 signer addresses to blacklist (i.e. their transactions are rejected).
     pub l2_signer_blacklist: HashSet<Address>,
+
+    pub local_private_payments_genesis: Option<B256>,
+    pub ordinary_fixture_max_blocks: Option<u64>,
 
     /// Default timeout for `eth_sendRawTransactionSync`
     pub send_raw_transaction_sync_timeout: Duration,

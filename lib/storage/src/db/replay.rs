@@ -424,6 +424,10 @@ impl BlockReplayStorage {
 }
 
 impl ReadReplay for BlockReplayStorage {
+    fn canonical_hash(&self, block_number: BlockNumber) -> Option<BlockHash> {
+        self.get_canonical_block_hash_opt(block_number)
+    }
+
     fn get_context(&self, block_number: BlockNumber) -> Option<BlockContext> {
         self.get_context_by_key(block_number, &block_number.to_be_bytes())
     }

@@ -11,7 +11,7 @@ mod interop_fee_updater;
 pub use interop_fee_updater::{InteropFeeUpdater, InteropFeeUpdaterConfig, LocalEthCall};
 
 mod pool;
-pub use pool::{Config, MarkingTxStream, Pool};
+pub use pool::{Config, MarkingTxStream, Pool, update_local_l2_head};
 
 mod metrics;
 
@@ -19,5 +19,5 @@ mod metrics;
 pub use reth_transaction_pool::error::{InvalidPoolTransactionError, PoolError, PoolErrorKind};
 pub use reth_transaction_pool::{
     CanonicalStateUpdate, NewSubpoolTransactionStream, NewTransactionEvent, PoolConfig,
-    PoolUpdateKind, SubPoolLimit, ValidPoolTransaction,
+    PoolUpdateKind, SubPoolLimit, TransactionPool, ValidPoolTransaction,
 };

@@ -35,6 +35,8 @@ pub struct TxHandler<RpcStorage, Mempool> {
     mempool: Mempool,
     acceptance_state: watch::Receiver<TransactionAcceptanceState>,
     tx_forwarder: Option<TxForwarder>,
+    fixture_insertion: tokio::sync::Mutex<()>,
+    private_verification: std::sync::Arc<tokio::sync::Semaphore>,
     /// Optional policy client. When set, each incoming tx is simulated
     /// once with the validator wired in (admit + judge inline). Spares
     /// clients a `pending → no receipt` poll loop on a stable deny.
@@ -65,6 +67,8 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             mempool,
             acceptance_state,
             tx_forwarder,
+            fixture_insertion: Default::default(),
+            private_verification: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
             policy_client,
             last_constructed_block_context,
         }
@@ -82,11 +86,98 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             ));
         }
 
-        let transaction = L2Envelope::decode_2718(&mut tx_bytes.as_ref())
-            .map_err(|_| EthSendRawTransactionError::FailedToDecodeSignedTransaction)?;
-        let l2_tx: L2Transaction = transaction
-            .try_into_recovered()
-            .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?;
+        // Sample pending before height: the fixture publishes the WAL record before
+        // removing the sealed transaction. Concurrent sealing can only overcount.
+        let _fixture_guard = if let Some(max) = self.config.ordinary_fixture_max_blocks {
+            let guard = self.fixture_insertion.lock().await;
+            let pending = self.mempool.pool_size().total as u64;
+            if self
+                .storage
+                .replay_storage()
+                .latest_record()
+                .saturating_add(pending)
+                >= max
+            {
+                return Err(EthSendRawTransactionError::PrivateFixtureCapacity);
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
+        let l2_tx = if tx_bytes.first() == Some(&6) {
+            if self.chain_id != 31337
+                || self.config.local_private_payments_genesis.is_none()
+                || self.tx_forwarder.is_some()
+                || !self
+                    .config
+                    .address
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|a| a.ip().is_loopback())
+            {
+                return Err(EthSendRawTransactionError::FailedToDecodeSignedTransaction);
+            }
+            let genesis = self
+                .config
+                .local_private_payments_genesis
+                .expect("checked above");
+            let raw = tx_bytes.clone();
+            let storage = self.storage.clone();
+            let permit = self
+                .private_verification
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| EthSendRawTransactionError::PrivateVerificationBusy)?;
+            let work = tokio::task::spawn_blocking(move || -> anyhow::Result<L2Transaction> {
+                let _permit = permit;
+                crate::private_payments::checked_genesis(&storage, genesis)?;
+                let ctx = build_pending_block_context(&storage, 31337);
+                let parent = ctx
+                    .block_number
+                    .checked_sub(1)
+                    .ok_or_else(|| anyhow::anyhow!("missing parent"))?;
+                let sealed = storage
+                    .replay_storage()
+                    .get_context(parent)
+                    .ok_or_else(|| anyhow::anyhow!("missing sealed context"))?;
+                anyhow::ensure!(
+                    sealed.chain_id == 31337
+                        && sealed.execution_version == zksync_os_types::ExecutionVersion::V8 as u32,
+                    "private chain context mismatch"
+                );
+                let mut state = storage.state_view_at(parent)?;
+                let mut preimages = state.clone();
+                let verified = zk_os_api_0_5_6::dev_frame::VerifiedLocalCall::parse(&raw, 31337)
+                    .map_err(|_| anyhow::anyhow!("invalid private payment signature"))?;
+                anyhow::ensure!(
+                    verified.claim().max_gas
+                        <= crate::private_payments::tx_gas_limit(ctx.gas_limit),
+                    "private call exceeds the block gas limit"
+                );
+                verified
+                    .validate_resources(ctx.eip1559_basefee, ctx.native_price, ctx.pubdata_price)
+                    .map_err(|_| anyhow::anyhow!("private call exceeds its resource budget"))?;
+                verified
+                    .authorize_from_storage(ctx.eip1559_basefee, &mut state, &mut preimages)
+                    .map_err(|_| anyhow::anyhow!("private payment authorization failed"))?;
+                let tx = zksync_os_types::PrivatePayment::from_verified(&verified)
+                    .map_err(anyhow::Error::msg)?;
+                let sender = tx.claimed_sender();
+                Ok(L2Transaction::new_unchecked(
+                    L2Envelope::PrivatePayment(tx),
+                    sender,
+                ))
+            });
+            work.await
+                .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?
+                .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?
+        } else {
+            let transaction = L2Envelope::decode_2718(&mut tx_bytes.as_ref())
+                .map_err(|_| EthSendRawTransactionError::FailedToDecodeSignedTransaction)?;
+            transaction
+                .try_into_recovered()
+                .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?
+        };
         let hash = *l2_tx.hash();
         if self.config.l2_signer_blacklist.contains(&l2_tx.signer()) {
             return Err(EthSendRawTransactionError::BlacklistedSigner);
@@ -296,6 +387,10 @@ pub enum EthSendRawTransactionError {
     /// When the node is not accepting new transactions
     #[error("{}", .0.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("; "))]
     NotAcceptingTransactions(Vec<NotAcceptingReason>),
+    #[error("ordinary fixture block capacity exhausted or reserved by pending transactions")]
+    PrivateFixtureCapacity,
+    #[error("private signature verification is busy")]
+    PrivateVerificationBusy,
     /// Errors related to the transaction pool
     #[error(transparent)]
     PoolError(#[from] PoolError),
@@ -325,7 +420,9 @@ impl From<&EthSendRawTransactionError> for TxRejectionReason {
         match err {
             EthSendRawTransactionError::FailedToDecodeSignedTransaction => Self::DecodeFailed,
             EthSendRawTransactionError::InvalidTransactionSignature => Self::InvalidSignature,
-            EthSendRawTransactionError::NotAcceptingTransactions(_) => Self::NotAccepting,
+            EthSendRawTransactionError::NotAcceptingTransactions(_)
+            | EthSendRawTransactionError::PrivateVerificationBusy
+            | EthSendRawTransactionError::PrivateFixtureCapacity => Self::NotAccepting,
             EthSendRawTransactionError::BlacklistedSigner => Self::BlacklistedSigner,
             EthSendRawTransactionError::GasRateLimited { .. } => Self::GasRateLimited,
             EthSendRawTransactionError::ForwardError(err) => match err {

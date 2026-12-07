@@ -173,14 +173,21 @@ pub fn in_memory(
     // affected.
     let pool = ::metrics::with_local_recorder(&ViseRecorder, move || {
         let chain_spec = zk_provider_factory.chain_spec();
-        let eth_validator =
-            EthTransactionValidatorBuilder::new(zk_provider_factory, EthEvmConfig::new(chain_spec))
-                .no_prague()
-                .with_max_tx_input_bytes(validator_config.max_input_bytes)
-                // set tx_fee_cap to 0, effectively disabling the tx fee checks in the reth mempool
-                // this is necessary to process transactions with more than 1e18 tx fee
-                .set_tx_fee_cap(0)
-                .build(blob_store);
+        let local_chain = chain_spec.chain().id() == 31337;
+        let builder =
+            EthTransactionValidatorBuilder::new(zk_provider_factory, EthEvmConfig::new(chain_spec));
+        let builder = if local_chain {
+            builder.with_custom_tx_type(6)
+        } else {
+            builder
+        };
+        let eth_validator = builder
+            .no_prague()
+            .with_max_tx_input_bytes(validator_config.max_input_bytes)
+            // set tx_fee_cap to 0, effectively disabling the tx fee checks in the reth mempool
+            // this is necessary to process transactions with more than 1e18 tx fee
+            .set_tx_fee_cap(0)
+            .build(blob_store);
         RethPool::new(
             ZkTransactionValidator::new(eth_validator),
             CoinbaseTipOrdering::default(),
