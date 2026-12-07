@@ -573,3 +573,12 @@ package identities, features and other dependency edges agree with the previous
 graph. The existing `libz-sys` scope validator passes the new graph. The lock and
 advisory dispositions are unchanged. The guarded Linux scanners still need to
 pass on the resulting head.
+
+## Deferred interop deadline review — 2026-12-07
+
+The batcher arms a Tokio timer after it observes canonical blocks and reaches
+the replay frontier. It selects the deadline using the existing transaction
+classifier, timestamp conversion and monotonic clock. This change touches the
+batch scheduler and its configuration help. The existing Linux dependency graph,
+build inputs and callers covered by the libz-sys and crypto-bigint dispositions
+still apply.
