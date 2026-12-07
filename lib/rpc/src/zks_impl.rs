@@ -3,7 +3,7 @@ use crate::interop_commitment_tree::{InteropCommitmentTreeError, InteropCommitme
 use crate::log_proof_utils::{assemble_log_proof, build_message_root_proof_extension};
 use crate::result::ToRpcResult;
 use crate::{EthCallHandler, ReadRpcStorage};
-use alloy::primitives::{Address, B256, BlockNumber, TxHash, U64, U256, keccak256};
+use alloy::primitives::{Address, B256, BlockNumber, TxHash, U64, U256, b256, keccak256};
 use alloy::providers::DynProvider;
 use alloy::rpc::types::Index;
 use anyhow::Context;
@@ -24,8 +24,36 @@ use zksync_os_rpc_api::{
     },
     zks::ZksApiServer,
 };
-use zksync_os_storage_api::{PersistedBatch, RepositoryError, StateError, read_multichain_root};
+use zksync_os_storage_api::{
+    PersistedBatch, RepositoryError, StateError, read_commitment_tree_root, read_multichain_root,
+};
 use zksync_os_types::{L2_TO_L1_TREE_SIZE, ProtocolSemanticVersion};
+
+const EIGHT_LEAF_BATCH_ROOT_VERSION: ProtocolSemanticVersion =
+    ProtocolSemanticVersion::new(0, 33, 0);
+
+fn checked_log_root_siblings(
+    batch_number: u64,
+    local_root: B256,
+    multichain_root: B256,
+    imt_roots: Option<(B256, B256)>,
+    committed_root: B256,
+) -> anyhow::Result<Vec<B256>> {
+    let mut siblings = vec![multichain_root];
+    if let Some((begin, end)) = imt_roots {
+        // Leaf 0 is the logs tree. Leaves 2 and 3 bind the IMT, and leaves 4..7 are zero.
+        const RESERVED_SUBTREE: B256 =
+            b256!("0xb4c11951957c6f8f642c4af61cd6b24640fec6dc7fc607ee8206a99e92410d30");
+        siblings.push(keccak256([begin.0, end.0].concat()));
+        siblings.push(RESERVED_SUBTREE);
+    }
+    let reconstructed = calculate_root(&siblings, 0, local_root);
+    anyhow::ensure!(
+        reconstructed == committed_root,
+        "reconstructed L2->L1 logs root {reconstructed} does not match committed root {committed_root} for batch {batch_number}"
+    );
+    Ok(siblings)
+}
 
 pub struct ZksNamespace<RpcStorage> {
     bridgehub_address: Address,
@@ -107,10 +135,13 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
                 }
             }
         }
-        let l1_log_index = batch_index
-            .expect("transaction not found in the batch that was supposed to contain it");
+        let l1_log_index = batch_index.with_context(|| {
+            format!(
+                "transaction {tx_hash} from block {block_number} missing in batch {batch_number}"
+            )
+        })?;
 
-        let (local_root, proof) =
+        let (local_root, mut log_leaf_proof) =
             MiniMerkleTree::new(merkle_tree_leaves.into_iter(), Some(L2_TO_L1_TREE_SIZE))
                 .merkle_root_and_path(l1_log_index);
 
@@ -120,17 +151,33 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
             .replay_storage()
             .get_replay_record(*batch.block_range.end())
             .ok_or(ZksError::BlockNotAvailable(*batch.block_range.end()))?;
+        let imt_roots =
+            if last_block_replay_record.protocol_version >= EIGHT_LEAF_BATCH_ROOT_VERSION {
+                // Historical views are post-block. The guest's begin root precedes the first block.
+                let parent = batch
+                    .first_block_number()
+                    .checked_sub(1)
+                    .context("a withdrawal log cannot belong to the genesis batch")?;
+                Some((
+                    read_commitment_tree_root(self.storage.state_view_at(parent)?),
+                    read_commitment_tree_root(state.clone()),
+                ))
+            } else {
+                None
+            };
         let multichain_root = if last_block_replay_record.protocol_version.is_post_v31() {
             read_multichain_root(state)
         } else {
             B256::new([0u8; 32])
         };
-        let root = keccak256([local_root.0, multichain_root.0].concat());
-
-        let log_leaf_proof = proof
-            .into_iter()
-            .chain(std::iter::once(multichain_root))
-            .collect::<Vec<_>>();
+        let root = batch.batch_info.l2_to_l1_logs_root_hash;
+        log_leaf_proof.extend(checked_log_root_siblings(
+            batch_number,
+            local_root,
+            multichain_root,
+            imt_roots,
+            root,
+        )?);
 
         let (proof_extension, settlement_layer_block_number) = match proof_target {
             // Other chains do not store this source batch root. They import the shared root
@@ -507,4 +554,29 @@ pub enum ZksError {
     GenesisSource(anyhow::Error),
     #[error(transparent)]
     State(#[from] StateError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn withdrawal_siblings_match_legacy_and_eight_leaf_commitments() {
+        let logs = B256::repeat_byte(1);
+        let multichain = B256::repeat_byte(2);
+        let begin = B256::repeat_byte(3);
+        let end = B256::repeat_byte(4);
+        let legacy = b256!("346d8c96a2454213fcc0daff3c96ad0398148181b9fa6488f7ae2c0af5b20aa0");
+        let v33 = b256!("addf6c3d9d86cf0b62c36e793acf953ac2281d5e2e3abbfc611c4bbbea44de8f");
+        assert_eq!(
+            checked_log_root_siblings(1, logs, multichain, None, legacy).unwrap(),
+            [multichain]
+        );
+        let siblings =
+            checked_log_root_siblings(1, logs, multichain, Some((begin, end)), v33).unwrap();
+        assert_eq!(siblings.len(), 3);
+        assert_eq!(calculate_root(&siblings, 0, logs), v33);
+        assert!(checked_log_root_siblings(1, logs, multichain, None, v33).is_err());
+        assert!(checked_log_root_siblings(1, logs, multichain, Some((end, begin)), v33).is_err());
+    }
 }
