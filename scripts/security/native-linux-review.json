@@ -5,7 +5,7 @@
   "target": "x86_64-unknown-linux-gnu",
   "rustc_commit": "771916f9028e7fe56d2685f2c4f698de5d7d6a45",
   "lock_sha256": "c0cb24b8fd8120c8d86d30f39ea0d4ee872bb811ea37821bb59bc875a13c5ea9",
-  "source_sha256": "4ae19d6cb189b3cdece574f814d58ef01069f53263f1c70e70d2e19c877b8ac0",
+  "source_sha256": "4f5660877fcc4b1d0cedd9df9bb20a60519eb1bf066bdf45d592e3edfcbb0bd1",
   "graph_sha256": "bce2df05832ae89bf003ecde9d208751c84735c36fa723466de0ca3e1b476451",
   "packages": {
     "cc": {
