@@ -37,6 +37,10 @@ OVERRIDE_ZKSYNC_OS_PATH="$PWD/zksync_os" ZKSYNC_USE_CUDA_STUBS=1 ZKSYNC_RISC_V_R
   cargo test --locked --release -p precompiles --features dev-shrincs-claim dev_shrincs_claim_direct_calls
 ```
 
+The two positive fixtures use Pali development signatures over EIP-8141 frame
+signing hashes. The hook receives the resolved digest. The test invokes it with
+ordinary signed transactions.
+
 The same 16-call corpus passed in forward execution and native prover-input
 execution. Two valid claims succeeded with empty output and 14 invalid ones
 failed. The RISC-V run matched the forward batch storage-diff hash. The test
