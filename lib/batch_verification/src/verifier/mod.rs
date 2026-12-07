@@ -537,6 +537,7 @@ mod tests {
         let state = MemoryStateHistory::from_genesis_state(&genesis);
         let dir = tempfile::tempdir().unwrap();
         let tree = genesis_tree(&genesis, dir.path());
+        let mut previous = genesis_stored_batch_info(&genesis, &tree);
         let block = empty_tree_block(&tree, protocol.clone());
         let run = zksync_os_native_pig::generate_syscoin_poda_batch_run(
             &[NativeBatchBlock {
@@ -560,7 +561,14 @@ mod tests {
             .flat_map(|chunk| Blake2s256::digest(chunk).to_vec())
             .collect();
         let (pending, publication) = run
-            .build_syscoin_poda_batch_info(BATCH_NUMBER, &protocol, CHAIN_ID, SL_CHAIN_ID)
+            .seal_syscoin_poda_batch(
+                &previous,
+                BATCH_NUMBER,
+                1..=1,
+                &protocol,
+                CHAIN_ID,
+                SL_CHAIN_ID,
+            )
             .unwrap();
         assert_eq!(
             (pending.first_block_number, pending.last_block_number),
@@ -572,6 +580,31 @@ mod tests {
         assert!(
             run.build_syscoin_poda_batch_info(BATCH_NUMBER, &protocol, CHAIN_ID, SL_CHAIN_ID + 1)
                 .is_err()
+        );
+        for (number, blocks) in [(BATCH_NUMBER + 1, 1..=1), (BATCH_NUMBER, 2..=2)] {
+            assert!(
+                run.seal_syscoin_poda_batch(
+                    &previous,
+                    number,
+                    blocks,
+                    &protocol,
+                    CHAIN_ID,
+                    SL_CHAIN_ID
+                )
+                .is_err()
+            );
+        }
+        previous.state_commitment = !previous.state_commitment;
+        assert!(
+            run.seal_syscoin_poda_batch(
+                &previous,
+                BATCH_NUMBER,
+                1..=1,
+                &protocol,
+                CHAIN_ID,
+                SL_CHAIN_ID
+            )
+            .is_err()
         );
         let mut changed_run = run;
         changed_run.batch_public_input_hash = !changed_run.batch_public_input_hash;

@@ -1449,6 +1449,11 @@ pub struct BatcherConfig {
     #[config(default_t = 60 * TimeUnit::Seconds)]
     pub batch_timeout: Duration,
 
+    /// Explicitly rehearse publication of the first new v33 batch. Only the Core DA wallet
+    /// is used. The node stops at the proof-sidecar boundary after observing ChainLock finality.
+    #[config(nest)]
+    pub direct_poda_rehearsal: Option<DirectPodaRehearsalConfig>,
+
     /// Max number of transactions per batch
     #[config(default_t = 10000)]
     pub tx_per_batch_limit: u64,
@@ -1483,6 +1488,31 @@ pub struct ProverInputGeneratorConfig {
     /// is unnecessary.
     #[config(default_t = true)]
     pub enable_input_generation: bool,
+}
+
+/// Core node and pre-funded wallet dedicated to a direct PoDA rehearsal.
+#[derive(Clone, Debug, DescribeConfig, DeserializeConfig, ConfigValidate)]
+pub struct DirectPodaRehearsalConfig {
+    /// Authenticated Syscoin Core RPC endpoint.
+    pub rpc_url: String,
+    /// Core RPC user.
+    #[config(secret)]
+    pub rpc_user: SecretString,
+    /// Core RPC password.
+    #[config(secret)]
+    pub rpc_password: SecretString,
+    /// Existing funded Core wallet.
+    pub wallet_name: String,
+    /// Expected getblockhash(0) of the Core chain hosting the NEVM settlement.
+    pub core_genesis_hash: alloy::primitives::B256,
+    /// Expected NEVM settlement chain ID.
+    pub settlement_chain_id: u64,
+    /// Maximum time to wait for every chunk in the batch to reach ChainLock finality.
+    #[config(default_t = 30 * TimeUnit::Minutes)]
+    pub finality_timeout: Duration,
+    /// Interval between observations of canonical Core metadata.
+    #[config(default_t = 5 * TimeUnit::Seconds)]
+    pub poll_interval: Duration,
 }
 
 /// Only used on the Main Node.

@@ -4,6 +4,7 @@ use crate::config::BatcherConfig;
 use crate::prover_block::ProverBlock;
 use alloy::consensus::BlobTransactionSidecar;
 use alloy::primitives::Address;
+use anyhow::Context as _;
 use async_trait::async_trait;
 use std::pin::Pin;
 use tokio::sync::mpsc;
@@ -24,6 +25,7 @@ use zksync_os_types::PubdataMode;
 
 pub mod batch_builder;
 mod batch_deadline_policy;
+mod direct_poda;
 mod seal_criteria;
 pub mod util;
 
@@ -330,6 +332,37 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
             .pubdata_mode
             .adapt_for_protocol_version(protocol_version);
 
+        if protocol_version.is_direct_poda_v33() {
+            let rehearsal = self.batcher_config.direct_poda_rehearsal.as_ref().context(
+                "v33 requires a qualified proof-sidecar worker; direct PoDA rehearsal is disabled",
+            )?;
+            anyhow::ensure!(
+                rehearsal.settlement_chain_id == self.sl_chain_id,
+                "unexpected direct NEVM settlement chain"
+            );
+            let chain_id = self.chain_id;
+            let sl_chain_id = self.sl_chain_id;
+            let state = self.read_state.clone();
+            let tree = self.merkle_tree.clone();
+            let previous = prev_batch_info.clone();
+            let (batch, publication) = tokio::task::spawn_blocking(move || {
+                direct_poda::seal(
+                    &blocks,
+                    &previous,
+                    batch_number,
+                    chain_id,
+                    sl_chain_id,
+                    &state,
+                    tree,
+                )
+            })
+            .await??;
+            direct_poda::publish(rehearsal, &batch.operator_da_input, &publication).await?;
+            anyhow::bail!(
+                "direct PoDA for batch {batch_number} is ChainLocked; v33 proof-sidecar settlement is not enabled"
+            );
+        }
+
         /* ---------- seal the batch ---------- */
         let batch_envelope = self
             .seal_batch_blocking(blocks, prev_batch_info.clone(), batch_number, pubdata_mode)
@@ -417,6 +450,11 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
             last_block_number,
             existing_batch.last_block_number(),
             "Block number mismatch in last block of a rebuilt batch"
+        );
+
+        anyhow::ensure!(
+            !blocks[0].record.protocol_version.is_direct_poda_v33(),
+            "cannot resume an already committed v33 batch until the proof-sidecar pipeline is available"
         );
 
         // Rebuild the batch from blocks.
