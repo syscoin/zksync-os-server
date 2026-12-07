@@ -2,10 +2,10 @@
 # End-to-end test runner for the zkSYS gas-tank fee flow.
 #
 # Usage:
-#   ZKSYNC_OS_PATH=/path/to/patched/zksync-os ./run.sh
+#   ZKSYNC_OS_PATH=/path/to/syscoin/zksync-os ./run.sh
 #
-# ZKSYNC_OS_PATH must point at a zksync-os checkout with the Syscoin patch
-# SYSCOIN: applied with scripts/apply-zksync-os-syscoin-v0.4.0-patch.sh. The runner temporarily
+# ZKSYNC_OS_PATH must point at the native Syscoin zksync-os checkout pinned in Cargo.toml.
+# The runner temporarily
 # regenerates the checkout's syscoin_edge_da.rs with the test gas-tank address
 # (0x3333...33) expected by tests/gas_tank.rs, and restores the original file
 # afterwards. The Solidity twin of this suite lives in
@@ -16,7 +16,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ZKSYNC_OS_PATH="${ZKSYNC_OS_PATH:-}"
 if [[ -z "${ZKSYNC_OS_PATH}" ]]; then
-  echo "error: set ZKSYNC_OS_PATH to a zksync-os checkout with the Syscoin patch applied" >&2
+  echo "error: set ZKSYNC_OS_PATH to the Syscoin zksync-os checkout pinned in Cargo.toml" >&2
   exit 1
 fi
 ZKSYNC_OS_PATH="$(cd "${ZKSYNC_OS_PATH}" && pwd)"
@@ -24,7 +24,7 @@ ZKSYNC_OS_PATH="$(cd "${ZKSYNC_OS_PATH}" && pwd)"
 GAS_TANK_SRC="${ZKSYNC_OS_PATH}/basic_bootloader/src/bootloader/transaction_flow/zk/syscoin_gas_tank.rs"
 EDGE_DA_SRC="${ZKSYNC_OS_PATH}/basic_bootloader/src/bootloader/transaction_flow/zk/syscoin_edge_da.rs"
 if [[ ! -f "${GAS_TANK_SRC}" || ! -f "${EDGE_DA_SRC}" ]]; then
-  echo "error: gas-tank patch not present in ${ZKSYNC_OS_PATH}; apply scripts/apply-zksync-os-syscoin-v0.4.0-patch.sh first" >&2
+  echo "error: gas-tank sources not present in ${ZKSYNC_OS_PATH}; use the pinned Syscoin checkout" >&2
   exit 1
 fi
 

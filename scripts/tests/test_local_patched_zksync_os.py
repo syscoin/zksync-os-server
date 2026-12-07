@@ -65,11 +65,6 @@ PUBLISHED_ERA_GENESIS_SHA256 = (
 PUBLISHED_V32_GENESIS_INPUT_SHA256 = (
     "89ef4f0a98230faf8838453dd342e6e85e8ca42c2a524e3a6ba5fcacabf842da"
 )
-OFFICIAL_OS_URL = "https://github.com/matter-labs/zksync-os"
-FINAL_OS_TAG = "v0.4.0"
-OTHER_OS_TAG = "v0.2.10-interface-v0.1.3-2026-02-10"
-FINAL_LOCKED_REV = "3" * 40
-FINAL_PATCHED_REV = "4" * 40
 
 
 def harness_process_is_running(pid: int) -> bool:
@@ -237,11 +232,6 @@ def gateway_checkpoint_state_file(env: dict[str, str]) -> Path:
         os.path.realpath(gateway_dir).encode("utf-8")
     ).hexdigest()
     return gateway_dir.parent / ".gateway-launch-state" / state_key / "state.json"
-
-
-def rust_address_bytes(address: str) -> str:
-    value = address.removeprefix("0x")
-    return ", ".join(f"0x{value[index:index + 2]}" for index in range(0, 40, 2))
 
 
 class ZkstackChainNameTests(unittest.TestCase):
@@ -6418,8 +6408,8 @@ gl_checkpoint_assert_fingerprint_matches
         release = json.loads((REPO_ROOT / "scripts/releases/era-v32/generated-verifier-manifest.json").read_text())
         guest = receipt["guest_provenance"]
         native = receipt["native_os_source"]
-        for key, value in native.items():
-            self.assertEqual(release["native_os_source"][key], value)
+        for key in ("commit", "tree"):
+            self.assertEqual(release["native_os_source"][key], native[key])
         receipt_path = release["native_os_source"]["equivalence_receipt"]
         self.assertEqual(receipt_path, "docs/audits/syscoin-v32-native-os-guest-equivalence-2026-11-18.json")
         self.assertEqual(
@@ -6434,9 +6424,6 @@ gl_checkpoint_assert_fingerprint_matches
         for key in ("app_bin_sha256", "program_commitment"):
             self.assertEqual(release["v2_prover"][key], guest[key])
         self.assertEqual(release["verification_key_hash"], guest["verification_key_hash"])
-        patch = (REPO_ROOT / native["patch_path"]).read_bytes()
-        self.assertEqual(len(patch), native["patch_size"])
-        self.assertEqual(hashlib.sha256(patch).hexdigest(), native["patch_sha256"])
         build_script = (REPO_ROOT / "lib/multivm/build.rs").read_text()
         self.assertEqual(len(receipt["native_consensus_source_sha256"]), 7)
         for path, digest in receipt["native_consensus_source_sha256"].items():
@@ -6537,11 +6524,8 @@ gl_checkpoint_assert_fingerprint_matches
             encoding="utf-8"
         )
         self.assertIn('source "${SCRIPT_DIR}/../_patched-zksync-os-workspace.sh"', launcher)
-        self.assertNotIn("extract_zksync_os_tag()", launcher)
-        self.assertIn("extract_zksync_os_tag()", helper)
-        self.assertIn("prepare_run_workspace()", helper)
-        self.assertIn("ZKSYNC_OS_ALIAS=zk_os_forward_system", launcher)
-        self.assertIn("apply-zksync-os-syscoin-v0.4.0-patch.sh", launcher)
+        self.assertIn('RUN_PATH="${ZKSYNC_OS_SERVER_PATH}"', launcher)
+        self.assertNotIn('prepare_zksync_os_checkout', launcher)
         self.assertNotIn("ZKSYNC_OS_V8_DEV_PATH", launcher)
         self.assertNotIn("V7_ZKSYNC_OS", launcher)
         self.assertNotIn("V8_ZKSYNC_OS", launcher)
@@ -6631,11 +6615,11 @@ gl_checkpoint_assert_fingerprint_matches
         self.assertIn('"  snark_job_timeout: 2h"', generator)
         self.assertIn("  snark_job_timeout: 2h", local_config)
 
-    def test_generic_cargo_wrapper_uses_official_source_and_static_app_inputs(self) -> None:
+    def test_generic_cargo_wrapper_uses_locked_source_and_static_app_inputs(self) -> None:
         wrapper = (
             REPO_ROOT / "scripts" / "cargo-with-patched-zksync-os.sh"
         ).read_text(encoding="utf-8")
-        self.assertIn("https://github.com/matter-labs/zksync-os.git", wrapper)
+        self.assertNotIn("ZKSYNC_OS_GIT_URL", wrapper)
         self.assertNotIn("https://github.com/syscoin/zksync-os", wrapper)
         self.assertIn(PUBLISHED_PATCH_TARGET, wrapper)
         self.assertIn(PUBLISHED_GAS_TANK, wrapper)
@@ -6644,58 +6628,6 @@ gl_checkpoint_assert_fingerprint_matches
         self.assertIn("differs from the published zksync-os app value", wrapper)
         self.assertIn("${CARGO_TARGET_DIR}/syscoin-zksync-os-server-build", wrapper)
         self.assertNotIn("${TMPDIR:-/tmp}/syscoin-zksync-os-server-build", wrapper)
-
-    def test_os_applicator_does_not_regenerate_consensus_constants(self) -> None:
-        applicator = (
-            REPO_ROOT / "scripts" / "apply-zksync-os-syscoin-v0.4.0-patch.sh"
-        ).read_text(encoding="utf-8")
-        self.assertIn("apply --reverse --check --recount", applicator)
-        self.assertIn("--unidiff-zero", applicator)
-        self.assertNotIn("EXPECTED_BASE_TAG", applicator)
-        for expected in (
-            'EXPECTED_BASE_COMMIT="69bc430549e88f9264066d14f2001707572c5d33"',
-            'EXPECTED_BASE_TREE="233b36e77843e460ee9da3e344ee227fa8cce04a"',
-            'EXPECTED_PATCHED_TREE="517840e73c263575889ff5b73a7eec79d4a03613"',
-            'EXPECTED_PATCH_SIZE="333992"',
-            'EXPECTED_PATCH_SHA256="76af99ce8b0e01c854b758b759fb755329751731792314c6b007ba016070ec30"',
-            'EXPECTED_PATCH_PATH_COUNT="81"',
-            'EXPECTED_PATCH_PATHS_SHA256="bec1fa3e1f0b5f36bec402aff6f689cc726e900eaa8739bd3b900883b69505ae"',
-        ):
-            self.assertIn(expected, applicator)
-        workspace_helper = (
-            REPO_ROOT / "scripts" / "_patched-zksync-os-workspace.sh"
-        ).read_text(encoding="utf-8")
-        self.assertIn(
-            'SYSCOIN_EXPECTED_ZKSYNC_OS_PATCHED_TREE="517840e73c263575889ff5b73a7eec79d4a03613"',
-            workspace_helper,
-        )
-        self.assertIn('require_text "${tagged_path}" "SYSCOIN:"', applicator)
-        self.assertIn('*.rs | *.toml | *.sh)', applicator)
-
-        patch = (
-            REPO_ROOT
-            / "scripts"
-            / "patches"
-            / "zksync-os-syscoin-v0.4.0.patch"
-        ).read_text(encoding="utf-8")
-        edge_diff = patch.split(
-            "diff --git a/basic_bootloader/src/bootloader/transaction_flow/zk/syscoin_edge_da.rs ",
-            1,
-        )[1].split("\ndiff --git ", 1)[0]
-        edge_source = "\n".join(
-            line[1:]
-            for line in edge_diff.splitlines()
-            if line.startswith("+") and not line.startswith("+++")
-        ) + "\n"
-        self.assertEqual(
-            hashlib.sha256(edge_source.encode()).hexdigest(),
-            PUBLISHED_EDGE_SOURCE_SHA256,
-        )
-        self.assertNotIn("canonical_upgrade_tx_hash", patch)
-        self.assertNotIn("canonical upgrade tx hash", patch)
-        self.assertNotIn("blob_data_id_advice", patch)
-        self.assertNotIn("callable_oracles/src/blob_data_id", patch)
-        self.assertIn("host advice is neither", patch)
 
     def test_historical_keygen_workflow_attests_its_pinned_source_inputs(self) -> None:
         workflow = (
@@ -6854,22 +6786,6 @@ gl_checkpoint_assert_fingerprint_matches
         for path in paths_with_gas_tank:
             with self.subTest(path=path, constant="gas tank"):
                 self.assertIn(PUBLISHED_GAS_TANK, path.read_text(encoding="utf-8"))
-
-        patch = (
-            REPO_ROOT
-            / "scripts"
-            / "patches"
-            / "zksync-os-syscoin-v0.4.0.patch"
-        ).read_text(encoding="utf-8")
-        patch_postimage = "\n".join(
-            line[1:] if line.startswith("+") and not line.startswith("+++") else line
-            for line in patch.splitlines()
-        )
-        normalized_patch = " ".join(patch_postimage.split())
-        self.assertIn(rust_address_bytes(PUBLISHED_PATCH_TARGET), normalized_patch)
-        self.assertNotIn("64ef2f0c4168eb76fe95993f2a7c7b35dcf3fe19", normalized_patch)
-        self.assertIn(rust_address_bytes(PUBLISHED_EDGE_RELAY), normalized_patch)
-        self.assertIn(rust_address_bytes(PUBLISHED_GAS_TANK), normalized_patch)
 
         types = (REPO_ROOT / "lib" / "types" / "src" / "lib.rs").read_text(
             encoding="utf-8"
@@ -7666,7 +7582,7 @@ assert_exact_runtime "test tank" 0x1234 0xaaaa 0xhash
         self.assertIn(PUBLISHED_EDGE_SOURCE_SHA256, build_rs)
         self.assertIn(PUBLISHED_GAS_TANK_SOURCE_SHA256, build_rs)
         self.assertIn("syscoin_gas_tank.rs", build_rs)
-        self.assertIn("scripts/cargo-with-patched-zksync-os.sh", build_rs)
+        self.assertIn("unexpected native OS revision", build_rs)
 
 
 class EraAttestationStaticTests(unittest.TestCase):
@@ -11182,228 +11098,22 @@ printf '%s|%s\n' "$SYSCOIN_GAS_TANK_ADDRESS" "${SYSCOIN_REQUIRE_GAS_TANK:-unset}
             self.assertEqual(list(temp_path.iterdir()), [])
 
 
-class PatchedWorkspaceRewriteTests(unittest.TestCase):
-    @staticmethod
-    def fixture_cargo_toml(*, canonical_tag: str = FINAL_OS_TAG) -> str:
-        return f'''\
-[workspace]
-members = []
+class PinnedNativeSourceTests(unittest.TestCase):
+    def test_native_dependencies_use_reviewed_git_revision(self):
+        import tomllib
+        receipt = json.loads((REPO_ROOT / "docs/audits/syscoin-v32-native-os-guest-equivalence-2026-11-18.json").read_text())
+        revision = receipt["native_os_source"]["commit"]
+        url = "https://github.com/syscoin/zksync-os"
+        manifest = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text())
+        aliases = {"zk_os_forward_system", "zk_ee", "zk_os_basic_system", "zk_os_api", "zk_os_evm_interpreter"}
+        deps = manifest["workspace"]["dependencies"]
+        for alias in aliases:
+            self.assertEqual((deps[alias]["git"], deps[alias]["rev"]), (url, revision))
+        lock = tomllib.loads((REPO_ROOT / "Cargo.lock").read_text())
+        packages = [p for p in lock["package"] if p.get("source", "").split("?")[0].endswith("/zksync-os")]
+        self.assertEqual({p["source"] for p in packages}, {f"git+{url}?rev={revision}#{revision}"})
+        self.assertIn("sha2 0.10.9", next(p for p in packages if p["name"] == "basic_system")["dependencies"])
 
-[workspace.dependencies]
-zk_os_forward_system = {{ package = "forward_system", git = "{OFFICIAL_OS_URL}.git", tag = "{canonical_tag}", features = [
-    "production",
-    "no_print",
-], default-features = false }}
-zk_ee = {{ git = "{OFFICIAL_OS_URL}.git", tag = "{FINAL_OS_TAG}" }}
-zk_os_basic_system = {{ package = "basic_system", git = "{OFFICIAL_OS_URL}.git", tag = "{FINAL_OS_TAG}" }}
-zk_os_api = {{ package = "zksync_os_api", git = "{OFFICIAL_OS_URL}.git", tag = "{FINAL_OS_TAG}" }}
-zk_os_evm_interpreter = {{ package = "evm_interpreter", git = "{OFFICIAL_OS_URL}.git", tag = "{FINAL_OS_TAG}" }}
-'''
-
-    @staticmethod
-    def fixture_cargo_lock(*, locked_rev: str = FINAL_LOCKED_REV) -> str:
-        return f'''\
-version = 3
-
-[[package]]
-name = "basic_system"
-version = "0.1.0"
-source = "git+{OFFICIAL_OS_URL}.git?tag={FINAL_OS_TAG}#{locked_rev}"
-dependencies = [
- "canonical-helper 0.1.0 (git+{OFFICIAL_OS_URL}.git?tag={FINAL_OS_TAG})",
- "serde",
- "storage_models",
-]
-
-[[package]]
-name = "callable_oracles"
-version = "0.1.0"
-source = "git+{OFFICIAL_OS_URL}.git?tag={FINAL_OS_TAG}#{locked_rev}"
-dependencies = [
- "basic_system",
- "c-kzg",
-]
-
-[[package]]
-name = "c-kzg"
-version = "2.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-
-[[package]]
-name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-'''
-
-    def run_rewrite(
-        self,
-        temp_path: Path,
-        *,
-        cargo_toml: str | None = None,
-        cargo_lock: str | None = None,
-        git_url: str = f"{OFFICIAL_OS_URL}.git",
-        copied_marker_mtime_ns: int | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        source = temp_path / "source"
-        source.mkdir()
-        (source / "Cargo.toml").write_text(
-            cargo_toml or self.fixture_cargo_toml(), encoding="utf-8"
-        )
-        (source / "Cargo.lock").write_text(
-            cargo_lock or self.fixture_cargo_lock(), encoding="utf-8"
-        )
-        copied_marker = source / "copied-marker"
-        copied_marker.write_text("yes\n", encoding="utf-8")
-        if copied_marker_mtime_ns is not None:
-            os.utime(
-                copied_marker,
-                ns=(copied_marker_mtime_ns, copied_marker_mtime_ns),
-            )
-        patched_path = temp_path / "patched-final-os"
-        patched_path.mkdir()
-
-        env = os.environ.copy()
-        env.update(
-            {
-                "HELPER": str(
-                    REPO_ROOT / "scripts" / "_patched-zksync-os-workspace.sh"
-                ),
-                "SERVER": str(source),
-                "RUN": str(temp_path / "run"),
-                "PATCHED_PATH": str(patched_path),
-                "SOURCE_URL": git_url,
-            }
-        )
-        command = f'''\
-set -euo pipefail
-gl_die() {{ printf 'error: %s\\n' "$*" >&2; exit 1; }}
-export ZKSYNC_OS_SERVER_PATH="$SERVER"
-source "$HELPER"
-prepare_run_workspace \\
-  "$RUN" "$PATCHED_PATH" "{FINAL_OS_TAG}" "$SOURCE_URL" \\
-  "{FINAL_LOCKED_REV}" "{FINAL_PATCHED_REV}"
-'''
-        return subprocess.run(
-            ["bash", "-c", command],
-            check=False,
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-
-    def test_rewrites_only_canonical_final_source(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            temp_path = Path(temp)
-            result = self.run_rewrite(temp_path)
-            self.assertEqual(result.returncode, 0, result.stderr)
-
-            run = temp_path / "run"
-            rewritten_toml = (run / "Cargo.toml").read_text(encoding="utf-8")
-            rewritten_lock = (run / "Cargo.lock").read_text(encoding="utf-8")
-            local_uri = (temp_path / "patched-final-os").resolve().as_uri()
-
-            self.assertEqual(rewritten_toml.count(f'git = "{local_uri}"'), 5)
-            self.assertEqual(
-                rewritten_lock.count(
-                    f"git+{local_uri}?tag={FINAL_OS_TAG}#{FINAL_PATCHED_REV}"
-                ),
-                2,
-            )
-            self.assertIn(
-                f"git+{local_uri}?tag={FINAL_OS_TAG})", rewritten_lock
-            )
-            self.assertIn(' "sha2 0.10.9",\n "storage_models",', rewritten_lock)
-            callable_block = rewritten_lock.split(
-                'name = "callable_oracles"', 1
-            )[1].split("[[package]]", 1)[0]
-            self.assertIn(' "c-kzg",', callable_block)
-            self.assertIn('name = "c-kzg"\nversion = "2.1.8"', rewritten_lock)
-            self.assertNotIn(
-                f"git+{OFFICIAL_OS_URL}.git?tag={FINAL_OS_TAG}#{FINAL_LOCKED_REV}",
-                rewritten_lock,
-            )
-            self.assertEqual((run / "copied-marker").read_text(), "yes\n")
-
-    def test_recreated_workspace_does_not_preserve_stale_source_mtime(self) -> None:
-        # Cargo's freshness logic can otherwise reuse build-script output that
-        # names deleted generated files when the source snapshot looks older
-        # than a cached artifact. The production helper must perform a content
-        # copy with a fresh destination mtime, not metadata-preserving copy2.
-        stale_mtime_ns = 946_684_800_000_000_000  # 2000-01-01T00:00:00Z
-        with tempfile.TemporaryDirectory() as temp:
-            temp_path = Path(temp)
-            result = self.run_rewrite(
-                temp_path,
-                copied_marker_mtime_ns=stale_mtime_ns,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-
-            source_marker = temp_path / "source" / "copied-marker"
-            recreated_marker = temp_path / "run" / "copied-marker"
-            self.assertEqual(source_marker.stat().st_mtime_ns, stale_mtime_ns)
-            self.assertNotEqual(recreated_marker.stat().st_mtime_ns, stale_mtime_ns)
-            self.assertGreater(recreated_marker.stat().st_mtime_ns, stale_mtime_ns)
-
-    def test_rejects_nonofficial_source(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            result = self.run_rewrite(
-                Path(temp), git_url="https://github.com/syscoin/zksync-os"
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("not official matter-labs/zksync-os", result.stderr)
-
-    def test_rejects_canonical_alias_tag_drift(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            result = self.run_rewrite(
-                Path(temp),
-                cargo_toml=self.fixture_cargo_toml(canonical_tag="v0.4.0-rc.2"),
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("noncanonical zksync-os dependency remains", result.stderr)
-
-    def test_rejects_locked_revision_drift(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            result = self.run_rewrite(
-                Path(temp), cargo_lock=self.fixture_cargo_lock(locked_rev="6" * 40)
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("does not match canonical locked revision", result.stderr)
-
-    def test_rejects_noncanonical_direct_dependency(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            cargo_toml = self.fixture_cargo_toml() + f'''\
-zk_os_forward_system_old = {{ package = "forward_system", git = "{OFFICIAL_OS_URL}", tag = "{OTHER_OS_TAG}" }}
-'''
-            result = self.run_rewrite(Path(temp), cargo_toml=cargo_toml)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("noncanonical zksync-os dependency remains", result.stderr)
-
-    def test_rejects_noncanonical_lock_source(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            cargo_lock = self.fixture_cargo_lock() + f'''\
-[[package]]
-name = "old-os"
-version = "0.1.0"
-source = "git+{OFFICIAL_OS_URL}?tag={OTHER_OS_TAG}#{'5' * 40}"
-'''
-            result = self.run_rewrite(Path(temp), cargo_lock=cargo_lock)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("noncanonical zksync-os tag remains", result.stderr)
-
-    def test_rejects_missing_patched_lock_dependency_package(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            cargo_lock = self.fixture_cargo_lock().replace(
-                '''\
-[[package]]
-name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-''',
-                "",
-            )
-            result = self.run_rewrite(Path(temp), cargo_lock=cargo_lock)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("required sha2 0.10.9 package", result.stderr)
 
 if __name__ == "__main__":
     unittest.main()

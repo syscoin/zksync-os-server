@@ -169,17 +169,6 @@ cargo() {
 }
 ''')
             (server / "scripts/_patched-zksync-os-workspace.sh").write_text(r'''
-extract_zksync_os_tag() { printf 'v0.4.0\n'; }
-extract_zksync_os_git_url() { printf 'https://github.com/matter-labs/zksync-os.git\n'; }
-require_official_zksync_os_source() { :; }
-extract_locked_rev() { printf '1111111111111111111111111111111111111111\n'; }
-prepare_zksync_os_checkout() { printf '%s/fake-os\n' "$ZKSYNC_OS_SERVER_PATH"; }
-prepare_run_workspace() {
-  mkdir -p "$1"
-  cp "$ZKSYNC_OS_SERVER_PATH/Cargo.toml" "$1/Cargo.toml"
-  cp "$ZKSYNC_OS_SERVER_PATH/Cargo.lock" "$1/Cargo.lock"
-}
-clear_multivm_build_script_cache() { :; }
 run_cargo_with_stable_workspace_graph() { cargo "$@"; }
 ''')
             sources = {

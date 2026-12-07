@@ -11,10 +11,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Unit tests**: `scripts/cargo-with-patched-zksync-os.sh dev-test -- nextest run --locked --workspace --exclude zksync_os_integration_tests`
 - **Integration tests**: `scripts/cargo-with-patched-zksync-os.sh dev-integration -- nextest run --locked -p zksync_os_integration_tests --profile no-pig` (no live anvil needed — each test manages its own L1/node; `--profile no-pig` disables Prover Input Generation for faster runs)
 
-The wrapper checks out the official Matter Labs zksync-os revision pinned by this
-workspace, applies the checked-in Syscoin patch locally, and builds a disposable
-rewritten server workspace. Do not use plain Cargo for commands that compile
-`multivm`; its build script deliberately rejects the unpatched upstream source.
+The workspace pins the reviewed Syscoin zksync-os commit in Cargo.toml and
+Cargo.lock. The wrapper checks the published consensus settings and locks the
+build graph. The multivm build checks the resolved execution source.
 
 ### Local Development Setup
 
