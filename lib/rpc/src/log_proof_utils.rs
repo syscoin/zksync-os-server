@@ -437,6 +437,61 @@ mod tests {
     }
 
     #[test]
+    fn atomic_imt_wires_match_v33_settlement_verifier() {
+        use zksync_os_batch_types::chain_batch_root::{
+            IMT_BEGIN_ROOT_LEAF_INDEX, IMT_END_ROOT_LEAF_INDEX, chain_batch_root_leaf_siblings,
+        };
+        let root = b256!("955841b1fd4f87c3a6d828596931ba8a1fdb1fcf605a214d02f8d14ccd2527b2");
+        let other = keccak256(b"the other IMT snapshot");
+        // Era v0.33.2 AtomicInteropProofRealVerificationTest._buildRealSettlementProofMasked:
+        // one earlier batch, source 271, batch 100, SL 1 at block 555, deadline 1000.
+        // These complete wire digests were accepted by verifyInclusion and verifyTimeoutAbsence.
+        for (position, begin, end, timestamp, digest) in [
+            (
+                IMT_END_ROOT_LEAF_INDEX,
+                other,
+                root,
+                999,
+                b256!("5db391d0b7dbec91d7736abd69677ccb4c12b6dae4f20f566c075d7e5ec3f52a"),
+            ),
+            (
+                IMT_BEGIN_ROOT_LEAF_INDEX,
+                root,
+                other,
+                1001,
+                b256!("1f95060a5831aae3e0be470c585ffc06c7b4e1fd8d1177d6936ace53b4611a81"),
+            ),
+        ] {
+            let siblings =
+                chain_batch_root_leaf_siblings(position, B256::ZERO, B256::ZERO, begin, end);
+            let mut words = vec![
+                B256::from(U256::from(timestamp).to_be_bytes()),
+                B256::with_last_byte(1),
+                keccak256(b"earlier direct batch"),
+            ];
+            words.extend(chain_proof_vector(
+                555,
+                ChainAggProof {
+                    chain_id_leaf_proof: vec![],
+                    chain_id_leaf_proof_mask: U256::ZERO,
+                },
+                1,
+            ));
+            let proof = assemble_log_proof(
+                siblings.to_vec(),
+                Some(MessageRootProofExtension {
+                    batch_proof_len: 1,
+                    words,
+                }),
+            );
+            assert_eq!(
+                keccak256(proof.iter().flat_map(|word| word.0).collect::<Vec<_>>()),
+                digest
+            );
+        }
+    }
+
+    #[test]
     fn test_calculate_batch_tree_proof() {
         const ZERO: B256 =
             b256!("0x46700b4d40ac5c35af2c22dda2787a91eb567b06c924a8fb8ae9a05b20c08c21");

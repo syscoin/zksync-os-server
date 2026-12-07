@@ -3,14 +3,14 @@
 //! The authoritative leaf preimages live in the fixed-address `L2InteropCommitmentTree` system
 //! contract; the server does not maintain a separate historical copy of the tree. This reader
 //! reuses the node's local `eth_call` path to execute `leafCount()` and `leafAt(i)` against the
-//! requested block's state. The contract exposes leaves but no Merkle paths, so [`crate::imt`]
-//! reconstructs the internal nodes and paths from those leaves.
+//! requested block. V33 exposes its canonical Merkle path directly. Older contracts only expose
+//! leaves, so historical proofs reconstruct the tree with their original padding.
 
 use crate::eth_call_handler::{EthCallError, EthCallHandler};
 use crate::imt::{ImtLeaf, IndexedMerkleTree};
 use crate::rpc_storage::ReadRpcStorage;
 use alloy::eips::BlockId;
-use alloy::primitives::{B256, Bytes, U256};
+use alloy::primitives::{B256, U256};
 use alloy::rpc::types::TransactionRequest;
 use alloy::sol_types::SolCall;
 use zksync_os_contract_interface::IL2InteropCommitmentTree;
@@ -31,6 +31,8 @@ pub enum InteropCommitmentTreeError {
         #[source]
         source: alloy::sol_types::Error,
     },
+    #[error("commitment tree leaf count exceeds the RPC index range")]
+    IndexOverflow,
     #[error("commitment tree has no sentinel leaf")]
     MissingSentinel,
     #[error(
@@ -57,65 +59,85 @@ impl<RpcStorage> InteropCommitmentTreeReader<RpcStorage> {
 }
 
 impl<RpcStorage: ReadRpcStorage> InteropCommitmentTreeReader<RpcStorage> {
-    fn call(
+    fn call<C: SolCall>(
         &self,
-        method: &'static str,
-        calldata: Bytes,
+        call: C,
         block: BlockId,
-    ) -> Result<Bytes, InteropCommitmentTreeError> {
+    ) -> Result<C::Return, InteropCommitmentTreeError> {
         let request = TransactionRequest::default()
             .to(L2_INTEROP_COMMITMENT_TREE_ADDRESS)
-            .input(calldata.into());
-        self.eth_call_handler
+            .input(call.abi_encode().into());
+        let output = self
+            .eth_call_handler
             .call_impl(request, Some(block), None, None)
-            .map_err(|source| InteropCommitmentTreeError::Call { method, source })
+            .map_err(|source| InteropCommitmentTreeError::Call {
+                method: C::SIGNATURE,
+                source,
+            })?;
+        C::abi_decode_returns(&output).map_err(|source| InteropCommitmentTreeError::Decode {
+            method: C::SIGNATURE,
+            source,
+        })
     }
 
-    /// Rebuilds the tree because the contract exposes historical leaves, but not Merkle paths.
-    pub(crate) fn read(
+    fn leaf_count(&self, block: BlockId) -> Result<u64, InteropCommitmentTreeError> {
+        let count = self.call(IL2InteropCommitmentTree::leafCountCall {}, block)?;
+        if count.is_zero() {
+            return Err(InteropCommitmentTreeError::MissingSentinel);
+        }
+        count
+            .try_into()
+            .map_err(|_| InteropCommitmentTreeError::IndexOverflow)
+    }
+
+    fn leaf_at(&self, index: u64, block: BlockId) -> Result<ImtLeaf, InteropCommitmentTreeError> {
+        let leaf = self.call(
+            IL2InteropCommitmentTree::leafAtCall {
+                index: U256::from(index),
+            },
+            block,
+        )?;
+        Ok(ImtLeaf {
+            value: leaf.value,
+            next_index: leaf.nextIndex,
+            next_value: leaf.nextValue,
+        })
+    }
+
+    pub(crate) fn find_leaf(
+        &self,
+        block: BlockId,
+        predicate: impl Fn(&ImtLeaf) -> bool,
+    ) -> Result<Option<(u64, ImtLeaf)>, InteropCommitmentTreeError> {
+        for index in 0..self.leaf_count(block)? {
+            let leaf = self.leaf_at(index, block)?;
+            if predicate(&leaf) {
+                return Ok(Some((index, leaf)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn merkle_path(
+        &self,
+        index: u64,
+        block: BlockId,
+    ) -> Result<Vec<B256>, InteropCommitmentTreeError> {
+        self.call(
+            IL2InteropCommitmentTree::merklePathCall {
+                index: U256::from(index),
+            },
+            block,
+        )
+    }
+
+    pub(crate) fn read_legacy(
         &self,
         block: BlockId,
     ) -> Result<IndexedMerkleTree, InteropCommitmentTreeError> {
-        let count_bytes = self.call(
-            "leafCount",
-            IL2InteropCommitmentTree::leafCountCall {}
-                .abi_encode()
-                .into(),
-            block,
-        )?;
-        let leaf_count = IL2InteropCommitmentTree::leafCountCall::abi_decode_returns(&count_bytes)
-            .map_err(|source| InteropCommitmentTreeError::Decode {
-                method: "leafCount",
-                source,
-            })?
-            .to::<u64>();
-        if leaf_count == 0 {
-            return Err(InteropCommitmentTreeError::MissingSentinel);
-        }
-
-        let mut leaves = Vec::with_capacity(leaf_count as usize);
-        for index in 0..leaf_count {
-            let leaf_bytes = self.call(
-                "leafAt",
-                IL2InteropCommitmentTree::leafAtCall {
-                    index: U256::from(index),
-                }
-                .abi_encode()
-                .into(),
-                block,
-            )?;
-            let leaf = IL2InteropCommitmentTree::leafAtCall::abi_decode_returns(&leaf_bytes)
-                .map_err(|source| InteropCommitmentTreeError::Decode {
-                    method: "leafAt",
-                    source,
-                })?;
-            leaves.push(ImtLeaf {
-                value: leaf.value,
-                next_index: leaf.nextIndex,
-                next_value: leaf.nextValue,
-            });
-        }
-
+        let leaves = (0..self.leaf_count(block)?)
+            .map(|index| self.leaf_at(index, block))
+            .collect::<Result<_, _>>()?;
         Ok(IndexedMerkleTree::new(leaves))
     }
 }

@@ -1,8 +1,7 @@
-//! Reconstructs atomic-interop Indexed Merkle Tree (IMT) proofs from historical leaf data.
+//! Legacy reconstruction and shared proof verification for the atomic-interop Indexed Merkle Tree (IMT).
 //!
-//! `L2InteropCommitmentTree` exposes its index-ordered leaf preimages, but not historical Merkle
-//! paths. The proof RPC reads those leaves at the requested block and uses this module to replay the
-//! contract's `IndexedMerkleTree` and `FullMerkle` layout.
+//! Pre-v33 proofs use the historical leaf padding and tree layout below. V33 reads the path
+//! from the commitment-tree contract and uses only the leaf hash and path verification here.
 //!
 //! The tree has dynamic height. It begins at height 0 and grows when a leaf is pushed at
 //! `index == 1 << height`, so a proof contains one sibling per current level rather than a fixed 32
@@ -26,6 +25,12 @@ pub(crate) struct ImtLeaf {
     pub(crate) value: U256,
     pub(crate) next_index: U256,
     pub(crate) next_value: U256,
+}
+
+impl ImtLeaf {
+    pub(crate) fn precedes(&self, value: U256) -> bool {
+        self.value < value && (self.next_value.is_zero() || value < self.next_value)
+    }
 }
 
 /// Hashes a leaf using the three-word Solidity ABI layout expected by the contract.
@@ -216,15 +221,6 @@ impl IndexedMerkleTree {
             .position(|l| l.value == value)
             .map(|i| i as u64)
     }
-
-    /// Index of the low-nullifier leaf for `value`: `L.value < value` and
-    /// (`L.nextValue == 0` or `value < L.nextValue`).
-    pub(crate) fn find_low_nullifier_index(&self, value: U256) -> Option<u64> {
-        self.leaves
-            .iter()
-            .position(|l| l.value < value && (l.next_value.is_zero() || value < l.next_value))
-            .map(|i| i as u64)
-    }
 }
 
 /// Walks a leaf-to-root path in the same order as the on-chain verifier.
@@ -314,9 +310,8 @@ mod tests {
         let tree = IndexedMerkleTree::new(vec![leaf(0, 1, 5), leaf(5, 2, 9), leaf(9, 0, 0)]);
         assert_eq!(tree.find_value_index(U256::from(5)), Some(1));
         assert_eq!(tree.find_value_index(U256::from(7)), None);
-        // low-nullifier for 7: leaf with value 5 (5 < 7 < 9) at index 1.
-        assert_eq!(tree.find_low_nullifier_index(U256::from(7)), Some(1));
-        // low-nullifier for 100: leaf with value 9 (nextValue == 0) at index 2.
-        assert_eq!(tree.find_low_nullifier_index(U256::from(100)), Some(2));
+        assert!(tree.leaves()[1].precedes(U256::from(7)));
+        assert!(tree.leaves()[2].precedes(U256::from(100)));
+        assert!(!tree.leaves()[1].precedes(U256::from(9)));
     }
 }
