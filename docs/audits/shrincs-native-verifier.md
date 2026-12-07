@@ -47,12 +47,31 @@ SHA-256 `4fd480d2c2e881455192767cf6575b0a316e8ccef7c9b01cdc313e17d0f758d1`.
 
 ## Private payment block
 
-In the prepared checkout, run the locked tests for the optional payment profile.
+The prepared checkout builds a separate RV32 program for the one-payment block.
+These commands execute the native and RV32 paths on the same transactions.
 
 ```sh
-ZKSYNC_USE_CUDA_STUBS=1 cargo test --locked --release -p zksync_os_api \
+cargo fetch --locked
+cargo fetch --manifest-path zksync_os/Cargo.toml --locked
+python3 scripts/development/build-private-payment-guest.py /tmp/shrincs-private-payment-guest
+SHRINCS_PRIVATE_PAYMENT_GUEST=/tmp/shrincs-private-payment-guest ZKSYNC_USE_CUDA_STUBS=1 \
+  cargo test --offline --locked --release -p zksync_os_api \
   --features dev-frame-payment --test dev_frame --test dev_payment
 ```
+
+The guest checks storage reads against the parent flat-tree commitment and
+derives the child commitment. Its output binds the parent and child roots and
+next free slots, transaction identity, chain and block context, action status,
+and fees. The host compares it with the independently applied state changes.
+The fixture exercises a funded first spend, a successor using the stateless
+fallback, and an authorized transfer whose action reverts.
+
+For a fresh wallet session, build `--example private_payment_ledger` with the
+same package and feature. Pali starts the pinned local executable and submits
+signed frames over its standard input. The operator receives the sender address
+and signed bytes. Pali retains the signing key and checks its nonce, successor
+commitment and recipient balance against that session’s ledger. The process
+keeps the private chain in memory.
 
 The separate development block API consumes a Pali-signed type-6 native payment
 from an OS transaction queue. It reads the funded sender from the parent state,

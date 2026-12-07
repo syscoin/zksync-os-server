@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 37ae707..e8f1f11 100644
+index 37ae707..4e7c28f 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -3168,6 +3168,13 @@ dependencies = [
@@ -16,13 +16,23 @@ index 37ae707..e8f1f11 100644
  [[package]]
  name = "digest"
  version = "0.9.0"
-@@ -8121,11 +8128,13 @@ dependencies = [
- name = "system_hooks"
- version = "0.1.0"
+@@ -3743,9 +3750,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "form_urlencoded"
+-version = "1.2.2"
++version = "1.2.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
++checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
  dependencies = [
-+ "dev-shrincs",
+  "percent-encoding",
+ ]
+@@ -8123,9 +8130,11 @@ version = "0.1.0"
+ dependencies = [
   "arrayvec",
   "cycle_marker",
++ "dev-shrincs",
   "evm_interpreter",
   "paste",
   "ruint",
@@ -30,24 +40,53 @@ index 37ae707..e8f1f11 100644
   "strum_macros",
   "zk_ee",
  ]
+@@ -8956,9 +8965,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "url"
+-version = "2.5.8"
++version = "2.5.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
++checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
+ dependencies = [
+  "form_urlencoded",
+  "idna",
+@@ -9796,8 +9805,10 @@ dependencies = [
+  "evm_interpreter",
+  "forward_system",
+  "ruint",
++ "serde_json",
+  "zk_ee",
+  "zksync_os_interface",
++ "zksync_os_runner",
+ ]
+ 
+ [[package]]
 diff --git a/api/Cargo.toml b/api/Cargo.toml
-index 091a139..827f685 100644
+index 091a139..2925e5b 100644
 --- a/api/Cargo.toml
 +++ b/api/Cargo.toml
-@@ -23,4 +23,13 @@ zksync_os_interface = { workspace = true }
+@@ -23,4 +23,19 @@ zksync_os_interface = { workspace = true }
  alloy-sol-types = { workspace = true }
  
  
 +[dev-dependencies]
++serde_json.workspace = true
++zksync_os_runner = { path = "../zksync_os_runner" }
 +basic_system = { path = "../basic_system", default-features = false, features = ["testing"] }
 +
  [features]
-+dev-frame-payment = ["dev-frame-inspection", "basic_bootloader/dev-frame-payment"]
++dev-frame-payment = ["dev-frame-inspection", "basic_bootloader/dev-frame-payment", "forward_system/dev-frame-payment"]
 +dev-frame-inspection = ["basic_bootloader/dev-frame-inspection"]
 +
 +[[example]]
 +name = "inspect_dev_frame"
 +required-features = ["dev-frame-inspection"]
++
++[[example]]
++name = "private_payment_ledger"
++required-features = ["dev-frame-payment"]
 diff --git a/api/examples/inspect_dev_frame.rs b/api/examples/inspect_dev_frame.rs
 new file mode 100644
 index 0000000..7b4511e
@@ -115,6 +154,172 @@ index 0000000..7b4511e
 +        hex::encode(claim.claim_key)
 +    );
 +    Ok(())
++}
+diff --git a/api/examples/private_payment_ledger.rs b/api/examples/private_payment_ledger.rs
+new file mode 100644
+index 0000000..7799210
+--- /dev/null
++++ b/api/examples/private_payment_ledger.rs
+@@ -0,0 +1,160 @@
++//! Bounded, one-sender private operator ledger for a single local QA session.
++use alloy::hex;
++use basic_system::system_implementation::flat_storage_model::AccountProperties;
++use forward_system::run::{
++    test_impl::{InMemoryPreimageSource, InMemoryTree},
++    BlockContext,
++};
++use ruint::aliases::{B160, U256};
++use serde_json::{json, Value};
++use std::io::{self, BufRead, Write};
++use zk_ee::system::metadata::chain_config::ChainConfig;
++use zksync_os_api::dev_frame::{
++    account_properties_key, block::run_development_payment_block, dev_commitment_key,
++    read_dev_account,
++};
++use zksync_os_interface::traits::EncodedTx;
++const CHAIN: u64 = 31337;
++const MAX_LINE: usize = 18000;
++const GAS: u64 = 1_000_000;
++struct Ledger {
++    sender: [u8; 20],
++    tree: InMemoryTree<false>,
++    images: InMemoryPreimageSource,
++    height: u64,
++}
++fn field<'a>(q: &'a Value, name: &str) -> Result<&'a str, String> {
++    q.get(name)
++        .and_then(Value::as_str)
++        .ok_or_else(|| format!("missing {name}"))
++}
++fn bytes(q: &Value, name: &str) -> Result<Vec<u8>, String> {
++    hex::decode(field(q, name)?.strip_prefix("0x").ok_or("expected 0x")?)
++        .map_err(|_| "invalid hex".into())
++}
++fn pref(b: impl AsRef<[u8]>) -> String {
++    format!("0x{}", hex::encode(b))
++}
++fn reply(state: &mut Option<Ledger>, q: Value) -> Result<Value, String> {
++    let op = field(&q, "op")?;
++    if op == "init" {
++        if state.is_some() || q["chain_id"].as_u64() != Some(CHAIN) {
++            return Err("invalid initialization".into());
++        }
++        let sender = bytes(&q, "sender")?
++            .try_into()
++            .map_err(|_| "invalid sender")?;
++        let balance =
++            U256::from_str_radix(field(&q, "balance")?, 10).map_err(|_| "invalid balance")?;
++        let props = AccountProperties {
++            balance,
++            ..Default::default()
++        };
++        let mut l = Ledger {
++            sender,
++            tree: InMemoryTree::empty(),
++            images: Default::default(),
++            height: 0,
++        };
++        let key = account_properties_key(&sender);
++        let hash = props.compute_hash();
++        l.tree.cold_storage.insert(key, hash);
++        l.tree.storage_tree.insert(&key, &hash);
++        l.images.inner.insert(hash, props.encoding().to_vec());
++        *state = Some(l);
++    }
++    let l = state.as_mut().ok_or("uninitialized")?;
++    let root = |l: &Ledger| pref(l.tree.storage_tree.root().as_u8_array());
++    let mut out = match op {
++        "init" => json!({}),
++        "snapshot" => {
++            let addr: [u8; 20] = bytes(&q, "address")?
++                .try_into()
++                .map_err(|_| "invalid address")?;
++            let a = read_dev_account(&mut l.tree, &mut l.images, &addr)
++                .map_err(|e| format!("{e:?}"))?;
++            let c = l
++                .tree
++                .cold_storage
++                .get(&dev_commitment_key(&addr))
++                .filter(|v| !v.is_zero())
++                .map(|v| pref(v.as_u8_array()));
++            json!({"address":pref(addr),"nonce":a.nonce,"balance":a.balance.to_string(),"commitment":c,"code_empty":a.observable_bytecode_len==0 && a.unpadded_code_len==0 && !a.versioning_data.is_delegated(),"base_fee":"1","block_gas_limit":GAS})
++        }
++        "submit" => {
++            if field(&q, "parent")? != root(l) {
++                return Err("stale parent".into());
++            }
++            if l.height >= 256 {
++                return Err("session block limit".into());
++            }
++            let raw = bytes(&q, "raw")?;
++            let ctx = BlockContext {
++                eip1559_basefee: U256::ONE,
++                coinbase: B160::from_be_bytes([0x96; 20]),
++                block_number: l.height + 1,
++                timestamp: l.height + 1,
++                gas_limit: GAS,
++                ..BlockContext::new_for_test()
++            };
++            let chain = ChainConfig::new(CHAIN, false, 1 << 24).unwrap();
++            let block = run_development_payment_block(
++                chain,
++                ctx,
++                l.tree.clone(),
++                l.images.clone(),
++                EncodedTx::Rlp(raw, l.sender.into()),
++            )
++            .map_err(|e| format!("{e:?}"))?;
++            for (k, v) in block.storage_writes {
++                l.tree.cold_storage.insert(k, v);
++                l.tree.storage_tree.insert(&k, &v);
++            }
++            l.images.inner.extend(block.preimages);
++            l.height += 1;
++            let p = block.payment;
++            json!({"transaction_id":pref(p.transaction_id),"action_success":p.action_succeeded,"execution_gas":p.execution_gas.to_string(),"state_gas":p.state_gas.to_string(),"fee_burned":p.fee_burned.to_string(),"tip":p.tip.to_string()})
++        }
++        _ => return Err("unknown operation".into()),
++    };
++    out["ok"] = true.into();
++    out["height"] = l.height.into();
++    out["chain_id"] = CHAIN.into();
++    out["root"] = root(l).into();
++    Ok(out)
++}
++fn main() -> io::Result<()> {
++    let mut state = None;
++    let mut input = io::stdin().lock();
++    let mut output = io::stdout().lock();
++    loop {
++        let mut line = Vec::new();
++        loop {
++            let b = input.fill_buf()?;
++            if b.is_empty() {
++                return Ok(());
++            }
++            let n = b
++                .iter()
++                .position(|c| *c == b'\n')
++                .map_or(b.len(), |i| i + 1);
++            if line.len() + n > MAX_LINE {
++                return Err(io::ErrorKind::InvalidData.into());
++            }
++            line.extend_from_slice(&b[..n]);
++            input.consume(n);
++            if line.last() == Some(&b'\n') {
++                break;
++            }
++        }
++        let result = serde_json::from_slice(&line)
++            .map_err(|_| "invalid JSON".into())
++            .and_then(|q| reply(&mut state, q));
++        writeln!(
++            output,
++            "{}",
++            result.unwrap_or_else(|e| json!({"ok":false,"error":e}))
++        )?;
++        output.flush()?;
++    }
 +}
 diff --git a/api/src/dev_frame.rs b/api/src/dev_frame.rs
 new file mode 100644
@@ -203,10 +408,10 @@ index 0000000..40784c5
 +pub mod block;
 diff --git a/api/src/dev_frame/block.rs b/api/src/dev_frame/block.rs
 new file mode 100644
-index 0000000..a907f62
+index 0000000..e96d97b
 --- /dev/null
 +++ b/api/src/dev_frame/block.rs
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,99 @@
 +//! Single-payment private block runner. It uses zkOS's forward System and
 +//! flushes its ordinary flat storage diffs. No V32 block header is produced.
 +use super::payment::{execute_next, DevelopmentPayment};
@@ -247,6 +452,9 @@ index 0000000..a907f62
 +    preimages: P,
 +    transaction: EncodedTx,
 +) -> Result<DevelopmentBlockOutput, TxError> {
++    if !matches!(&transaction, EncodedTx::Rlp(raw,_) if matches!(raw.len(),1..=8192)) {
++        return Err(InvalidTransaction::InvalidEncoding.into());
++    }
 +    type R = <ForwardRunningSystem as SystemTypes>::Resources;
 +    let oracle = make_oracle_for_proofs_and_dumps_with_chain_config(
 +        chain,
@@ -316,10 +524,10 @@ index 13aecf3..fbe952c 100644
 +pub mod dev_frame;
 diff --git a/api/tests/dev_frame.rs b/api/tests/dev_frame.rs
 new file mode 100644
-index 0000000..465c7d3
+index 0000000..f77d60d
 --- /dev/null
 +++ b/api/tests/dev_frame.rs
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,180 @@
 +#![cfg(feature = "dev-frame-inspection")]
 +#![feature(allocator_api)]
 +use alloy::hex;
@@ -337,8 +545,6 @@ index 0000000..465c7d3
 +}
 +const BIRTH: &str = include_str!("fixtures/shrincs-account-0.hex");
 +const LATER: &str = include_str!("fixtures/shrincs-account-1.hex");
-+const C1: [u8; 32] = hex!("b3a3dcf39e261ad27d6780632f920516740b670c0ac69547d12bcd226032a746");
-+const C2: [u8; 32] = hex!("eb8610ac6d69bcf484c90ed6cf4d63d4f964caf4876e395d9d5302e2dabeeddf");
 +fn snapshot() -> SimulatedAccount {
 +    SimulatedAccount {
 +        address: hex!("bf5d9ee295e5594811e5c8bdf55314f8a006814a"),
@@ -401,31 +607,43 @@ index 0000000..465c7d3
 +#[test]
 +fn birth_then_installed_key() {
 +    let a = snapshot();
-+    let b = check_payment_authorization(&input(BIRTH), CHAIN, U256::from(1), &a).unwrap();
-+    assert_eq!(b.next_commitment, C1);
++    assert_eq!(
++        check_payment_authorization(&input(BIRTH), CHAIN, U256::ONE, &a),
++        Err(InspectionError::GasLimit)
++    );
++    let birth = include_str!("fixtures/shrincs-metered-0.hex");
++    let next = include_str!("fixtures/shrincs-metered-1.hex");
++    let c1 = hex!("0d76c29f39aa4f77d42f92f2d0137ef81d424e947790b8031ae25687fba92355");
++    let c2 = hex!("bdedd0268cb4e10edc372bf5fd45678a93e9a35c78c5aa8f464dcae2acff5966");
++    let a = SimulatedAccount {
++        address: inspect(&input(birth), CHAIN).unwrap().sender,
++        ..a
++    };
++    let b = check_payment_authorization(&input(birth), CHAIN, U256::from(1), &a).unwrap();
++    assert_eq!(b.next_commitment, c1);
 +    assert_eq!(b.next_nonce, 1);
 +    assert_eq!(b.next_rotation, 1);
 +    let installed = SimulatedAccount {
 +        nonce: 1,
 +        rotation: 1,
-+        installed_key: Some(C1),
++        installed_key: Some(c1),
 +        ..a
 +    };
-+    let s = check_payment_authorization(&input(LATER), CHAIN, U256::from(1), &installed).unwrap();
-+    assert_eq!(s.next_commitment, C2);
++    let s = check_payment_authorization(&input(next), CHAIN, U256::from(1), &installed).unwrap();
++    assert_eq!(s.next_commitment, c2);
 +    assert_eq!(s.next_nonce, 2);
 +    assert_eq!(s.next_rotation, 2);
 +    assert_eq!(
-+        check_payment_authorization(&input(BIRTH), CHAIN, U256::ONE, &installed),
++        check_payment_authorization(&input(birth), CHAIN, U256::ONE, &installed),
 +        Err(InspectionError::AccountMismatch)
 +    );
 +    assert_eq!(
 +        check_payment_authorization(
-+            &input(LATER),
++            &input(next),
 +            CHAIN,
 +            U256::ONE,
 +            &SimulatedAccount {
-+                installed_key: Some(C2),
++                installed_key: Some(c2),
 +                ..installed.clone()
 +            }
 +        ),
@@ -433,7 +651,7 @@ index 0000000..465c7d3
 +    );
 +    assert_eq!(
 +        check_payment_authorization(
-+            &input(LATER),
++            &input(next),
 +            CHAIN,
 +            U256::ONE,
 +            &SimulatedAccount {
@@ -444,12 +662,12 @@ index 0000000..465c7d3
 +        Err(InspectionError::AccountMismatch)
 +    );
 +    assert_eq!(
-+        check_payment_authorization(&input(BIRTH), CHAIN, U256::MAX, &a),
++        check_payment_authorization(&input(birth), CHAIN, U256::MAX, &a),
 +        Err(InspectionError::InsufficientFeeBudget)
 +    );
 +    assert_eq!(
 +        check_payment_authorization(
-+            &input(BIRTH),
++            &input(birth),
 +            CHAIN,
 +            U256::ONE,
 +            &SimulatedAccount {
@@ -461,7 +679,7 @@ index 0000000..465c7d3
 +    );
 +    assert_eq!(
 +        check_payment_authorization(
-+            &input(BIRTH),
++            &input(birth),
 +            CHAIN,
 +            U256::ONE,
 +            &SimulatedAccount {
@@ -471,8 +689,8 @@ index 0000000..465c7d3
 +        ),
 +        Err(InspectionError::AccountMismatch)
 +    );
-+    let mut tampered = input(BIRTH);
-+    let successor = tampered.windows(32).position(|s| s == C1).unwrap();
++    let mut tampered = input(birth);
++    let successor = tampered.windows(32).position(|s| s == c1).unwrap();
 +    tampered[successor] ^= 1;
 +    assert_eq!(
 +        check_payment_authorization(&tampered, CHAIN, U256::ONE, &a),
@@ -492,10 +710,10 @@ index 0000000..465c7d3
 +}
 diff --git a/api/tests/dev_payment.rs b/api/tests/dev_payment.rs
 new file mode 100644
-index 0000000..5374f98
+index 0000000..d71604c
 --- /dev/null
 +++ b/api/tests/dev_payment.rs
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,396 @@
 +#![cfg(feature = "dev-frame-payment")]
 +use alloy::hex;
 +use basic_bootloader::bootloader::constants::BOOTLOADER_FORMAL_ADDRESS;
@@ -704,7 +922,7 @@ index 0000000..5374f98
 +    let context = BlockContext {
 +        eip1559_basefee: U256::ONE,
 +        coinbase: B160::from_be_bytes(coinbase),
-+        gas_limit: 1 << 24,
++        gas_limit: 1_000_000,
 +        ..BlockContext::new_for_test()
 +    };
 +    let ample = U256::from(10u128.pow(18));
@@ -712,6 +930,16 @@ index 0000000..5374f98
 +    let escrow = authorize_from_storage(&birth, CHAIN, U256::ONE, &mut tree, &mut pre)
 +        .unwrap()
 +        .max_cost;
++    for invalid in [
++        EncodedTx::Abi(vec![]),
++        EncodedTx::Rlp(vec![], address),
++        EncodedTx::Rlp(vec![0; 8193], address),
++    ] {
++        assert!(
++            run_development_payment_block(chain, context, tree.clone(), pre.clone(), invalid)
++                .is_err()
++        );
++    }
 +    for (funds, should_pay) in [(ample, true), (escrow, false)] {
 +        let (mut tree, mut pre) = seeded_storage(funds);
 +        let original_root = *tree.storage_tree.root();
@@ -722,8 +950,48 @@ index 0000000..5374f98
 +            if i == 1 && !should_pay {
 +                break;
 +            }
++            let previous_timestamp = if i == 0 { 0 } else { context.timestamp };
++            let context = BlockContext {
++                block_number: context.block_number + i as u64,
++                timestamp: context.timestamp + i as u64,
++                ..context
++            };
 +            let auth = authorize_from_storage(raw, CHAIN, U256::ONE, &mut tree, &mut pre).unwrap();
 +            let envelope = EncodedTx::Rlp(raw.clone(), address);
++            let parent = payment::guest::State {
++                root: *tree.storage_tree.root(),
++                next_free_slot: tree.storage_tree.next_free_slot,
++            };
++            if i == 0 && should_pay {
++                let stale = payment::guest::State {
++                    next_free_slot: parent.next_free_slot + 1,
++                    ..parent
++                };
++                assert!(forward_system::run::private_payment_witness(
++                    chain,
++                    context,
++                    tree.clone(),
++                    pre.clone(),
++                    envelope.clone(),
++                    zk_ee::common_structs::ProofData {
++                        state_root_view: stale,
++                        last_block_timestamp: previous_timestamp
++                    },
++                )
++                .is_err());
++            }
++            let (witness, proof_output) = forward_system::run::private_payment_witness(
++                chain,
++                context,
++                tree.clone(),
++                pre.clone(),
++                envelope.clone(),
++                zk_ee::common_structs::ProofData {
++                    state_root_view: parent,
++                    last_block_timestamp: previous_timestamp,
++                },
++            )
++            .unwrap();
 +            let out = run_development_payment_block(
 +                chain,
 +                context,
@@ -764,7 +1032,50 @@ index 0000000..5374f98
 +            for (h, b) in out.preimages {
 +                pre.inner.insert(h, b);
 +            }
++            let expected = payment::guest::commitment(
++                chain,
++                &context,
++                previous_timestamp,
++                parent,
++                payment::guest::State {
++                    root: *tree.storage_tree.root(),
++                    next_free_slot: tree.storage_tree.next_free_slot,
++                },
++                &out.payment,
++            );
++            assert_eq!(proof_output, expected);
++            let vector = match (i, should_pay) {
++                (0, true) => "3c6193da04dd5bffe448b18f58efd22da064b5415d784d355c2e1d0af97e549a",
++                (1, true) => "1aee28240e07a1eef96d1877dc704fc7dac0e5e238a69f8050ce87b799648c62",
++                (0, false) => "d7bcd1005470e89fe8e0624441d7049bf08d8120a31ec554e519ab372830dcbe",
++                _ => unreachable!(),
++            };
++            assert_eq!(hex::encode(expected), vector);
++            if let Some(dir) = std::env::var_os("SHRINCS_PAYMENT_WITNESS_DIR") {
++                let path = std::path::Path::new(&dir).join(format!("{vector}.u32le"));
++                std::fs::write(
++                    path,
++                    witness
++                        .iter()
++                        .flat_map(|w| w.to_le_bytes())
++                        .collect::<Vec<_>>(),
++                )
++                .unwrap();
++            }
++            if let Some(dist) = std::env::var_os("SHRINCS_PRIVATE_PAYMENT_GUEST") {
++                let rv = zksync_os_runner::Runner::new(dist.into()).run(&witness);
++                let bytes: [u8; 32] =
++                    core::array::from_fn(|i| rv.output[i / 4].to_le_bytes()[i % 4]);
++                assert_eq!(bytes, expected);
++                eprintln!(
++                    "RV32 payment={} pubinput={} witness_words={}",
++                    hex::encode(out.payment.transaction_id),
++                    hex::encode(bytes),
++                    witness.len()
++                );
++            }
 +            assert_ne!(*tree.storage_tree.root(), original_root);
++            eprintln!("private development run funded={should_pay} payment={i} genesis={original_root:?} state_after={:?} sender={current_funds} recipient={received} coinbase={tips}",tree.storage_tree.root());
 +            let account = read_dev_account(&mut tree, &mut pre, &c.sender).unwrap();
 +            assert_eq!(
 +                (account.nonce, account.balance),
@@ -856,10 +1167,10 @@ index 44336e7..f87c1a8 100644
  default = ["testing"]
 diff --git a/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame.rs b/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame.rs
 new file mode 100644
-index 0000000..ed9f3a1
+index 0000000..e0e1b2e
 --- /dev/null
 +++ b/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame.rs
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,379 @@
 +//! Read-only inspection of the development SHRINCS payment shape.
 +use crate::bootloader::errors::InvalidTransaction;
 +use crate::bootloader::transaction::rlp_encoded::{
@@ -869,6 +1180,9 @@ index 0000000..ed9f3a1
 +use crypto::{sha3::Keccak256, MiniDigest};
 +use ruint::aliases::U256;
 +
++const INSTALL_STATE_GAS: u64 = 97_920;
++const VERIFY_EXECUTION: u64 = 25_000;
++const PROOF_ENTRY_AND_VERIFICATION_GAS: u64 = 100 + 250_000;
 +const TX_GAS_CAP: u64 = 1 << 24;
 +const TYPE: u8 = 6;
 +const PROOF_TARGET: [u8; 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2];
@@ -903,6 +1217,8 @@ index 0000000..ed9f3a1
 +    pub value: U256,
 +    public_key: [u8; 48],
 +    max_gas: u64,
++    execution_reservation: u64,
++    state_reservation: u64,
 +    max_fee: U256,
 +    priority_fee: U256,
 +    proof_execution_limit: u64,
@@ -1107,6 +1423,8 @@ index 0000000..ed9f3a1
 +        recipient,
 +        value: send.value,
 +        max_gas,
++        execution_reservation: execution_envelope,
++        state_reservation: total_state,
 +        proof_execution_limit: proof.execution,
 +        verify_limits: [verify.execution, verify.state],
 +        send_limits: [send.execution, send.state],
@@ -1194,7 +1512,10 @@ index 0000000..ed9f3a1
 +    if successor == [0; 32] || successor == current {
 +        return Err(InvalidSuccessor);
 +    }
-+    if claim.proof_execution_limit < 250_000 {
++    if claim.proof_execution_limit < PROOF_ENTRY_AND_VERIFICATION_GAS
++        || claim.verify_limits[0] < VERIFY_EXECUTION
++        || (account.installed_key.is_none() && claim.verify_limits[1] < INSTALL_STATE_GAS)
++    {
 +        return Err(GasLimit);
 +    }
 +    let gas = U256::from(claim.max_gas);
@@ -1231,10 +1552,10 @@ index 0000000..ed9f3a1
 +pub mod payment;
 diff --git a/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame/payment.rs b/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame/payment.rs
 new file mode 100644
-index 0000000..1831216
+index 0000000..ddc65d6
 --- /dev/null
 +++ b/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame/payment.rs
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,245 @@
 +//! Isolated development transaction on an initialized OS System. The V32 tx
 +//! loop does not dispatch here. The native approval extension installs a
 +//! successor under the bootloader address while incrementing the nonce.
@@ -1256,9 +1577,9 @@ index 0000000..1831216
 +
 +/// Subject to re-pricing before any protocol proposal. The first commitment
 +/// is one new slot (64 state bytes at the development CPSB of 1530).
-+const INSTALL_STATE_GAS: u64 = 97_920;
++
 +const CREATE_ACCOUNT_STATE_GAS: u64 = 183_600;
-+const VERIFY_EXECUTION: u64 = 25_000;
++
 +#[derive(Debug)]
 +pub struct DevelopmentPayment {
 +    pub transaction_id: [u8; 32],
@@ -1396,9 +1717,8 @@ index 0000000..1831216
 +    } else {
 +        0
 +    };
-+    if c.verify_limits[0] < VERIFY_EXECUTION
-+        || c.verify_limits[1] < install_gas
-+        || c.max_gas > system.get_gas_limit()
++    if c.execution_reservation > system.get_gas_limit()
++        || c.state_reservation > system.get_gas_limit()
 +    {
 +        return Err(invalid());
 +    }
@@ -1479,6 +1799,118 @@ index 0000000..1831216
 +        tip,
 +    })
 +}
++
++pub mod guest;
+diff --git a/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame/payment/guest.rs b/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame/payment/guest.rs
+new file mode 100644
+index 0000000..726e3cf
+--- /dev/null
++++ b/basic_bootloader/src/bootloader/transaction/rlp_encoded/dev_frame/payment/guest.rs
+@@ -0,0 +1,104 @@
++//! Public input of the separate one-payment development guest.
++use super::*;
++use crate::bootloader::{
++    block_flow::MetadataInitOp, config::BasicBootloaderProvingExecutionConfig,
++};
++use basic_system::system_implementation::flat_storage_model::{FlatStorageCommitment, TREE_HEIGHT};
++use zk_ee::{
++    common_structs::ProofData,
++    oracle::{
++        basic_queries::{DisconnectOracleQuery, ZKProofDataQuery},
++        simple_oracle_query::SimpleOracleQuery,
++        IOOracle,
++    },
++    system::{
++        metadata::{
++            chain_config::ChainConfig,
++            zk_metadata::{BlockMetadataFromOracle, ZkMetadata},
++        },
++        Computational, Ergs, IOTeardown, NopResultKeeper,
++    },
++};
++pub type State = FlatStorageCommitment<TREE_HEIGHT>;
++
++/// The caller must bind the trusted parent, expected transaction and block
++/// context when checking this public input.
++pub fn commitment(
++    chain: ChainConfig,
++    block: &BlockMetadataFromOracle,
++    previous_timestamp: u64,
++    parent: State,
++    child: State,
++    p: &DevelopmentPayment,
++) -> [u8; 32] {
++    use crypto::{blake2s::Blake2s256, MiniDigest};
++    let mut h = Blake2s256::new();
++    h.update(b"zkSYS/SHRINCS/PrivatePaymentBlock/dev1");
++    h.update(chain.hash());
++    h.update(previous_timestamp.to_be_bytes());
++    h.update(block.block_number.to_be_bytes());
++    h.update(block.timestamp.to_be_bytes());
++    h.update(block.eip1559_basefee.to_be_bytes::<32>());
++    h.update(block.coinbase.to_be_bytes::<20>());
++    h.update(block.gas_limit.to_be_bytes());
++    h.update(parent.root.as_u8_ref());
++    h.update(parent.next_free_slot.to_be_bytes());
++    h.update(p.transaction_id);
++    h.update(child.root.as_u8_ref());
++    h.update(child.next_free_slot.to_be_bytes());
++    h.update([p.action_succeeded as u8]);
++    h.update(p.execution_gas.to_be_bytes());
++    h.update(p.state_gas.to_be_bytes());
++    h.update(p.fee_burned.to_be_bytes::<32>());
++    h.update(p.tip.to_be_bytes::<32>());
++    h.finalize()
++}
++
++/// Both the witness generator and the separate RV32 program use the OS flat
++/// tree's proof-environment IO. update_commitment authenticates accessed
++/// parent leaves and replays all journaled writes against that root.
++pub fn run<S: EthereumLikeTypes<Metadata = ZkMetadata>>(
++    mut oracle: <S::IO as IOSubsystemExt>::IOOracle,
++) -> Result<[u8; 32], TxError>
++where
++    S::IO: IOSubsystemExt + IOTeardown<S::IOTypes, IOStateCommitment = State>,
++{
++    let chain = ChainConfig::read_from_oracle(&mut oracle)?;
++    let metadata = <ZkMetadata as MetadataInitOp<S>>::metadata_op::<
++        BasicBootloaderProvingExecutionConfig,
++    >(&mut oracle, S::Allocator::default(), chain)?;
++    let context = metadata.block_level;
++    let mut system = System::<S>::init_from_metadata_and_oracle(metadata, oracle)?;
++    let proof: ProofData<State> = ZKProofDataQuery::get(system.io.oracle(), &())?;
++    if context.timestamp < proof.last_block_timestamp {
++        return Err(invalid());
++    }
++    let ergs = context
++        .gas_limit
++        .checked_mul(evm_interpreter::ERGS_PER_GAS)
++        .ok_or_else(invalid)?;
++    let mut resources = S::Resources::from_ergs_and_native(
++        Ergs(ergs),
++        <S::Resources as Resources>::Native::from_computational(500_000_000),
++    );
++    let payment = execute_next(&mut system, &mut resources).ok_or_else(invalid)??;
++    if system.io.oracle().try_begin_next_tx()?.is_some() {
++        return Err(invalid());
++    }
++    let mut keeper = NopResultKeeper::<()>::default();
++    system.io.flush_caches(&mut keeper);
++    let mut child = proof.state_root_view;
++    let mut logger = system.get_logger();
++    system
++        .io
++        .update_commitment(Some(&mut child), &mut logger, &mut keeper);
++    DisconnectOracleQuery::get(system.io.oracle(), &())?;
++    Ok(commitment(
++        chain,
++        &context,
++        proof.last_block_timestamp,
++        proof.state_root_view,
++        child,
++        &payment,
++    ))
++}
 diff --git a/basic_bootloader/src/bootloader/transaction/rlp_encoded/mod.rs b/basic_bootloader/src/bootloader/transaction/rlp_encoded/mod.rs
 index 934ebea..e8d8d40 100644
 --- a/basic_bootloader/src/bootloader/transaction/rlp_encoded/mod.rs
@@ -1496,6 +1928,18 @@ index 934ebea..e8d8d40 100644
  mod transaction;
  pub mod transaction_types;
  
+diff --git a/deny.toml b/deny.toml
+index c70fadc..bb544cf 100644
+--- a/deny.toml
++++ b/deny.toml
+@@ -43,6 +43,7 @@ allow = [
+ exceptions = [
+     # CC0 is a bit unclear about source code: https://tldrlegal.com/license/creative-commons-cc0-1.0-universal
+     { allow = ["CC0-1.0"], name = "tiny-keccak" },
++    { allow = ["CC0-1.0"], name = "dev-shrincs" },
+     { allow = ["CC0-1.0"], name = "secp256k1-sys" },
+     { allow = ["CC0-1.0"], name = "secp256k1" },
+     { allow = ["CC0-1.0"], name = "aurora-engine-modexp" },
 diff --git a/evm_interpreter/Cargo.toml b/evm_interpreter/Cargo.toml
 index 77f4cb5..bffb1fd 100644
 --- a/evm_interpreter/Cargo.toml
@@ -1532,17 +1976,106 @@ index 39e107e..f66491b 100644
      BLS12_G1MSM_ADDRESS_LOW,
      BLS12_G2ADD_ADDRESS_LOW,
 diff --git a/forward_system/Cargo.toml b/forward_system/Cargo.toml
-index 7b704e9..3e90650 100644
+index 7b704e9..9f4a0d5 100644
 --- a/forward_system/Cargo.toml
 +++ b/forward_system/Cargo.toml
-@@ -37,6 +37,7 @@ strum_macros = { workspace = true }
+@@ -37,6 +37,8 @@ strum_macros = { workspace = true }
  paste = { workspace = true }
  
  [features]
++dev-frame-payment = ["basic_bootloader/dev-frame-payment"]
 +dev-shrincs-claim = ["system_hooks/dev-shrincs-claim"]
  testing = ["zk_ee/testing", "evm_interpreter/testing", "basic_system/testing", "basic_bootloader/testing"]
  default = ["testing"]
  error_origins = ["zk_ee/error_origins"]
+diff --git a/forward_system/src/run/mod.rs b/forward_system/src/run/mod.rs
+index 6d6e667..ce4c1c8 100644
+--- a/forward_system/src/run/mod.rs
++++ b/forward_system/src/run/mod.rs
+@@ -1003,3 +1003,46 @@ mod tests {
+         );
+     }
+ }
++
++/// Builds witness words for the separately named private payment guest.
++#[cfg(feature = "dev-frame-payment")]
++pub fn private_payment_witness<P: PreimageSource>(
++    chain: ChainConfig,
++    block: BlockContext,
++    tree: test_impl::InMemoryTree<false>,
++    preimages: P,
++    transaction: EncodedTx,
++    parent: ProofData<StorageCommitment>,
++) -> Result<(Vec<u32>, [u8; 32]), basic_bootloader::bootloader::errors::TxError> {
++    if parent.state_root_view.root != *tree.storage_tree.root()
++        || parent.state_root_view.next_free_slot != tree.storage_tree.next_free_slot
++    {
++        return Err(InvalidTransaction::InvalidStructure.into());
++    }
++    if !matches!(&transaction, EncodedTx::Rlp(raw,_) if matches!(raw.len(),1..=8192)) {
++        return Err(InvalidTransaction::InvalidEncoding.into());
++    }
++    let source = make_oracle_for_proofs_and_dumps_with_chain_config(
++        chain,
++        block,
++        tree,
++        preimages,
++        TxListSource {
++            transactions: vec![transaction].into(),
++        },
++        NoFriProofSidecar,
++        None,
++        Some(parent),
++        Some(DACommitmentScheme::BlobsAndPubdataKeccak256),
++        false,
++        true,
++    );
++    let oracle = ReadWitnessSource::new(source);
++    let reads = oracle.get_read_items();
++    let public =
++        basic_bootloader::bootloader::transaction::rlp_encoded::dev_frame::payment::guest::run::<
++            crate::system::system_types::ProverInputSystem,
++        >(oracle)?;
++    let words = reads.borrow().clone();
++    Ok((words, public))
++}
+diff --git a/forward_system/src/system/logger.rs b/forward_system/src/system/logger.rs
+index fc2dd8c..1dc74c4 100644
+--- a/forward_system/src/system/logger.rs
++++ b/forward_system/src/system/logger.rs
+@@ -5,6 +5,9 @@ pub struct StdIOLogger;
+ 
+ impl core::fmt::Write for StdIOLogger {
+     fn write_str(&mut self, s: &str) -> std::fmt::Result {
++        #[cfg(feature = "dev-frame-payment")]
++        let stdout = std::io::stderr();
++        #[cfg(not(feature = "dev-frame-payment"))]
+         let stdout = std::io::stdout();
+         let mut handle = stdout.lock();
+         use std::io::Write;
+@@ -16,6 +19,9 @@ impl core::fmt::Write for StdIOLogger {
+ 
+ impl Logger for StdIOLogger {
+     fn log_data(&mut self, src: impl ExactSizeIterator<Item = u8>) -> core::fmt::Result {
++        #[cfg(feature = "dev-frame-payment")]
++        let stdout = std::io::stderr();
++        #[cfg(not(feature = "dev-frame-payment"))]
+         let stdout = std::io::stdout();
+         let handle = stdout.lock();
+         let mut handle = std::io::BufWriter::new(handle);
+diff --git a/forward_system/src/system/tracers/precompile_stats.rs b/forward_system/src/system/tracers/precompile_stats.rs
+index 00bcc8c..3e13078 100644
+--- a/forward_system/src/system/tracers/precompile_stats.rs
++++ b/forward_system/src/system/tracers/precompile_stats.rs
+@@ -114,6 +114,8 @@ pub fn precompile_name(low: u16) -> &'static str {
+         0x0100 => "p256_verify",
+         #[cfg(feature = "fri_precompile")]
+         0x7003 => "fri_proof",
++        #[cfg(feature = "dev-shrincs-claim")]
++        0x0102 => "shrincs_dev",
+         _ => {
+             debug_assert!(false, "precompile_name: unexpected low-address {low:#06x}");
+             "unknown"
 diff --git a/proof_running_system/Cargo.toml b/proof_running_system/Cargo.toml
 index 0001dbe..ec7709a 100644
 --- a/proof_running_system/Cargo.toml
@@ -1556,6 +2089,141 @@ index 0001dbe..ec7709a 100644
  testing = ["zk_ee/testing", "evm_interpreter/testing", "basic_system/testing", "basic_bootloader/testing"]
  default = ["testing"]
  proving = ["crypto/proving", "basic_system/proving", "delegation"]
+diff --git a/proof_running_system/src/system/bootloader.rs b/proof_running_system/src/system/bootloader.rs
+index c53469f..b92d58a 100644
+--- a/proof_running_system/src/system/bootloader.rs
++++ b/proof_running_system/src/system/bootloader.rs
+@@ -236,3 +236,17 @@ pub fn run_proving_inner<
+ 
+     unsafe { core::mem::transmute(public_input) }
+ }
++
++/// Entry point selected only by the separately named private payment binary.
++#[cfg(feature = "dev-frame-payment")]
++pub fn run_private_payment<I: NonDeterminismCSRSourceImplementation, L: Logger + Default>(
++) -> [u32; 8] {
++    u256::init();
++    let oracle = CsrBasedIOOracle::<I>::init();
++    let hash =
++        basic_bootloader::bootloader::transaction::rlp_encoded::dev_frame::payment::guest::run::<
++            super::ProofRunningSystemTypes<_, L>,
++        >(oracle)
++        .expect("invalid private payment block");
++    core::array::from_fn(|i| u32::from_le_bytes(hash[4 * i..4 * i + 4].try_into().unwrap()))
++}
+diff --git a/scripts/development/build-private-payment-guest.py b/scripts/development/build-private-payment-guest.py
+new file mode 100644
+index 0000000..17b2d01
+--- /dev/null
++++ b/scripts/development/build-private-payment-guest.py
+@@ -0,0 +1,51 @@
++"""Build the separate, development-only RV32 executable into a runner directory."""
++import argparse
++from hashlib import sha256
++import json
++import os
++from pathlib import Path
++import shutil
++import subprocess
++
++repo = Path(__file__).resolve().parents[2]
++parser = argparse.ArgumentParser(description=__doc__)
++parser.add_argument("destination", type=Path)
++parser.add_argument("--direct-hook", action="store_true", help="build the direct EVM claim test guest")
++args = parser.parse_args()
++destination = args.destination.resolve()
++target = Path(os.environ.get("CARGO_TARGET_DIR", destination / "target")).resolve()
++toolchain = "+nightly-2026-02-10"
++triple = "riscv32im-risc0-zkvm-elf"
++program, feature = (("zksync_os", "dev-shrincs-claim") if args.direct_hook
++                    else ("private_shrincs_payment", "dev-frame-payment"))
++
++
++def output(args):
++    return subprocess.check_output(args, cwd=repo, text=True).strip()
++
++
++subprocess.run(
++    ["cargo", toolchain, "build", "--release", "--locked", "--offline", "--features",
++     f"proving,for_tests,{feature}", "--bin", program],
++    cwd=repo / "zksync_os", env={**os.environ, "CARGO_TARGET_DIR": str(target)}, check=True,
++)
++destination.mkdir(parents=True, exist_ok=True)
++elf = destination / "app.elf"
++shutil.copyfile(target / triple / "release" / program, elf)
++sysroot = Path(output(["rustc", toolchain, "--print", "sysroot"]))
++host = next(line.split(": ", 1)[1] for line in output(["rustc", toolchain, "-vV"]).splitlines()
++            if line.startswith("host: "))
++objcopy = sysroot / "lib" / "rustlib" / host / "bin" / "llvm-objcopy"
++for name, flags in [("bin", []), ("text", ["--only-section=.text"])]:
++    subprocess.run([objcopy, "-O", "binary", *flags, elf, destination / ("app." + name)], check=True)
++manifest = [f'package = "{program}"', 'manifest = "v1"', 'codec = "v0"', f'target = "{triple}"']
++for kind in ["bin", "elf", "text"]:
++    name = f"app.{kind}"
++    digest = sha256((destination / name).read_bytes()).hexdigest()
++    manifest.extend([f"[{kind}]", f'path = "{name}"', f'sha256 = "{digest}"'])
++branch = output(["git", "branch", "--show-current"])
++revision = output(["git", "rev-parse", "HEAD"])
++dirty = bool(output(["git", "status", "--porcelain"]))
++manifest.extend(["[build]", 'profile = "release"', "git_branch = " + json.dumps(branch),
++                 f'git_commit = "{revision}"', f'is_dirty = {str(dirty).lower()}'])
++(destination / "manifest.toml").write_text("\n".join(manifest) + "\n")
+diff --git a/scripts/security/dependency-review.json b/scripts/security/dependency-review.json
+index 5f96514..9fe9600 100644
+--- a/scripts/security/dependency-review.json
++++ b/scripts/security/dependency-review.json
+@@ -6,15 +6,16 @@
+   "review_notes": {
+     "crypto-bigint": "The OS host API exposes real secret-key signing. The reviewed 0.5.5 Limb::sbb uses widened wrapping subtraction, predating the newer overflowing_sub regression. k256/p256 signing uses custom multiplication/reduction and fixed inversion routines; the reviewed zero-count/division calls process public curve parameters or public recovery data. UintRef and BoxedMontyForm are absent. This is a source- and compiler-bound applicability disposition, NOT a proof of constant-time generated code, a blanket public-input claim, or approval for other consumers/targets.",
+     "ruzstd": "All OS profiling constructors converge on zksync_os_runner. ProfilingSymbols rejects compressed ELF sections by metadata before decoding and gives the upstream profiler only a bounded, private, readonly validated snapshot. Therefore the reachable OS profiling path does not enter the vulnerable decoder, even if the original input path is replaced. The dependency itself remains affected; using it outside this guarded path requires new review.",
+-    "quick-xml": "The pinned inferno dependency is used by the OS only to render collected flamegraph lines as SVG; the reviewed OS entrypoint does not accept an XML document for parsing. This narrows the previous global exception to this exact source/graph."
++    "quick-xml": "The pinned inferno dependency is used by the OS only to render collected flamegraph lines as SVG; the reviewed OS entrypoint does not accept an XML document for parsing. This narrows the previous global exception to this exact source/graph.",
++    "dev-shrincs": "The only added package is the local dev-shrincs verifier, using the existing sha2 implementation on public inputs. The operator example uses the existing serde_json and the guest test uses the existing zksync_os_runner. None adds a secret curve arithmetic, XML parsing, or compressed ELF decoding entry point. The development host updates url to 2.5.9 and its required form_urlencoded to 1.2.3 to resolve RUSTSEC-2026-0592."
+   },
+   "scopes": {
+     "workspace": {
+       "manifest": "Cargo.toml",
+       "target": "x86_64-unknown-linux-gnu",
+-      "lock_sha256": "8fb60104f0040b570740f7078fe0449a6a5d736a2a74578fa36ad2f89cdd731d",
+-      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
+-      "graph_sha256": "bb9dcd948be2e782fe969bdda334c0429b01c4f8d597fca9f257985b912c98da",
++      "lock_sha256": "787ddb79875451b6f3bcbc47bd561701f0e4f5c4383e4a65c47fb518f1c805f7",
++      "source_sha256": "8aa3576cbc5538dc0eca742d0b68b815b6707777eecd2ed369e605e90456906b",
++      "graph_sha256": "db7625ae5052909bd0b6cc7f7b820848e1c141bb01827192a8b6ba5ed88090b7",
+       "packages": {
+         "crypto-bigint": {
+           "version": "0.5.5",
+@@ -35,7 +36,7 @@
+       "advisories": {
+         "RUSTSEC-2026-0387": {
+           "package": "crypto-bigint",
+-          "sha256": "7c9f3f944105638e613e83e97690035198e453d701e56506ee911e1fbfcb46f3",
++          "sha256": "f2e83c7dadee96380588d1d862c06326f2be2c862f5aefb4491dbe16a1697fac",
+           "rationale": "The OS host API exposes real secret-key signing. The reviewed 0.5.5 Limb::sbb uses widened wrapping subtraction, predating the newer overflowing_sub regression. k256/p256 signing uses custom multiplication/reduction and fixed inversion routines; the reviewed zero-count/division calls process public curve parameters or public recovery data. UintRef and BoxedMontyForm are absent. This is a source- and compiler-bound applicability disposition, NOT a proof of constant-time generated code, a blanket public-input claim, or approval for other consumers/targets."
+         },
+         "RUSTSEC-2026-0344": {
+@@ -58,9 +59,9 @@
+     "guest": {
+       "manifest": "zksync_os/Cargo.toml",
+       "target": "riscv32im-risc0-zkvm-elf",
+-      "lock_sha256": "d6863d99a9e876ef55b7abf69f520567cab51668a91374c96c3ce5891a140610",
+-      "source_sha256": "b4f236ce7952256a80f352777f260fc941029da23cfcdb4a15b18f08dc58f1bb",
+-      "graph_sha256": "0f9bb52f8a2ff9e5299dde4c6bb908133926441679e726b02f25715e4e5b8c17",
++      "lock_sha256": "c843c4b5ebdfebae74c505f212acd883c45529b813ec437bd87760bcf8f86c22",
++      "source_sha256": "8aa3576cbc5538dc0eca742d0b68b815b6707777eecd2ed369e605e90456906b",
++      "graph_sha256": "05f3932221a546d79d51f74d1ccd3379c42048948cfee70223a80ae0a92f96ff",
+       "packages": {
+         "crypto-bigint": {
+           "version": "0.5.5",
+@@ -71,7 +72,7 @@
+       "advisories": {
+         "RUSTSEC-2026-0387": {
+           "package": "crypto-bigint",
+-          "sha256": "7c9f3f944105638e613e83e97690035198e453d701e56506ee911e1fbfcb46f3",
++          "sha256": "f2e83c7dadee96380588d1d862c06326f2be2c862f5aefb4491dbe16a1697fac",
+           "rationale": "The OS host API exposes real secret-key signing. The reviewed 0.5.5 Limb::sbb uses widened wrapping subtraction, predating the newer overflowing_sub regression. k256/p256 signing uses custom multiplication/reduction and fixed inversion routines; the reviewed zero-count/division calls process public curve parameters or public recovery data. UintRef and BoxedMontyForm are absent. This is a source- and compiler-bound applicability disposition, NOT a proof of constant-time generated code, a blanket public-input claim, or approval for other consumers/targets."
+         }
+       }
 diff --git a/supporting_crates/dev-shrincs/Cargo.toml b/supporting_crates/dev-shrincs/Cargo.toml
 new file mode 100644
 index 0000000..b1464bd
@@ -1703,10 +2371,10 @@ index 0000000..0e259d4
 +    this CC0 or use of the Work.
 diff --git a/supporting_crates/dev-shrincs/README.md b/supporting_crates/dev-shrincs/README.md
 new file mode 100644
-index 0000000..052f740
+index 0000000..df77bcd
 --- /dev/null
 +++ b/supporting_crates/dev-shrincs/README.md
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,64 @@
 +# Development SHRINCS claim verifier
 +
 +This local copy comes from [AppliedPQC/shrincs-rs at 0ba917d9](https://github.com/AppliedPQC/shrincs-rs/tree/0ba917d9f0a9989d033d9fc2a31b97de9e1de35f). It carries the no_std/alloc changes and the eight zero bytes before the counter in H_grind from the corrected guest implementation, aligned with [draft 0dc3bf32](https://github.com/SHRINCS/shrincs-bip/tree/0dc3bf328c2e20527e726a8b09f76b4613740c7e). The feature only exposes the SHA-256 suite. The vendored sources are CC0.
@@ -1738,7 +2406,7 @@ index 0000000..052f740
 +update requires a zkSYS extension for both birth and subsequent transactions.
 +It is outside the ordinary public mempool rules for VERIFY.
 +
-+The block runner uses a provisional 25,000 execution-gas native approval and
++The proof needs 100 gas for its warm target entry in addition to the 250,000 verifier charge. The block runner uses a provisional 25,000 execution-gas native approval, including its warm sender entry, and
 +charges 97,920 state gas for its first commitment slot. Development uses a
 +fixed state-byte price of 1,530. A transfer creating a recipient costs
 +183,600 state gas. The sender prepays the signed maximum cost and receives
@@ -1747,6 +2415,30 @@ index 0000000..052f740
 +receipts, multi-transaction two-dimensional block accounting, guest batch
 +proving of this block entry, RPC admission and a network activation remain
 +unimplemented.
++
++
++### Reproduce the private guest
++
++From the OS workspace, using the pinned nightly and its LLVM tools, run
++
++```sh
++python3 scripts/development/build-private-payment-guest.py /tmp/private-shrincs-payment
++SHRINCS_PRIVATE_PAYMENT_GUEST=/tmp/private-shrincs-payment ZKSYNC_USE_CUDA_STUBS=1 \
++  cargo +nightly-2026-02-10 test --offline --locked --release -p zksync_os_api \
++  --features dev-frame-payment --test dev_payment --test dev_frame -- --nocapture
++```
++
++The binary named `private_shrincs_payment` takes exactly one raw type-6
++transaction and the proof-environment IO witness. It verifies the parent
++flat-tree accesses, replays the writes, and computes the child commitment.
++The caller checks the eight public output words against the commitment of
++the expected chain configuration, parent timestamp, block context, parent
++root and next slot, transaction ID, child root and next slot, action status,
++gas and fees. The tests apply the forward runner's diffs independently, then
++compare the native prover-input and RV32 outputs to that expectation for an
++ordinary birth, a stateless successor and an action revert. An external
++verifier needs the trusted parent and the identity of this separate guest.
++The simulator run does not generate a STARK or a V32 settlement proof.
 diff --git a/supporting_crates/dev-shrincs/src/adrs.rs b/supporting_crates/dev-shrincs/src/adrs.rs
 new file mode 100644
 index 0000000..4bbe6ff
@@ -4152,7 +4844,7 @@ index 8e4e69b..7c984cb 100644
   "zk_ee",
  ]
 diff --git a/zksync_os/Cargo.toml b/zksync_os/Cargo.toml
-index 3ca671f..a39fa31 100644
+index 3ca671f..a070065 100644
 --- a/zksync_os/Cargo.toml
 +++ b/zksync_os/Cargo.toml
 @@ -45,6 +45,8 @@ panic = "abort"
@@ -4164,3 +4856,57 @@ index 3ca671f..a39fa31 100644
  scalloc = ["proof_running_system/scalloc"]
  print_debug_info = ["proof_running_system/error_origins", "proof_running_system/global-alloc"]
  proving = ["crypto/proving", "proof_running_system/proving"]
+@@ -63,3 +65,8 @@ fusaka-bpo-2 = ["proof_running_system/fusaka-bpo-2"]
+ 
+ # [patch."https://github.com/matter-labs/zksync-airbender"]
+ # blake2s_u32 = {git = "ssh://git@github.com/matter-labs/zksync-airbender.git", branch = "av_bigint_precompile" }
++
++[[bin]]
++name = "private_shrincs_payment"
++path = "src/private_shrincs_payment.rs"
++required-features = ["dev-frame-payment"]
+diff --git a/zksync_os/src/private_shrincs_payment.rs b/zksync_os/src/private_shrincs_payment.rs
+new file mode 100644
+index 0000000..503b26e
+--- /dev/null
++++ b/zksync_os/src/private_shrincs_payment.rs
+@@ -0,0 +1,39 @@
++#![no_std]
++#![no_main]
++use proof_running_system::system::bootloader::{
++    init_allocator, run_private_payment, OptionalGlobalAllocator,
++};
++/// Uses CSR (control & status register) to communicate with outside oracle.
++mod csr {
++    use airbender::rt::sys::{read_word, write_word};
++
++    #[derive(Clone, Copy, Debug)]
++    pub struct CSRBasedNonDeterminismSource;
++
++    impl proof_running_system::io_oracle::NonDeterminismCSRSourceImplementation
++        for CSRBasedNonDeterminismSource
++    {
++        #[inline(always)]
++        fn csr_read_impl() -> usize {
++            const {
++                assert!(core::mem::size_of::<usize>() == core::mem::size_of::<u32>());
++            }
++            read_word() as usize
++        }
++        #[inline(always)]
++        #[allow(clippy::unit_arg)]
++        fn csr_write_impl(value: usize) {
++            core::hint::black_box(write_word(value as u32))
++        }
++    }
++}
++
++#[global_allocator]
++static GLOBAL_ALLOC: OptionalGlobalAllocator = OptionalGlobalAllocator;
++#[airbender::main(allocator_init=init_allocator)]
++fn main() -> [u32; 8] {
++    run_private_payment::<
++        csr::CSRBasedNonDeterminismSource,
++        proof_running_system::zk_ee::system::NullLogger,
++    >()
++}
