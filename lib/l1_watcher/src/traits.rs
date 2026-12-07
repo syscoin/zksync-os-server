@@ -24,7 +24,9 @@ pub trait ProcessRawEvents: Send + Sync + 'static {
     /// See [`alloy::rpc::types::Filter`] documentation for more details.
     fn event_signatures(&self) -> Topic;
 
-    fn filter_events(&self, logs: Vec<Log>) -> Vec<Log>;
+    fn filter_events(&self, logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
+        Ok(logs)
+    }
 
     /// Optional filter on topic1 (the first indexed event parameter) to include in the
     /// `eth_getLogs` query. When `Some`, the RPC node filters logs server-side.
@@ -58,10 +60,6 @@ where
     fn event_signatures(&self) -> Topic {
         // A single event per processor.
         T::SolEvent::SIGNATURE_HASH.into()
-    }
-
-    fn filter_events(&self, logs: Vec<Log>) -> Vec<Log> {
-        logs
     }
 
     fn topic1_filter(&self) -> Option<B256> {

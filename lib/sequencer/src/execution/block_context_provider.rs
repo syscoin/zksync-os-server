@@ -107,10 +107,12 @@ impl<Subpool: L2Subpool> BlockContextProvider<Subpool> {
         // v32 moves interop roots to L1's MessageRoot. Key this off the version active before the
         // block so the upgrade block remains upgrade-only and interop traffic starts in the first
         // block executed entirely under v32.
-        let include_interop_traffic = previous_record.protocol_version.supports_l1_interop();
         let best_txs = self
             .pool
-            .best_transactions_stream(self.next_interop_tx_allowed_after, include_interop_traffic)
+            .best_transactions_stream(
+                self.next_interop_tx_allowed_after,
+                &previous_record.protocol_version,
+            )
             .await
             .context("mempool is closed")?;
         let timestamp = (millis_since_epoch() / 1000) as u64;
