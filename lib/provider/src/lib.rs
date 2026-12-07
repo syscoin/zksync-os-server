@@ -271,7 +271,7 @@ impl NodeProvider {
 
     /// Returns a shared watcher for the finalized block header via
     /// `eth_getBlockByNumber(finalized, false)`.
-    /// Falls back to latetst if the chain does not support finalized tag.
+    /// Falls back to latest if the chain does not support the finalized tag.
     pub async fn finalized_header_watcher(
         &self,
     ) -> watch::Receiver<<Ethereum as Network>::HeaderResponse> {
@@ -287,6 +287,32 @@ impl NodeProvider {
             })
             .await
             .clone()
+    }
+
+    /// Waits for a real `finalized` response, even when the tag was unavailable at startup.
+    /// Interop must wait for the settlement endpoint to report finality before importing roots.
+    pub async fn required_finalized_header_watcher(
+        &self,
+    ) -> watch::Receiver<<Ethereum as Network>::HeaderResponse> {
+        let tag = BlockNumberOrTag::Finalized;
+        loop {
+            let response: TransportResult<Option<<Ethereum as Network>::BlockResponse>> = self
+                .client()
+                .request("eth_getBlockByNumber", (tag, false))
+                .await;
+            match response {
+                Ok(Some(block)) => {
+                    return self.start_header_watcher(
+                        tag,
+                        self.finalized_poll_interval,
+                        block.header().clone(),
+                    );
+                }
+                Ok(None) => tracing::debug!("waiting for the first finalized settlement block"),
+                Err(err) => tracing::debug!(%err, "finalized settlement block unavailable"),
+            }
+            tokio::time::sleep(self.finalized_poll_interval).await;
+        }
     }
 
     /// Builds a provider-owned header watcher backed by a raw RPC client request.
@@ -309,12 +335,23 @@ impl NodeProvider {
             .request("eth_getBlockByNumber", (block, false))
             .await
             .unwrap_or_else(|err| panic!("failed to initialize {block:?} header watcher: {err}"));
-        let (tx, rx) = watch::channel(
+        self.start_header_watcher(
+            block,
+            poll_interval,
             initial_block
                 .expect("header watcher RPC returned no block for a chain head")
                 .header()
                 .clone(),
-        );
+        )
+    }
+
+    fn start_header_watcher(
+        &self,
+        block: BlockNumberOrTag,
+        poll_interval: Duration,
+        initial_header: <Ethereum as Network>::HeaderResponse,
+    ) -> watch::Receiver<<Ethereum as Network>::HeaderResponse> {
+        let (tx, rx) = watch::channel(initial_header);
         let weak_client = self.weak_client();
 
         // The task owns the only sender: if it exits or panics, subscribers see the channel
@@ -323,6 +360,9 @@ impl NodeProvider {
             let mut timer = tokio::time::interval(poll_interval);
             loop {
                 timer.tick().await;
+                if tx.is_closed() {
+                    return;
+                }
                 let Some(client) = weak_client.upgrade() else {
                     return;
                 };
@@ -977,6 +1017,48 @@ mod tests {
             .expect("degraded latest lookup should succeed");
         assert_eq!(result, Some(99));
         assert!(asserter.read_q().is_empty(), "all responses consumed");
+    }
+
+    #[tokio::test]
+    async fn required_finalized_watcher_waits_and_recovers_after_an_unsupported_probe() {
+        use futures::FutureExt;
+
+        let asserter = Asserter::new();
+        asserter.push_success(&header_with_number(99));
+        asserter.push_failure(unsupported_method());
+        asserter.push_failure(unsupported_method());
+        asserter.push_success(&U64::from(1));
+        let provider = NodeProvider::new_with_features(
+            mocked_provider(&asserter),
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(!provider.capabilities().finalized_tag);
+
+        asserter.push_success(&Option::<Block>::None);
+        let waiting = provider.required_finalized_header_watcher();
+        tokio::pin!(waiting);
+        assert!(waiting.as_mut().now_or_never().is_none());
+        asserter.push_failure(unsupported_method());
+        asserter.push_success(&block_with_number(7));
+        let mut heads = tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .expect("finality can become available after startup");
+        assert_eq!(heads.borrow_and_update().number, 7);
+
+        asserter.push_success(&Option::<Block>::None);
+        asserter.push_failure(unsupported_method());
+        let mut next_block = block_with_number(8);
+        next_block.header.hash = B256::repeat_byte(8);
+        asserter.push_success(&next_block);
+        tokio::time::timeout(Duration::from_secs(3), heads.changed())
+            .await
+            .expect("polling should resume after transient finality failures")
+            .unwrap();
+        assert_eq!(heads.borrow_and_update().number, 8);
     }
 
     /// EIP-7910 `eth_config` response with the given active-fork precompile map, mirroring the

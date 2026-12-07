@@ -1,3 +1,4 @@
+use crate::SyscoinPodaBlobs;
 use alloy::consensus::{BlobTransactionSidecar, SidecarBuilder, SimpleCoder};
 use alloy::primitives::{B256, BlockNumber, U256, keccak256};
 use alloy::sol_types::SolValue;
@@ -5,7 +6,7 @@ use blake2::{Blake2s256, Digest};
 use serde::{Deserialize, Serialize};
 use std::ops;
 use std::ops::{Deref, DerefMut};
-use zksync_os_contract_interface::models::{CommitBatchInfo, StoredBatchInfo};
+use zksync_os_contract_interface::models::{CommitBatchInfo, DACommitmentScheme, StoredBatchInfo};
 use zksync_os_merkle_tree_api::TreeBatchOutput;
 use zksync_os_mini_merkle_tree::MiniMerkleTree;
 use zksync_os_types::{
@@ -209,11 +210,54 @@ impl PendingBatchInfo {
         batch: CanonicalBatchCommitData,
     ) -> anyhow::Result<(Self, Option<BlobTransactionSidecar>)> {
         let da_fields = calculate_da_fields(&batch.pubdata, pubdata_mode);
+        let info = Self::from_checked_da_fields(
+            batch_number,
+            protocol_version,
+            batch,
+            pubdata_mode.da_commitment_scheme(),
+            da_fields.da_commitment,
+            da_fields.operator_da_input,
+        )?;
+        Ok((info, da_fields.blob_sidecar))
+    }
+
+    /// Builds the direct NEVM commit and retains the exact Core PoDA chunks for publication.
+    /// The caller must supply the canonical output of the v0.5 full-pubdata batch program.
+    pub fn build_from_syscoin_poda_output(
+        batch_number: u64,
+        protocol_version: &ProtocolSemanticVersion,
+        mut batch: CanonicalBatchCommitData,
+    ) -> anyhow::Result<(Self, SyscoinPodaBlobs)> {
         anyhow::ensure!(
-            da_fields.da_commitment == batch.da_commitment,
+            protocol_version.major == 0 && protocol_version.minor == 33,
+            "Syscoin PoDA requires protocol 0.33"
+        );
+        let blobs = SyscoinPodaBlobs::from_pubdata(std::mem::take(&mut batch.pubdata))?;
+        let operator_da_input = blobs.operator_da_input();
+        let info = Self::from_checked_da_fields(
+            batch_number,
+            protocol_version,
+            batch,
+            DACommitmentScheme::SyscoinPoDA,
+            keccak256(&operator_da_input),
+            operator_da_input,
+        )?;
+        Ok((info, blobs))
+    }
+
+    fn from_checked_da_fields(
+        batch_number: u64,
+        protocol_version: &ProtocolSemanticVersion,
+        batch: CanonicalBatchCommitData,
+        scheme: DACommitmentScheme,
+        da_commitment: B256,
+        operator_da_input: Vec<u8>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            da_commitment == batch.da_commitment,
             "canonical batch DA commitment mismatch: expected {}, got {}",
             batch.da_commitment,
-            da_fields.da_commitment,
+            da_commitment,
         );
 
         let commit_info = CommitBatchInfo {
@@ -224,25 +268,22 @@ impl PendingBatchInfo {
             priority_operations_hash: batch.priority_operations_hash,
             dependency_roots_rolling_hash: batch.dependency_roots_rolling_hash,
             l2_to_l1_logs_root_hash: batch.l2_to_l1_logs_root_hash,
-            l2_da_commitment_scheme: pubdata_mode.da_commitment_scheme(),
-            da_commitment: batch.da_commitment,
+            l2_da_commitment_scheme: scheme,
+            da_commitment,
             first_block_timestamp: batch.first_block_timestamp,
             first_block_number: Some(batch.first_block_number),
             last_block_timestamp: batch.last_block_timestamp,
             last_block_number: Some(batch.last_block_number),
             chain_id: batch.chain_id,
-            operator_da_input: da_fields.operator_da_input,
+            operator_da_input,
             sl_chain_id: batch.sl_chain_id,
         };
 
-        Ok((
-            Self {
-                commit_info,
-                upgrade_tx_hash: batch.upgrade_tx_hash,
-                protocol_version: protocol_version.clone(),
-            },
-            da_fields.blob_sidecar,
-        ))
+        Ok(Self {
+            commit_info,
+            upgrade_tx_hash: batch.upgrade_tx_hash,
+            protocol_version: protocol_version.clone(),
+        })
     }
 
     /// Calculate keccak256 hash of BatchOutput part of public input (the batch commitment).
@@ -284,7 +325,7 @@ impl PendingBatchInfo {
             )),
             // v32 drops the leading chain_id - it is committed through the chain config hash
             // in the outer public input instead (era-contracts#2323 does the same on-chain).
-            32 => self.v32_batch_output_hash(),
+            32 | 33 => self.v32_batch_output_hash(),
             _ => panic!("Unsupported protocol version: {}", self.protocol_version),
         }
     }
@@ -530,6 +571,112 @@ mod tests {
             expected_da_fields.operator_da_input
         );
         assert!(blob_sidecar.is_none());
+    }
+
+    #[test]
+    fn v33_poda_vector_round_trips_through_nevm_commit_calldata() {
+        use alloy::primitives::{Address, U256, b256, hex};
+        use alloy::sol_types::SolCall;
+        use zksync_os_contract_interface::{
+            IExecutor,
+            calldata::{CommitCalldata, encode_commit_batch_data},
+        };
+
+        // Shared with the OS guest commitment generator and the Era v0.33.2 PoDA validator.
+        let mut batch = canonical_batch_data(PubdataMode::Calldata);
+        batch.pubdata = hex!("0300deadbeef").to_vec();
+        batch.da_commitment =
+            b256!("3097774689eb3efba66805c9d9e5ae1b21b98d662434c126da0bd2d5d5bf2d4b");
+        let id = b256!("07dcb4c3594527dbfd15fac5f6e1c2d5b1d89a306ba0cd11416692dc2358a200");
+        let v33 = ProtocolSemanticVersion::new(0, 33, 0);
+        let (pending, publication) =
+            PendingBatchInfo::build_from_syscoin_poda_output(42, &v33, batch).unwrap();
+        let expected_blob =
+            hex!("000000000000000600000000000000000000000000000000000000000000000300deadbeef");
+        assert_eq!(
+            publication.chunks().collect::<Vec<_>>(),
+            [&expected_blob[..]]
+        );
+        assert_eq!(pending.operator_da_input.as_slice(), id.as_slice());
+
+        let previous = PendingBatchInfo::build_from_canonical_output(
+            41,
+            PubdataMode::Calldata,
+            &ProtocolSemanticVersion::new(0, 32, 0),
+            canonical_batch_data(PubdataMode::Calldata),
+        )
+        .unwrap()
+        .0
+        .into_stored();
+        let expected_commit = pending.commit_info.clone();
+        let calldata = encode_commit_batch_data(&previous, pending.commit_info.clone(), v33.minor);
+        assert_eq!(calldata[0], 4);
+        let call = IExecutor::commitBatchesSharedBridgeCall::new((
+            Address::ZERO,
+            U256::from(42),
+            U256::from(42),
+            calldata.into(),
+        ))
+        .abi_encode();
+        let decoded = CommitCalldata::decode(&call).unwrap();
+        assert_eq!(decoded.commit_batch_info.l2_da_commitment_scheme as u8, 5);
+        assert_eq!(decoded.commit_batch_info, expected_commit);
+        // Independent Solidity abi.encodePacked of the eleven v33 batch-output fields.
+        assert_eq!(
+            pending.into_stored().commitment,
+            b256!("756fb13760cef5cc28aa1dfb2ab738d8056eda7b019a0300f8710c29cd307df4"),
+        );
+    }
+
+    #[test]
+    fn v33_poda_matches_two_block_riscv_replay() {
+        use alloy::primitives::{b256, hex};
+
+        // Output from run_multiblock_batch_proof_run_syscoin_poda on Syscoin zkOS ceba234.
+        let mut batch = canonical_batch_data(PubdataMode::Calldata);
+        batch.pubdata =
+            hex::decode(include_str!("../tests/fixtures/v33_poda_two_block_pubdata.hex").trim())
+                .unwrap();
+        batch.da_commitment =
+            b256!("44ac6188bb35470745f45039252771215b145084eb1ed2ac5c4e121e5a80a8b9");
+        let expected_id = b256!("65071738435adffa932456421e374c86cb54bcc43268e6e255dec7156fdd93dd");
+        let (pending, publication) = PendingBatchInfo::build_from_syscoin_poda_output(
+            42,
+            &ProtocolSemanticVersion::new(0, 33, 0),
+            batch,
+        )
+        .unwrap();
+        assert_eq!(pending.operator_da_input.as_slice(), expected_id.as_slice());
+        assert_eq!(
+            publication.chunks().map(<[u8]>::len).collect::<Vec<_>>(),
+            [31 + 406]
+        );
+    }
+
+    #[test]
+    fn v33_poda_rejects_other_protocols_and_mismatched_guest_output() {
+        let mut batch = canonical_batch_data(PubdataMode::Calldata);
+        batch.pubdata = vec![3, 0];
+        for version in [
+            ProtocolSemanticVersion::new(0, 32, 0),
+            ProtocolSemanticVersion::new(0, 34, 0),
+        ] {
+            let error =
+                PendingBatchInfo::build_from_syscoin_poda_output(42, &version, batch.clone())
+                    .unwrap_err();
+            assert!(error.to_string().contains("requires protocol 0.33"));
+        }
+        let error = PendingBatchInfo::build_from_syscoin_poda_output(
+            42,
+            &ProtocolSemanticVersion::new(0, 33, 0),
+            batch,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("canonical batch DA commitment mismatch")
+        );
     }
 
     #[test]
