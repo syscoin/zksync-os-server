@@ -17460,6 +17460,7 @@ dependencies = [
  "blake2",
  "secrecy",
  "semver 1.0.26",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.17",
  "tokio",
