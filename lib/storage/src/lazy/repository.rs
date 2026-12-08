@@ -37,6 +37,10 @@ pub struct RepositoryManager {
 impl RepositoryManager {
     pub async fn new(blocks_to_retain: usize, db_path: PathBuf, genesis: &Genesis) -> Self {
         let db = RepositoryDb::new(&db_path, genesis).await;
+        Self::from_db(blocks_to_retain, db)
+    }
+
+    pub(crate) fn from_db(blocks_to_retain: usize, db: RepositoryDb) -> Self {
         let genesis_block = db
             .get_block_by_number(0)
             .unwrap()
