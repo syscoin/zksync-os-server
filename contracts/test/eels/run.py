@@ -1,4 +1,5 @@
 """Execute signed Pali transactions in separate blocks of the pinned Bogota reference VM."""
+import argparse
 import json
 import subprocess
 import sys
@@ -93,19 +94,24 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == '--emit-template':
         print('0x' + account_artifacts(sys.argv[2])[3].hex())
         return
-    args = sys.argv[1:]
-    fixture_output = None
-    if len(args) == 6 and args[4] == "--export-node-fixture":
-        fixture_output = Path(args[5])
-        args = args[:4]
-    fixture_path, wasm_path, rpc_ipc, solc = args
+    parser = argparse.ArgumentParser()
+    for name in ("fixture", "wasm", "rpc_ipc", "solc"):
+        parser.add_argument(name)
+    parser.add_argument("--export-node-fixture", type=Path)
+    parser.add_argument("--chain-id", type=int, choices=(31337, 5757), default=31337)
+    args = parser.parse_args()
+    fixture_path, wasm_path, rpc_ipc, solc = args.fixture, args.wasm, args.rpc_ipc, args.solc
+    fixture_output = args.export_node_fixture
     fixture = json.loads(Path(fixture_path).read_text())
     root = Path(__file__).resolve().parents[2]
     factory, impl_addr, impl_code, template = account_artifacts(solc)
     sender = address(fixture["sender"])
     recovery = compile_evm(solc, root / "src/pali/PaliFrameRecovery.sol")
     assert keccak256(template) == unhex(fixture["creationCodeHash"])
-    assert factory == address(fixture["factory"]) and fixture["chainId"] == 31337
+    assert factory == address(fixture["factory"])
+    # SYSCOIN: The release domain must come from the caller independently of the signed fixture.
+    if fixture["chainId"] != args.chain_id:
+        raise ValueError("Fixture belongs to a different chain")
     suite = fixture.get("suite")
     assert suite in (None, "value-transfer", "priced", "priced-value-transfer")
     values = suite in ("value-transfer", "priced-value-transfer")
@@ -146,7 +152,7 @@ def main():
                                "code": as_hex(state.get_code(account.code_hash)), "storage": storage}
     expected = []
     env = BlockEnvironment(
-        chain_id=U64(31337), state=BlockState(pre_state=state), block_gas_limit=Uint(60_000_000),
+        chain_id=U64(args.chain_id), state=BlockState(pre_state=state), block_gas_limit=Uint(60_000_000),
         block_hashes=[], coinbase=address("ab" * 20), number=Uint(1), base_fee_per_gas=Uint(1),
         time=U256(1000), prev_randao=Bytes32(bytes(32)), excess_blob_gas=U64(0),
         parent_beacon_block_root=Bytes32(bytes(32)), block_access_list_builder=BlockAccessListBuilder(),
@@ -167,7 +173,7 @@ def main():
     for i, entry in enumerate(fixture["transactions"]):
         raw = unhex(entry["raw"])
         transaction = decode_transaction(raw)
-        assert transaction.sender == sender
+        assert transaction.chain_id == args.chain_id and transaction.sender == sender
         assert get_transaction_hash(raw) == unhex(entry["txID"])
         assert compute_frame_signature_hash(transaction) == unhex(entry["signatureHash"])
         env = replace(env, state=BlockState(pre_state=state), number=Uint(i + 1),
@@ -230,7 +236,7 @@ def main():
 
     if fixture_output is not None:
         fixture_output.write_text(json.dumps({
-            "chainId": 31337, "sender": as_hex(sender), "alloc": alloc,
+            "chainId": args.chain_id, "sender": as_hex(sender), "alloc": alloc,
             "transactions": expected,
         }, indent=2) + "\n")
 
