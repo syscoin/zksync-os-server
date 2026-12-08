@@ -3,7 +3,8 @@ use alloy::primitives::B256;
 use zksync_os_interface::error::InvalidTransaction;
 use zksync_os_interface::types::{AccountDiff, StorageWrite, TxOutput};
 
-use crate::ExecutionVersion;
+use crate::{ExecutionVersion, ZkReceiptEnvelope};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockPubdata {
@@ -40,6 +41,8 @@ impl BlockPubdata {
 pub struct BlockOutput {
     pub header: Sealed<Header>,
     pub tx_results: Vec<Result<TxOutput, InvalidTransaction>>,
+    /// Indexed by included transactions, after removing rejected attempts.
+    pub frame_receipts: BTreeMap<usize, ZkReceiptEnvelope>,
     pub storage_writes: Vec<StorageWrite>,
     pub account_diffs: Vec<AccountDiff>,
     pub published_preimages: Vec<(B256, Vec<u8>)>,
@@ -48,6 +51,54 @@ pub struct BlockOutput {
 }
 
 impl BlockOutput {
+    /// The forward system reports receipts at original attempt indices. Storage and
+    /// RPC index only included transactions. Check the OS result at that boundary.
+    pub fn attach_frame_receipts(&mut self, raw: Vec<(usize, Vec<u8>)>) -> alloy::rlp::Result<()> {
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let mut receipts = BTreeMap::new();
+        let mut raw = raw.into_iter().peekable();
+        let mut included = 0;
+        let mut cumulative = 0u64;
+        for (attempt, result) in self.tx_results.iter().enumerate() {
+            let Ok(output) = result else { continue };
+            cumulative = cumulative
+                .checked_add(output.gas_used)
+                .ok_or(alloy::rlp::Error::Overflow)?;
+            if raw.peek().is_some_and(|(index, _)| *index == attempt) {
+                let (_, bytes) = raw.next().unwrap();
+                let bridge_logs = output
+                    .l2_to_l1_logs
+                    .iter()
+                    .map(|entry| crate::L2ToL1Log {
+                        l2_shard_id: entry.log.l2_shard_id,
+                        is_service: entry.log.is_service,
+                        tx_number_in_block: entry.log.tx_number_in_block,
+                        sender: entry.log.sender,
+                        key: entry.log.key,
+                        value: entry.log.value,
+                    })
+                    .collect();
+                let receipt = ZkReceiptEnvelope::from_frame_bytes(&bytes, bridge_logs)?;
+                if receipt.cumulative_gas_used() != cumulative || receipt.logs() != output.logs {
+                    return Err(alloy::rlp::Error::Custom(
+                        "frame receipt differs from transaction output",
+                    ));
+                }
+                receipts.insert(included, receipt);
+            }
+            included += 1;
+        }
+        if raw.next().is_some() {
+            return Err(alloy::rlp::Error::Custom(
+                "invalid frame receipt attempt index",
+            ));
+        }
+        self.frame_receipts = receipts;
+        Ok(())
+    }
+
     pub fn pubdata_used(&self) -> u64 {
         self.pubdata.used()
     }
@@ -86,13 +137,15 @@ impl BlockOutput {
 #[cfg(test)]
 mod tests {
     use super::{BlockOutput, BlockPubdata};
-    use crate::ExecutionVersion;
+    use crate::{ExecutionVersion, ZkReceiptEnvelope};
     use alloy::consensus::{Header, Sealable};
+    use std::collections::BTreeMap;
 
     fn block_output(pubdata: BlockPubdata) -> BlockOutput {
         BlockOutput {
             header: Header::default().seal_slow(),
             tx_results: vec![],
+            frame_receipts: Default::default(),
             storage_writes: vec![],
             account_diffs: vec![],
             published_preimages: vec![],

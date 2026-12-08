@@ -20,6 +20,36 @@ use zksync_os_types::{ZkEnvelope, ZkReceiptEnvelope, ZkTransaction};
 
 mod log_index;
 
+// Existing rows start with a legacy RLP list or a supported nonzero type byte.
+// Store the format explicitly because both private and general frame receipts use type 6.
+const FRAME_RECEIPT_ROW_V1: [u8; 2] = [0, 1];
+
+fn encode_stored_receipt(receipt: &ZkReceiptEnvelope) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if receipt.as_receipt().is_some_and(|r| r.frames.is_some()) {
+        bytes.extend_from_slice(&FRAME_RECEIPT_ROW_V1);
+        alloy::rlp::encode_list::<_, zksync_os_types::L2ToL1Log>(
+            receipt.l2_to_l1_logs(),
+            &mut bytes,
+        );
+    }
+    receipt.encode_2718(&mut bytes);
+    bytes
+}
+
+fn decode_stored_receipt(bytes: &[u8]) -> RepositoryResult<ZkReceiptEnvelope> {
+    if let Some(mut body) = bytes.strip_prefix(&FRAME_RECEIPT_ROW_V1) {
+        let bridge_logs = Vec::decode(&mut body)?;
+        return Ok(ZkReceiptEnvelope::from_frame_bytes(body, bridge_logs)?);
+    }
+    let mut body = bytes;
+    let receipt = ZkReceiptEnvelope::decode_2718(&mut body)?;
+    if !body.is_empty() {
+        return Err(alloy::rlp::Error::UnexpectedLength.into());
+    }
+    Ok(receipt)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum RepositoryCF {
     // block hash => (block header, array of tx hashes)
@@ -204,8 +234,7 @@ impl RepositoryDb {
         tx.tx.inner.encode_2718(&mut tx_bytes);
         batch.put_cf(RepositoryCF::Tx, tx_hash.as_slice(), &tx_bytes);
 
-        let mut receipt_bytes = Vec::new();
-        tx.receipt.encode_2718(&mut receipt_bytes);
+        let receipt_bytes = encode_stored_receipt(&tx.receipt);
         batch.put_cf(RepositoryCF::TxReceipt, tx_hash.as_slice(), &receipt_bytes);
 
         let mut tx_meta_bytes = Vec::new();
@@ -345,7 +374,7 @@ impl ReadRepository for RepositoryDb {
         let Some(receipt_bytes) = self.db.get_cf(RepositoryCF::TxReceipt, &hash.0)? else {
             return Ok(None);
         };
-        let receipt = ZkReceiptEnvelope::decode_2718(&mut receipt_bytes.as_slice())?;
+        let receipt = decode_stored_receipt(&receipt_bytes)?;
         Ok(Some(receipt))
     }
 
@@ -393,5 +422,52 @@ impl ReadRepository for RepositoryDb {
 
     fn get_latest_block(&self) -> u64 {
         *self.latest_block_number.borrow()
+    }
+}
+
+#[cfg(test)]
+mod frame_receipt_tests {
+    use super::*;
+    use alloy::primitives::{B256, hex};
+    use zksync_os_types::{L2ToL1Log, ZkReceipt};
+    #[test]
+    fn rocksdb_roundtrips_typed_frames_and_previous_private_payments() {
+        let raw = hex!(
+            "06f83b831a26ab9482b6b71ec3c93c4b2d2ae4ff6e99c5fbf920b724e1c801c58307a12080c0c701c4822afb80c0c701c48253b880c0c780c4820bbe80c0"
+        );
+        let bridge_log = L2ToL1Log {
+            key: B256::repeat_byte(3),
+            ..Default::default()
+        };
+        let frame = ZkReceiptEnvelope::from_frame_bytes(&raw, vec![bridge_log.clone()]).unwrap();
+        let prior = ZkReceiptEnvelope::PrivatePayment(ZkReceipt::default().with_bloom());
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = B256::repeat_byte(0xa);
+        let key_b = B256::repeat_byte(0xb);
+        {
+            let db = RocksDB::<RepositoryCF>::new(dir.path()).unwrap();
+            let mut batch = db.new_write_batch();
+            batch.put_cf(
+                RepositoryCF::TxReceipt,
+                key_a.as_slice(),
+                &encode_stored_receipt(&frame),
+            );
+            batch.put_cf(
+                RepositoryCF::TxReceipt,
+                key_b.as_slice(),
+                &prior.encoded_2718(),
+            );
+            db.write(batch).unwrap();
+        }
+        let db = RocksDB::<RepositoryCF>::new(dir.path()).unwrap();
+        let (sender, _) = watch::channel(1);
+        let repo = RepositoryDb {
+            db,
+            latest_block_number: sender,
+        };
+        let restored = repo.get_transaction_receipt(key_a).unwrap().unwrap();
+        assert_eq!(restored.encoded_2718(), raw);
+        assert_eq!(restored.l2_to_l1_logs(), &[bridge_log]);
+        assert_eq!(repo.get_transaction_receipt(key_b).unwrap().unwrap(), prior);
     }
 }

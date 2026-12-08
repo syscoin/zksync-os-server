@@ -288,6 +288,7 @@ fn build_simulated_block_response(
     let BlockOutput {
         header: sealed_header,
         tx_results,
+        mut frame_receipts,
         storage_writes,
         published_preimages,
         ..
@@ -303,7 +304,11 @@ fn build_simulated_block_response(
     for (call_index, (tx, result)) in txs.into_iter().zip(tx_results).enumerate() {
         let simulated_tx = match result {
             Ok(tx_output) => {
-                let receipt = build_simulated_receipt(&tx, &tx_output, cumulative_gas_used);
+                let receipt = frame_receipts
+                    .remove(&(executed_tx_index as usize))
+                    .unwrap_or_else(|| {
+                        build_simulated_receipt(&tx, &tx_output, cumulative_gas_used)
+                    });
                 block_bloom.accrue_bloom(receipt.logs_bloom());
                 cumulative_gas_used += tx_output.gas_used;
                 let simulated_tx = SimulatedTx {
@@ -422,6 +427,7 @@ fn build_simulated_receipt(
     ZkReceiptEnvelope::from_typed(
         tx.tx_type(),
         ZkReceipt {
+            frames: None,
             status: matches!(tx_output.execution_result, ExecutionResult::Success(_)).into(),
             cumulative_gas_used: cumulative_gas_used_before_this_tx + tx_output.gas_used,
             logs: tx_output.logs.clone(),

@@ -75,6 +75,7 @@ impl RepositoryInMemory {
             .map(|tx| TxHash::from(tx.hash().0))
             .collect();
 
+        let mut frame_receipts = std::mem::take(&mut block_output.frame_receipts);
         // Drop rejected transactions from the block output
         block_output.tx_results.retain(|result| result.is_ok());
 
@@ -92,6 +93,7 @@ impl RepositoryInMemory {
                 tx_index,
                 log_index,
                 cumulative_gas_used,
+                frame_receipts.remove(&tx_index),
                 tx,
             ));
             log_index += stored_tx.receipt.logs().len() as u64;
@@ -411,31 +413,35 @@ fn transaction_to_api_data(
     index: usize,
     number_of_logs_before_this_tx: u64,
     cumulative_gas_used_before_this_tx: u64,
+    frame_receipt: Option<ZkReceiptEnvelope>,
     tx: ZkTransaction,
 ) -> StoredTxData {
     let tx_output = block_output.tx_results[index].as_ref().ok().unwrap();
 
-    let l2_to_l1_logs = tx_output
-        .l2_to_l1_logs
-        .iter()
-        .map(|l2_to_l1_log| L2ToL1Log {
-            l2_shard_id: l2_to_l1_log.log.l2_shard_id,
-            is_service: l2_to_l1_log.log.is_service,
-            tx_number_in_block: l2_to_l1_log.log.tx_number_in_block,
-            sender: l2_to_l1_log.log.sender,
-            key: l2_to_l1_log.log.key,
-            value: l2_to_l1_log.log.value,
-        })
-        .collect();
-    let receipt = ZkReceiptEnvelope::from_typed(
-        tx.tx_type(),
-        ZkReceipt {
-            status: matches!(tx_output.execution_result, ExecutionResult::Success(_)).into(),
-            cumulative_gas_used: cumulative_gas_used_before_this_tx + tx_output.gas_used,
-            logs: tx_output.logs.clone(),
-            l2_to_l1_logs,
-        },
-    );
+    let receipt = frame_receipt.unwrap_or_else(|| {
+        let l2_to_l1_logs = tx_output
+            .l2_to_l1_logs
+            .iter()
+            .map(|l2_to_l1_log| L2ToL1Log {
+                l2_shard_id: l2_to_l1_log.log.l2_shard_id,
+                is_service: l2_to_l1_log.log.is_service,
+                tx_number_in_block: l2_to_l1_log.log.tx_number_in_block,
+                sender: l2_to_l1_log.log.sender,
+                key: l2_to_l1_log.log.key,
+                value: l2_to_l1_log.log.value,
+            })
+            .collect();
+        ZkReceiptEnvelope::from_typed(
+            tx.tx_type(),
+            ZkReceipt {
+                frames: None,
+                status: matches!(tx_output.execution_result, ExecutionResult::Success(_)).into(),
+                cumulative_gas_used: cumulative_gas_used_before_this_tx + tx_output.gas_used,
+                logs: tx_output.logs.clone(),
+                l2_to_l1_logs,
+            },
+        )
+    });
     let meta = TxMeta {
         block_hash: block_output.hash(),
         block_number: block_output.header.number,
@@ -480,6 +486,7 @@ mod tests {
             }
             .seal_slow(),
             tx_results: vec![Ok(tx_output)],
+            frame_receipts: Default::default(),
             storage_writes: vec![],
             account_diffs: vec![],
             published_preimages: vec![],

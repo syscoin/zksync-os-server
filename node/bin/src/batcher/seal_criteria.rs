@@ -203,6 +203,7 @@ mod tests {
         BlockOutput {
             header: Sealed::new_unchecked(header, B256::ZERO),
             tx_results: vec![],
+            frame_receipts: Default::default(),
             storage_writes: vec![],
             account_diffs: vec![],
             published_preimages: vec![],
