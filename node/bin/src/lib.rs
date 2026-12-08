@@ -182,6 +182,32 @@ fn check_private_replay_registration(
     Ok(())
 }
 
+/// Authenticates the private genesis selected by both the peer and ordinary RPC services.
+pub async fn verified_private_replay_profile(
+    tree: &dyn zksync_os_merkle_tree_api::MerkleTreeProver,
+    genesis: &zksync_os_genesis::GenesisState,
+    genesis_root: alloy::primitives::B256,
+    leaves: u64,
+    genesis_config: &config::GenesisConfig,
+    chain: &ZkChain<NodeProvider>,
+) -> anyhow::Result<zksync_os_network::version::ReplayProfile> {
+    use zksync_os_network::version::ReplayProfile;
+    anyhow::ensure!(
+        genesis.context.chain_id == 31337,
+        "wrong private frame chain"
+    );
+    let profile = private_replay_profile(tree, genesis_root)?;
+    let batch_zero = load_genesis_stored_batch_info(genesis, genesis_root, leaves).await?;
+    if profile == ReplayProfile::CanonicalFrames || chain.provider().requires_finalized_tag() {
+        // A restored EN may fetch genesis JSON from its main node, even when L1 has
+        // already executed later batches. Always bind that profile to registered batch zero.
+        let anchor = private_genesis_anchor(chain.provider()).await?;
+        let registered = chain.stored_batch_hash(0, anchor).await?;
+        check_private_replay_registration(profile, genesis_config, batch_zero.hash(), registered)?;
+    }
+    Ok(profile)
+}
+
 pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
     let BoundListeners {
         rpc: rpc_listener,
@@ -562,43 +588,28 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         ),
         None => (None, None, None),
     };
+    let replay_profile = if chain_id == 31337 {
+        verified_private_replay_profile(
+            &tree_db,
+            genesis.state().await,
+            genesis_root_hash,
+            genesis_root_leaves,
+            &config.genesis_config,
+            &l1_state.diamond_proxy_l1,
+        )
+        .await
+        .expect("could not verify private genesis registration")
+    } else {
+        zksync_os_network::version::ReplayProfile::Legacy
+    };
+    let registered_frame_genesis = (replay_profile
+        == zksync_os_network::version::ReplayProfile::CanonicalFrames)
+        .then_some(genesis_root_hash);
     let network = if config.network_config.enabled {
         tracing::info!("initializing p2p networking");
         let mut network_config: zksync_os_network::config::NetworkConfig =
             config.network_config.clone().into();
-        if chain_id == 31337 {
-            let batch_zero = load_genesis_stored_batch_info(
-                genesis.state().await,
-                genesis_root_hash,
-                genesis_root_leaves,
-            )
-            .await
-            .expect("private replay genesis commitment mismatch");
-            network_config.replay_profile = private_replay_profile(&tree_db, genesis_root_hash)
-                .expect("could not verify private replay genesis profile");
-            let chain = &l1_state.diamond_proxy_l1;
-            if network_config.replay_profile
-                == zksync_os_network::version::ReplayProfile::CanonicalFrames
-                || chain.provider().requires_finalized_tag()
-            {
-                // A restored EN can obtain genesis JSON from its main node. Bind the tree
-                // to registered batch zero even if the settlement frontier is already later.
-                let anchor = private_genesis_anchor(chain.provider())
-                    .await
-                    .expect("cannot anchor private replay registration");
-                let registered = chain
-                    .stored_batch_hash(0, anchor)
-                    .await
-                    .expect("cannot read registered genesis at the certified settlement head");
-                check_private_replay_registration(
-                    network_config.replay_profile,
-                    &config.genesis_config,
-                    batch_zero.hash(),
-                    registered,
-                )
-                .expect("private replay genesis registration mismatch");
-            }
-        }
+        network_config.replay_profile = replay_profile;
         let batch_verification_policy_config: BatchVerificationPolicyConfig =
             config.batch_verification_config.clone().into();
         let (network_service, bound_network_ports) = if node_role.is_main() {
@@ -1096,6 +1107,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         .build_client(zksync_os_tx_validators::policy_client::Component::Rpc);
     zksync_os_rpc::spawn(
         config.rpc_config.into(),
+        registered_frame_genesis,
         rpc_listener,
         chain_id,
         bridgehub_address,

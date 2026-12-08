@@ -31,6 +31,7 @@ const EIP_7966_TIMEOUT_CODE: i64 = 4;
 pub struct TxHandler<RpcStorage, Mempool> {
     config: RpcConfig,
     storage: RpcStorage,
+    frame_profile: zk_os_api_0_5_6::frame_profile::FrameProfile,
     chain_id: u64,
     mempool: Mempool,
     acceptance_state: watch::Receiver<TransactionAcceptanceState>,
@@ -53,6 +54,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
     pub fn new(
         config: RpcConfig,
         storage: RpcStorage,
+        frame_profile: zk_os_api_0_5_6::frame_profile::FrameProfile,
         chain_id: u64,
         mempool: Mempool,
         acceptance_state: watch::Receiver<TransactionAcceptanceState>,
@@ -63,6 +65,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
         Self {
             config,
             storage,
+            frame_profile,
             chain_id,
             mempool,
             acceptance_state,
@@ -121,6 +124,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 .config
                 .local_private_payments_genesis
                 .expect("checked above");
+            let selected_profile = self.frame_profile;
             let raw = tx_bytes.clone();
             let storage = self.storage.clone();
             let permit = self
@@ -152,7 +156,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 let profile =
                     frame_profile::from_marker(ctx.chain_id, state.read(key).unwrap_or_default().0);
                 anyhow::ensure!(
-                    profile == genesis_profile,
+                    profile == genesis_profile && profile == selected_profile,
                     "block-start frame profile mismatch"
                 );
                 if profile == FrameProfile::Canonical {
@@ -192,6 +196,11 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                         .unwrap_or(EthSendRawTransactionError::InvalidTransactionSignature)
                 })?
         } else {
+            if self.frame_profile == zk_os_api_0_5_6::frame_profile::FrameProfile::Canonical {
+                return Err(EthSendRawTransactionError::FrameRejected(anyhow::anyhow!(
+                    "the private canonical guest only admits type-6 user transactions"
+                )));
+            }
             let transaction = L2Envelope::decode_2718(&mut tx_bytes.as_ref())
                 .map_err(|_| EthSendRawTransactionError::FailedToDecodeSignedTransaction)?;
             (

@@ -381,13 +381,15 @@ async fn main() -> Result<()> {
     let arg = args.next();
     let reference_fees = arg.as_deref() == Some("--frame-fixture");
     let settlement_fixture = arg.as_deref() == Some("--frame-fixture-direct");
-    let registered_fixture = arg.as_deref() == Some("--frame-fixture-registered");
+    let ordinary_rpc = arg.as_deref() == Some("--frame-fixture-registered-rpc");
+    let registered_fixture = ordinary_rpc || arg.as_deref() == Some("--frame-fixture-registered");
     let general_frames = reference_fees
         || registered_fixture
         || settlement_fixture
         || arg.as_deref() == Some("--frame-fixture-priced");
     let initial_context = context(general_frames, reference_fees);
     let mut registration = None;
+    let mut rpc_contracts = None;
     let (mut state, spends) = if general_frames {
         let path = args
             .next()
@@ -427,6 +429,17 @@ async fn main() -> Result<()> {
             values: actual.genesis.storage_logs.iter().copied().collect(),
             preimages: actual.genesis.preimages.iter().cloned().collect(),
         };
+        if ordinary_rpc {
+            let bridgehub: Address = args
+                .next()
+                .context("specify the registered Bridgehub")?
+                .parse()?;
+            let supplier: Address = args
+                .next()
+                .context("specify the deployed BytecodeSupplier")?
+                .parse()?;
+            rpc_contracts = Some((std::path::PathBuf::from(genesis_path), bridgehub, supplier));
+        }
         registration = Some(actual);
     }
     let export_dir = if (settlement_fixture || registered_fixture)
@@ -640,10 +653,37 @@ async fn main() -> Result<()> {
     config.address = listen.to_string();
     config.local_private_payments_genesis = Some(expected);
     config.ordinary_fixture_max_blocks = Some(max_blocks);
-    let module =
-        zksync_os_rpc::ordinary_private_fixture_rpc(config, storage.clone(), pool.clone())?;
-    let http = ServerBuilder::default().build(listen).await?;
-    println!("PRIVATE_FIXTURE {} {expected}", http.local_addr()?);
+    let mut fixture_server = None;
+    let mut rpc_runtime = None;
+    let bound = if let Some((genesis_path, bridgehub, supplier)) = rpc_contracts {
+        let listener = tokio::net::TcpListener::bind(listen).await?;
+        let bound = listener.local_addr()?;
+        let runtime = reth_tasks::Runtime::test();
+        registration
+            .as_ref()
+            .context("missing registered fixture")?
+            .spawn_ordinary_rpc(
+                config,
+                listener,
+                storage.clone(),
+                pool.clone(),
+                &genesis_path,
+                bridgehub,
+                supplier,
+                &runtime,
+            )
+            .await?;
+        rpc_runtime = Some(runtime);
+        bound
+    } else {
+        let module =
+            zksync_os_rpc::ordinary_private_fixture_rpc(config, storage.clone(), pool.clone())?;
+        let http = ServerBuilder::default().build(listen).await?;
+        let bound = http.local_addr()?;
+        fixture_server = Some(http.start(module));
+        bound
+    };
+    println!("PRIVATE_FIXTURE {bound} {expected}");
     if registered_fixture {
         println!("PRIVATE_REGISTERED_GENESIS {hash} {expected}");
     } else if general_frames {
@@ -654,7 +694,7 @@ async fn main() -> Result<()> {
             })
         );
     }
-    let _server = http.start(module);
+    let _servers = (fixture_server, rpc_runtime);
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(seal_ms)).await;
         let mut stream = pool.best_transactions_stream();

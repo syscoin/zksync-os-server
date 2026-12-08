@@ -189,6 +189,83 @@ pub(super) async fn load(genesis_file: &Path, pointer: &Path) -> Result<Register
 }
 
 impl Registered {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn spawn_ordinary_rpc(
+        &self,
+        config: zksync_os_rpc::RpcConfig,
+        listener: tokio::net::TcpListener,
+        storage: super::Storage,
+        pool: impl zksync_os_mempool::subpools::l2::L2Subpool,
+        genesis_file: &Path,
+        bridgehub: Address,
+        supplier: Address,
+        runtime: &reth_tasks::Runtime,
+    ) -> Result<()> {
+        use alloy::network::EthereumWallet;
+        use std::sync::Arc;
+        use zksync_os_contract_interface::l1_discovery::L1State;
+        use zksync_os_network::version::ReplayProfile;
+        use zksync_os_provider::NodeProvider;
+        use zksync_os_types::TransactionAcceptanceState;
+
+        let origin = format!("http://127.0.0.1:{}", self.pointer.rpc_port);
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .wallet(EthereumWallet::default())
+                .connect_http(origin.parse()?),
+        )
+        .await?
+        .with_required_finalized_tag();
+        let chain = L1State::resolve_diamond_proxy_l1(provider.clone(), bridgehub, 31337).await?;
+        ensure!(
+            *chain.address() == self.pointer.diamond,
+            "wrong settlement diamond"
+        );
+        let (root, leaves) = storage
+            .tree
+            .root_info(0)?
+            .context("no registered fixture tree")?;
+        let profile = zksync_os_server::verified_private_replay_profile(
+            storage.tree.as_ref(),
+            &self.genesis,
+            root,
+            leaves,
+            &zksync_os_server::config::GenesisConfig {
+                chain_id: Some(31337),
+                bridgehub_address: Some(bridgehub),
+                bytecode_supplier_address: Some(supplier),
+                genesis_input_path: Some(genesis_file.into()),
+            },
+            &chain,
+        )
+        .await?;
+        ensure!(
+            profile == ReplayProfile::CanonicalFrames,
+            "expected registered canonical frame genesis"
+        );
+        let (_, accepting) = tokio::sync::watch::channel(TransactionAcceptanceState::Accepting);
+        let (_, pending) = tokio::sync::watch::channel(None);
+        zksync_os_rpc::spawn(
+            config,
+            Some(root),
+            listener,
+            31337,
+            bridgehub,
+            supplier,
+            storage,
+            pool,
+            Arc::new(FileGenesisInputSource::new(genesis_file.into())),
+            accepting,
+            pending,
+            None,
+            provider.erased(),
+            None,
+            runtime,
+            std::future::ready(()),
+        )
+        .await
+    }
+
     pub(super) async fn verify_worker(
         &self,
         pins_path: &Path,
