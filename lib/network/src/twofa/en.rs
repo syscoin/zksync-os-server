@@ -3,12 +3,13 @@ use super::wire::Zks2faMessage;
 use crate::service::{PeerVerifyBatch, PeerVerifyBatchResult};
 use crate::wire::auth::{VerifierAuth, verifier_auth_prehash};
 use alloy::primitives::bytes::BytesMut;
-use alloy::signers::{SignerSync, local::PrivateKeySigner};
+use alloy::signers::SignerSync;
 use futures::{Stream, StreamExt};
 use reth_network_peers::PeerId;
 use secrecy::ExposeSecret;
 use std::str::FromStr;
 use tokio::sync::{broadcast, mpsc};
+use zksync_os_crypto::host_signer::HostSigningKey;
 
 /// Background task that drives the external-node side of a `zks_2fa` connection.
 ///
@@ -46,7 +47,9 @@ async fn perform_verifier_handshake(
         return Err(());
     }
 
-    let signer = match PrivateKeySigner::from_str(config.signing_key.expose_secret()) {
+    let signer = match HostSigningKey::from_str(config.signing_key.expose_secret())
+        .map(HostSigningKey::into_signer)
+    {
         Ok(signer) => signer,
         Err(error) => {
             tracing::info!(%error, "invalid verifier signing key; terminating");

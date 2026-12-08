@@ -1,7 +1,7 @@
 use crate::verifier::metrics::BATCH_VERIFICATION_RESPONDER_METRICS;
 use crate::verify_batch_wire::{VerificationRequest, normalized_commit_data};
 use alloy::primitives::Address;
-use alloy::signers::local::PrivateKeySigner;
+use alloy::signers::local::LocalSigner;
 use async_trait::async_trait;
 use block_cache::BlockCache;
 use secrecy::{ExposeSecret, SecretString};
@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use zksync_os_batch_types::{BatchSignature, PendingBatchInfo};
 use zksync_os_contract_interface::l1_discovery::{BatchVerificationSL, L1State};
+use zksync_os_crypto::host_signer::HostSigningKey;
 use zksync_os_merkle_tree::{MerkleTree, RocksDBWrapper};
 use zksync_os_native_pig::{NativeBatchBlock, generate_batch_run, generate_syscoin_poda_batch_run};
 use zksync_os_network::{
@@ -31,7 +32,7 @@ pub struct BatchVerificationResponder<Finality, ReadState> {
     chain_id: u64,
     diamond_proxy: Address,
     l1_state: L1State,
-    signer: PrivateKeySigner,
+    signer: LocalSigner<HostSigningKey>,
     // `Arc` so verification requests can hand the blocks to a blocking task without
     // deep-cloning replay records and tree data.
     block_cache: BlockCache<Finality, Arc<TreeBlock>>,
@@ -68,7 +69,8 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone>
         verify_request_rx: mpsc::Receiver<PeerVerifyBatch>,
         outgoing_verify_results: broadcast::Sender<PeerVerifyBatchResult>,
     ) -> Self {
-        let signer = PrivateKeySigner::from_str(private_key.expose_secret())
+        let signer = HostSigningKey::from_str(private_key.expose_secret())
+            .map(HostSigningKey::into_signer)
             .expect("Invalid batch verification private key");
         if let BatchVerificationSL::Enabled(l1_config) = l1_state.batch_verification.clone()
             && !l1_config.validators.contains(&signer.address())
@@ -485,7 +487,9 @@ mod tests {
                 &protocol_version,
             )
             .unwrap();
-        let expected_signer = PrivateKeySigner::from_str(PRIVATE_KEY).unwrap().address();
+        let expected_signer = alloy::signers::local::PrivateKeySigner::from_str(PRIVATE_KEY)
+            .unwrap()
+            .address();
         assert_eq!(*validated.signer(), expected_signer);
     }
 

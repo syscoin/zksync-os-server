@@ -1,6 +1,7 @@
 use alloy::primitives::{Address, B256, Signature as AlloySignature, SignatureError, U256};
 use alloy::signers::Signer;
-use alloy::signers::local::PrivateKeySigner;
+use alloy::signers::k256::ecdsa::{RecoveryId, Signature, signature::hazmat::PrehashSigner};
+use alloy::signers::local::LocalSigner;
 use alloy::sol;
 use alloy::sol_types::{Eip712Domain, SolStruct};
 use serde::{Deserialize, Serialize};
@@ -58,14 +59,14 @@ pub struct BatchSignature(AlloySignature);
 
 impl BatchSignature {
     /// Sign a batch for `commitBatchesMultisig`
-    pub async fn sign_batch(
+    pub async fn sign_batch<C: PrehashSigner<(Signature, RecoveryId)> + Send + Sync>(
         prev_batch_info: &StoredBatchInfo,
         commit_batch_info: &CommitBatchInfo,
         diamond_proxy: Address,
         sl_chain_id: u64,
         multisig_committer: Address,
         protocol_version: &ProtocolSemanticVersion,
-        private_key: &PrivateKeySigner,
+        private_key: &LocalSigner<C>,
     ) -> Self {
         let digest = eip712_multisig_digest(
             prev_batch_info,

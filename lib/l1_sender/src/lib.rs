@@ -1541,8 +1541,8 @@ mod tests {
     use alloy::providers::ProviderBuilder;
     use alloy::rpc::json_rpc::ErrorPayload;
     use alloy::rpc::types::{Block, Header};
-    use alloy::signers::k256::ecdsa::SigningKey;
     use alloy::transports::mock::Asserter;
+    use zksync_os_operator_signer::HostSigningKey;
     use zksync_os_operator_signer::SignerConfig;
     use zksync_os_provider::NodeProvider;
 
@@ -1579,7 +1579,7 @@ mod tests {
             provider,
             config: L1SenderConfig {
                 operator_signer: SignerConfig::Local(
-                    SigningKey::from_slice(&[1_u8; 32]).expect("valid test signing key"),
+                    HostSigningKey::from_slice(&[1_u8; 32]).expect("valid test signing key"),
                 ),
                 fee_config: L1SenderFeeConfig {
                     max_fee_per_gas_wei: 1,

@@ -7,10 +7,10 @@ use crate::config::ProviderConfig;
 use alloy::network::EthereumWallet;
 use alloy::providers::ProviderBuilder;
 use alloy::rpc::client::RpcClient;
-use alloy::signers::local::PrivateKeySigner;
 use std::time::Duration;
 use tower::ServiceBuilder;
 use vise::{EncodeLabelSet, EncodeLabelValue};
+use zksync_os_crypto::host_signer::HostSigningKey;
 use zksync_os_provider::NodeProvider;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EncodeLabelValue, EncodeLabelSet)]
@@ -50,7 +50,7 @@ pub(crate) async fn build_node_provider(
         .expect("failed to connect to L1 api")
         .with_poll_interval(config.rpc_poll_interval);
     let provider = ProviderBuilder::new()
-        .wallet(EthereumWallet::new(PrivateKeySigner::random()))
+        .wallet(EthereumWallet::new(HostSigningKey::random().into_signer()))
         .connect_client(client);
     NodeProvider::new_with_features(
         provider,

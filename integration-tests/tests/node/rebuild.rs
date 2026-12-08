@@ -4,7 +4,7 @@ use alloy::primitives::{Address, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::types::TransactionReceipt;
 use alloy::rpc::types::TransactionRequest;
-use alloy::signers::local::{LocalSigner, PrivateKeySigner};
+use alloy::signers::local::LocalSigner;
 use anyhow::Context;
 use backon::{ConstantBuilder, Retryable};
 use std::num::NonZeroU64;
@@ -23,7 +23,7 @@ use zksync_os_integration_tests::{
     CURRENT_TO_L1, StoppedTester, TestEnvironment, Tester, test_multisetup,
 };
 use zksync_os_l1_watcher::fetch_live_committed_batch;
-use zksync_os_operator_signer::SignerConfig;
+use zksync_os_operator_signer::{HostSigningKey, SignerConfig};
 use zksync_os_server::config::{RebuildBounds, RebuildConfig};
 
 const BLOCKS_TO_MINE_BEFORE_REBUILD: u64 = 10;
@@ -147,11 +147,7 @@ fn make_reverter_config(stopped: &StoppedTester) -> anyhow::Result<SignerConfig>
         .chain_id
         .context("chain_id missing from config")?;
     let operator_sk = load_reverter_private_key(stopped.chain_layout(), chain_id)?;
-    Ok(SignerConfig::Local(
-        PrivateKeySigner::from_str(&operator_sk)?
-            .credential()
-            .clone(),
-    ))
+    Ok(SignerConfig::Local(HostSigningKey::from_str(&operator_sk)?))
 }
 
 /// Sends throwaway L2 transactions on `tester` until `predicate` holds for the L1 state, polling
