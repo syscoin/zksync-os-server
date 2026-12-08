@@ -33,6 +33,7 @@ struct Settlement {
     minor: AtomicU64,
     scheme: AtomicU64,
     certificate: AtomicU64,
+    conflicting_height: AtomicU64,
     tag_requests: AtomicU64,
     scans: Mutex<Vec<(Value, Value)>>,
     state_reads: Mutex<Vec<Value>>,
@@ -169,11 +170,20 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
                             }
                             n
                         }
+                        Some(tag) if tag.starts_with("0x") => {
+                            u64::from_str_radix(&tag[2..], 16).unwrap()
+                        }
                         _ => return error(),
                     };
                     let mut b: Block = Block::default();
                     b.header.inner.number = number;
                     b.header.hash = B256::repeat_byte(number as u8);
+                    if params[0] != "finalized"
+                        && number != 0
+                        && seen.conflicting_height.load(Ordering::SeqCst) == number
+                    {
+                        b.header.hash = B256::repeat_byte(250);
+                    }
                     json!(b)
                 }
                 "eth_getCode" => {
@@ -201,8 +211,22 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
                             json!(genesis_hash)
                         }
                     } else if selector == IZKChain::getTotalBatchesExecutedCall::SELECTOR {
+                        let height = if let Some(hash) = params[1].get("blockHash") {
+                            serde_json::from_value::<B256>(hash.clone()).unwrap()[0] as u64
+                        } else {
+                            params[1]
+                                .as_str()
+                                .and_then(|tag| tag.strip_prefix("0x"))
+                                .and_then(|number| u64::from_str_radix(number, 16).ok())
+                                .unwrap_or(u64::MAX)
+                        };
                         json!(B256::from(
-                            U256::from(seen.executed.load(Ordering::SeqCst)).to_be_bytes::<32>()
+                            U256::from(if height < 11 {
+                                0
+                            } else {
+                                seen.executed.load(Ordering::SeqCst)
+                            })
+                            .to_be_bytes::<32>()
                         ))
                     } else if selector == IZKChain::getProtocolVersionCall::SELECTOR {
                         json!(B256::from(
@@ -340,6 +364,7 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
             block_range: 1..=50,
         },
         execute_sl_block_number: Some(99),
+        execute_sl_block_hash: None,
     });
     let batches = open_batch_history(temp.path(), &direct);
     assert_eq!(batches.latest_batch(), 0);
@@ -357,6 +382,7 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
         state.diamond_proxy_l1.clone(),
         commits,
         frontier.clone(),
+        Arc::new(batches.clone()),
     )
     .await
     .unwrap();
@@ -403,6 +429,7 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
     }
     let hash = executed_fixture(&network, address);
     *network.persisted_hash.lock().unwrap() = hash;
+    network.executed.store(1, Ordering::SeqCst);
     network.certificate.store(11, Ordering::SeqCst);
     wait_until(|| {
         frontier.get_finality_status().last_finalized_executed_block == 1
@@ -412,6 +439,7 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
     let batch = batches.get_batch_by_number(1).unwrap().unwrap();
     assert_eq!(batch.block_range, 1..=1);
     assert_eq!(batch.execute_sl_block_number, Some(11));
+    assert_eq!(batch.execute_sl_block_hash, Some(B256::repeat_byte(11)));
     assert_eq!(batch.hash(), hash);
     assert_eq!(
         legacy_history
@@ -433,6 +461,37 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
     );
     execute.abort();
     persist.abort();
+    let chain = &state.diamond_proxy_l1;
+    let tip = (11, B256::repeat_byte(11));
+    let missing =
+        zksync_os_l1_watcher::util::check_certified_execution_scan(chain, 10, 11, tip, &[])
+            .await
+            .unwrap_err();
+    assert!(missing.to_string().contains("certified batch count"));
+    network.conflicting_height.store(10, Ordering::SeqCst);
+    let logs: Vec<_> = network
+        .logs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|log| log.block_number >= Some(10))
+        .cloned()
+        .collect();
+    let wrong =
+        zksync_os_l1_watcher::util::check_certified_execution_scan(chain, 10, 11, tip, &logs)
+            .await
+            .unwrap_err();
+    assert!(wrong.to_string().contains("disagrees with certified scan"));
+    network.conflicting_height.store(11, Ordering::SeqCst);
+    assert!(
+        validate_persisted_direct_frontier(chain, &batches)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("noncanonical execution anchor")
+    );
+    network.conflicting_height.store(0, Ordering::SeqCst);
+    network.executed.store(0, Ordering::SeqCst);
     assert!(
         validate_persisted_direct_frontier(&state.diamond_proxy_l1, &batches)
             .await

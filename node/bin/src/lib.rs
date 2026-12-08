@@ -133,6 +133,7 @@ const STATE_TREE_DB_NAME: &str = "tree";
 const PRIORITY_TREE_DB_NAME: &str = "priority_txs_tree";
 const REPOSITORY_DB_NAME: &str = "repository";
 const BATCH_DB_NAME: &str = "batch";
+const CERTIFIED_BATCH_DB: &str = "batch-certified-v2";
 pub const INTERNAL_CONFIG_FILE_NAME: &str = "internal_config.json";
 
 pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
@@ -231,7 +232,14 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
 
     let l1_provider = settlement_provider_for_protocol(
         &diamond_proxy_l1,
-        config.batcher_config.direct_poda_rehearsal.is_some(),
+        config.l1_watcher_config.require_finalized_tag
+            || config.batcher_config.direct_poda_rehearsal.is_some()
+            || config
+                .general_config
+                .rocks_db_path
+                .join(CERTIFIED_BATCH_DB)
+                .try_exists()
+                .expect("cannot check certified batch history"),
     )
     .await
     .expect("failed to determine settlement finality policy");
@@ -611,6 +619,11 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
     let (commit_submitted_tx, commit_submitted_rx) = watch::channel(commit_submitted_init);
 
     tracing::info!("Initializing L1 Watchers");
+    let persistent_batch_storage =
+        open_batch_history(&config.general_config.rocks_db_path, &l1_provider);
+    validate_persisted_direct_frontier(&l1_state.diamond_proxy_l1, &persistent_batch_storage)
+        .await
+        .expect("persisted batch history disagrees with finalized settlement");
     runtime.spawn_critical_task(
         "l1 commit watcher",
         L1CommitWatcher::create_watcher(
@@ -649,6 +662,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
             node_startup_state.l1_state.diamond_proxy_l1.clone(),
             committed_batch_provider.clone(),
             finality_storage.clone(),
+            Arc::new(persistent_batch_storage.clone()),
         )
         .await
         .expect("failed to start finalized L1 execute watcher")
@@ -800,11 +814,6 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         effective_pubdata_mode,
     );
 
-    let persistent_batch_storage =
-        open_batch_history(&config.general_config.rocks_db_path, &l1_provider);
-    validate_persisted_direct_frontier(&l1_state.diamond_proxy_l1, &persistent_batch_storage)
-        .await
-        .expect("persisted batch history disagrees with finalized settlement");
     let rpc_storage = RpcStorage::new(
         repositories.clone(),
         block_replay_storage.clone(),
@@ -1109,7 +1118,7 @@ fn open_batch_history(root: &Path, provider: &NodeProvider) -> ExecutedBatchStor
     // The old index has no certificate provenance, including for execution heights of
     // older rows. Rebuild this derived index from canonical L1 logs once on direct nodes.
     let directory = if provider.requires_finalized_tag() {
-        "batch-certified-v1"
+        CERTIFIED_BATCH_DB
     } else {
         BATCH_DB_NAME
     };
@@ -1140,6 +1149,25 @@ async fn validate_persisted_direct_frontier(
         batch.hash() == diamond.stored_batch_hash(number, block).await?,
         "persisted batch {number} differs from the canonical commitment at {}",
         head.hash
+    );
+    let height = batch
+        .execute_sl_block_number
+        .context("certified execution height missing")?;
+    let hash = batch
+        .execute_sl_block_hash
+        .context("certified execution hash missing")?;
+    anyhow::ensure!(
+        height <= head.number
+            && diamond
+                .provider()
+                .get_block_by_number(height.into())
+                .await?
+                .is_some_and(|block| block.header.hash == hash)
+            && diamond
+                .get_total_batches_executed(BlockId::hash_canonical(hash))
+                .await?
+                >= number,
+        "persisted batch {number} has a noncanonical execution anchor at height {height}"
     );
     Ok(())
 }

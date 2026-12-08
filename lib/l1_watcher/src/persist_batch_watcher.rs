@@ -99,6 +99,10 @@ impl<BatchStorage: WriteBatch> L1PersistBatchWatcher<BatchStorage> {
             committed.commit_info.l2_da_commitment_scheme,
         )
         .map_err(L1WatcherError::Other)?;
+        if provider.requires_finalized_tag() {
+            util::validate_commit_report(&committed.commit_info, &report)
+                .map_err(L1WatcherError::Other)?;
+        }
 
         Ok(DiscoveredCommittedBatch {
             batch_info: committed.into_stored(),
@@ -226,11 +230,15 @@ impl<BatchStorage: WriteBatch> ProcessRawEvents for L1PersistBatchWatcher<BatchS
                         );
                         self.batch_storage.write(PersistedBatch {
                             committed_batch,
+                            execute_sl_block_hash: provider
+                                .requires_finalized_tag()
+                                .then(|| log.block_hash.expect("indexed execute log without hash")),
                             execute_sl_block_number: Some(
                                 log.block_number.expect("Missing block number in log"),
                             ),
                         });
-                    } else if self.last_processed_commit_batch == self.last_persisted_batch_on_start
+                    } else if !provider.requires_finalized_tag()
+                        && self.last_processed_commit_batch == self.last_persisted_batch_on_start
                     {
                         // No `ReportCommittedBatchRangeZKsyncOS` event was processed yet, it is very likely that the batch is legacy
                         // i.e. block range was not reported for it. Skip this batch.

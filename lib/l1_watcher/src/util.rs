@@ -5,7 +5,9 @@ use alloy::primitives::{B256, BlockNumber, Log, TxHash, U256};
 use alloy::providers::Provider;
 use alloy::rpc::types::Filter;
 use alloy::sol_types::SolEvent;
+use anyhow::Context;
 use backon::{ConstantBuilder, Retryable};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use zksync_os_batch_types::{CommittedBatchInfo, DiscoveredCommittedBatch};
@@ -268,22 +270,31 @@ pub async fn reported_executed_batch(
         // The batch used the network's previous DA scheme. Its existing finality policy applies.
         return Ok(None);
     }
-    anyhow::ensure!(
-        committed.commit_info.first_block_number == Some(report.firstBlockNumber)
-            && committed.commit_info.last_block_number == Some(report.lastBlockNumber),
-        "committed calldata and reported block range disagree for batch {batch}"
-    );
+    validate_commit_report(&committed.commit_info, &report)?;
     let stored = committed.into_stored();
     anyhow::ensure!(
-        report.batchNumber == batch
-            && report.firstBlockNumber <= report.lastBlockNumber
-            && chain.stored_batch_hash(batch, anchor).await? == stored.hash(),
+        chain.stored_batch_hash(batch, anchor).await? == stored.hash(),
         "canonical commit for executed batch {batch} disagrees with settlement"
     );
     Ok(Some(DiscoveredCommittedBatch {
         batch_info: stored,
         block_range: report.firstBlockNumber..=report.lastBlockNumber,
     }))
+}
+
+pub(crate) fn validate_commit_report(
+    commit: &CommitBatchInfo,
+    report: &ReportCommittedBatchRangeZKsyncOS,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        commit.batch_number == report.batchNumber
+            && report.firstBlockNumber <= report.lastBlockNumber
+            && commit.first_block_number == Some(report.firstBlockNumber)
+            && commit.last_block_number == Some(report.lastBlockNumber),
+        "committed calldata and reported block range disagree for batch {}",
+        commit.batch_number
+    );
+    Ok(())
 }
 
 pub(crate) fn require_poda_finality(
@@ -307,6 +318,85 @@ pub(crate) fn validate_execution_event(
             && batch.batch_info.commitment == event.commitment,
         "execute event disagrees with committed batch {}",
         batch.number()
+    );
+    Ok(())
+}
+
+/// Check a complete execution-log window before changing the frontier or cursor. The
+/// settlement provider must serve one coherent history; these checks detect observable
+/// inconsistencies, including an empty log response despite a certified counter change.
+pub async fn check_certified_execution_scan(
+    chain: &ZkChain<NodeProvider>,
+    from: u64,
+    to: u64,
+    certified: (u64, B256),
+    logs: &[alloy::rpc::types::Log],
+) -> anyhow::Result<()> {
+    let (tip, tip_hash) = certified;
+    anyhow::ensure!(
+        from <= to && to <= tip,
+        "execution scan outside certified history"
+    );
+    let mut expected = BTreeMap::from([(tip, tip_hash)]);
+    for log in logs {
+        let height = log.block_number.context("missing settlement log height")?;
+        let hash = log.block_hash.context("missing settlement log hash")?;
+        anyhow::ensure!(
+            !log.removed && (from..=to).contains(&height) && log.address() == *chain.address(),
+            "invalid settlement log in certified scan"
+        );
+        if let Some(previous) = expected.insert(height, hash) {
+            anyhow::ensure!(
+                previous == hash,
+                "conflicting block hashes at settlement height {height}"
+            );
+        }
+    }
+    let canonical_hash = async |height: u64| -> anyhow::Result<B256> {
+        Ok(chain
+            .provider()
+            .get_block_by_number(height.into())
+            .await?
+            .context("missing settlement block")?
+            .header
+            .hash)
+    };
+    for (&height, &hash) in &expected {
+        anyhow::ensure!(
+            canonical_hash(height).await? == hash,
+            "settlement RPC disagrees with certified scan at height {height}"
+        );
+    }
+    let executed = async |height: u64| -> anyhow::Result<u64> {
+        let hash = match expected.get(&height) {
+            Some(hash) => *hash,
+            None => canonical_hash(height).await?,
+        };
+        let anchor = BlockId::hash_canonical(hash);
+        if !chain.code_exists_at_block(anchor).await? {
+            return Ok(0);
+        }
+        Ok(chain.get_total_batches_executed(anchor).await?)
+    };
+    let mut count = if from == 0 {
+        0
+    } else {
+        executed(from - 1).await?
+    };
+    for log in logs
+        .iter()
+        .filter(|log| log.topic0() == Some(&IExecutor::BlockExecution::SIGNATURE_HASH))
+    {
+        count = count.checked_add(1).context("execution count overflow")?;
+        let event = IExecutor::BlockExecution::decode_log(&log.inner)?.data;
+        anyhow::ensure!(
+            event.batchNumber == U256::from(count),
+            "missing or reordered execution event for batch {count}"
+        );
+    }
+    anyhow::ensure!(
+        count == executed(to).await?,
+        "execution logs disagree with the certified batch count at block {to}"
     );
     Ok(())
 }
