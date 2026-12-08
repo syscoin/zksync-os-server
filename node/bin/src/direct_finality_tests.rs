@@ -32,6 +32,7 @@ struct Settlement {
     commit_history: Mutex<Vec<(u64, u64)>>,
     legacy_numeric_only: AtomicBool,
     change_anchor_on_tx_read: AtomicBool,
+    extend_tip_on_tx_read: AtomicU64,
     persisted_hash: Mutex<B256>,
     minor: AtomicU64,
     anchored_version_reads: AtomicU64,
@@ -282,6 +283,10 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
                     if seen.change_anchor_on_tx_read.swap(false, Ordering::SeqCst) {
                         seen.conflicting_height
                             .store(seen.latest.load(Ordering::SeqCst), Ordering::SeqCst);
+                    }
+                    let extension = seen.extend_tip_on_tx_read.swap(0, Ordering::SeqCst);
+                    if extension != 0 {
+                        seen.latest.store(extension, Ordering::SeqCst);
                     }
                     let mut transaction = seen.transaction.lock().unwrap().clone();
                     if params[0] == json!(B256::repeat_byte(8)) {
@@ -603,7 +608,8 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
     let _ = old.await;
     network.minor.store(30, Ordering::SeqCst);
     let missing_report = tokio::spawn(
-        L1PersistBatchWatcher::create_watcher(config, chain.clone(), history.clone()).run(()),
+        L1PersistBatchWatcher::create_watcher(config.clone(), chain.clone(), history.clone())
+            .run(()),
     );
     assert!(
         tokio::time::timeout(Duration::from_secs(5), missing_report)
@@ -643,6 +649,18 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
         ));
         events.reverse();
     }
+    network.scans.lock().unwrap().clear();
+    L1PersistBatchWatcher::create_watcher(config, chain.clone(), batches.clone())
+        .resolve(())
+        .await
+        .unwrap();
+    {
+        let scans = network.scans.lock().unwrap();
+        assert!(!scans.is_empty());
+        assert!(scans.iter().all(|(_, to)| {
+            u64::from_str_radix(to.as_str().unwrap().trim_start_matches("0x"), 16).unwrap() <= 11
+        }));
+    }
     let (found, tx) = zksync_os_l1_watcher::fetch_live_committed_batch(chain, 1, 2)
         .await
         .unwrap();
@@ -668,7 +686,81 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
         tx
     );
     network.legacy_numeric_only.store(false, Ordering::SeqCst);
-    network.commit_history.lock().unwrap().push((12, 0));
+    let prior_tip = network.latest.load(Ordering::SeqCst);
+    network
+        .extend_tip_on_tx_read
+        .store(prior_tip + 1, Ordering::SeqCst);
+    // A later native block with normal progress does not invalidate the commit.
+    assert_eq!(
+        zksync_os_l1_watcher::fetch_live_committed_batch(chain, 1, 2)
+            .await
+            .unwrap()
+            .1,
+        tx
+    );
+    network.logs.lock().unwrap().push(log_at(
+        address,
+        prior_tip + 2,
+        IExecutor::BlocksRevert {
+            totalBatchesCommitted: U256::ZERO,
+            totalBatchesVerified: U256::ZERO,
+            totalBatchesExecuted: U256::ZERO,
+        },
+    ));
+    network
+        .commit_history
+        .lock()
+        .unwrap()
+        .extend([(prior_tip + 2, 0), (prior_tip + 3, 1)]);
+    {
+        let mut logs = network.logs.lock().unwrap();
+        let replacement: Vec<_> = logs
+            .iter()
+            .filter(|log| log.block_number == Some(10))
+            .cloned()
+            .map(|mut log| {
+                let at = prior_tip + 3;
+                log.block_number = Some(at);
+                log.block_hash = Some(B256::repeat_byte(at as u8));
+                log.transaction_hash = Some(B256::repeat_byte(at as u8));
+                log
+            })
+            .collect();
+        logs.extend(replacement);
+    }
+    network
+        .extend_tip_on_tx_read
+        .store(prior_tip + 3, Ordering::SeqCst);
+    // The original tip remains canonical and the stored hash and latest counter are unchanged.
+    assert!(
+        zksync_os_l1_watcher::fetch_live_committed_batch(chain, 1, 2)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("was reverted after the commit snapshot")
+    );
+    // Repeat this scripted history through the startup sweep, including the delayed transaction read.
+    network.latest.store(prior_tip + 1, Ordering::SeqCst);
+    network
+        .extend_tip_on_tx_read
+        .store(prior_tip + 3, Ordering::SeqCst);
+    let mut loaded = state.clone();
+    loaded.last_committed_batch = 1;
+    loaded.last_proved_batch = 1;
+    loaded.last_executed_batch = 1;
+    loaded.last_finalized_executed_batch = 1;
+    assert!(
+        CommittedBatchProvider::new(&runtime, &loaded, 2, async || genesis.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("was reverted after the commit snapshot")
+    );
+    network
+        .commit_history
+        .lock()
+        .unwrap()
+        .push((prior_tip + 3, 0));
     assert!(
         zksync_os_l1_watcher::fetch_live_committed_batch(chain, 1, 2)
             .await

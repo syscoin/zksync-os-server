@@ -167,40 +167,88 @@ pub(crate) async fn find_l1_commit_block_at(
     let committed_at = |height: u64| async move {
         Ok(zk_chain.get_total_batches_committed(height.into()).await? >= batch_number)
     };
-    let filter = Filter::new()
-        .address(*zk_chain.address())
-        .event_signature(IExecutor::BlocksRevert::SIGNATURE_HASH);
-    let revert_in = |start, end| {
-        let filter = filter.clone().from_block(start).to_block(end);
-        let provider = &provider;
-        async move {
-            let mut latest = None;
-            for log in provider.get_logs(&filter).await? {
-                let height = log.block_number.context("revert log without height")?;
-                anyhow::ensure!(
-                    !log.removed
-                        && log.address() == *zk_chain.address()
-                        && (start..=end).contains(&height),
-                    "revert outside requested canonical logs"
-                );
-                let reverted = IExecutor::BlocksRevert::decode_log(&log.inner)?.data;
-                if reverted.totalBatchesCommitted < batch_number {
-                    latest = Some(height.max(latest.unwrap_or(height)));
-                }
-            }
-            Ok(latest)
-        }
-    };
     let height = live_commit_height(
         deployment,
         tip.number,
         max_blocks_per_query,
         committed_at,
-        revert_in,
+        |start, end| last_batch_revert(&provider, *zk_chain.address(), batch_number, start, end),
     )
     .await?;
     ensure_commit_anchor(zk_chain, tip).await?;
     Ok((height, live_hash))
+}
+
+async fn last_batch_revert(
+    provider: &NodeProvider,
+    diamond: Address,
+    batch: u64,
+    start: u64,
+    end: u64,
+) -> anyhow::Result<Option<u64>> {
+    let filter = Filter::new()
+        .address(diamond)
+        .event_signature(IExecutor::BlocksRevert::SIGNATURE_HASH)
+        .from_block(start)
+        .to_block(end);
+    let mut latest = None;
+    for log in provider.get_logs(&filter).await? {
+        let height = log.block_number.context("revert log without height")?;
+        anyhow::ensure!(
+            !log.removed && log.address() == diamond && (start..=end).contains(&height),
+            "revert outside requested canonical logs"
+        );
+        let reverted = IExecutor::BlocksRevert::decode_log(&log.inner)?.data;
+        if reverted.totalBatchesCommitted < batch {
+            latest = Some(height.max(latest.unwrap_or(height)));
+        }
+    }
+    Ok(latest)
+}
+
+/// A new block can replace an identical commitment while the old snapshot remains canonical.
+pub(crate) async fn advance_commit_snapshot(
+    chain: &ZkChain<NodeProvider>,
+    previous: &Header,
+    last_batch: u64,
+    window: u64,
+) -> anyhow::Result<Header> {
+    anyhow::ensure!(window > 0, "zero L1 log query window");
+    let provider = chain.provider().clone().without_logs_cache();
+    let mut checked = previous.clone();
+    // A long log query may itself span new blocks. Take another head observation before
+    // returning, and fail closed if repeated extensions outrun this lookup.
+    for _ in 0..4 {
+        let current = commit_search_tip(chain).await?;
+        ensure_commit_anchor(chain, &checked).await?;
+        anyhow::ensure!(
+            current.number >= checked.number,
+            "settlement tip moved backwards"
+        );
+        if current.number == checked.number {
+            anyhow::ensure!(
+                current.hash == checked.hash,
+                "settlement anchor changed during commit lookup"
+            );
+            return Ok(current);
+        }
+        let mut start = checked.number + 1;
+        loop {
+            let end = current.number.min(start.saturating_add(window - 1));
+            anyhow::ensure!(
+                last_batch_revert(&provider, *chain.address(), last_batch, start, end)
+                    .await?
+                    .is_none(),
+                "batch {last_batch} was reverted after the commit snapshot; retry with the new history"
+            );
+            if end == current.number {
+                break;
+            }
+            start = end + 1;
+        }
+        checked = current;
+    }
+    anyhow::bail!("settlement tip kept advancing during commit lookup; retry with the new history")
 }
 
 async fn live_commit_height<C, R>(

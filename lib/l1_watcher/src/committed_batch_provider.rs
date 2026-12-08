@@ -2,7 +2,7 @@ use crate::util;
 use alloy::eips::BlockId;
 use alloy::primitives::{Address, B256, BlockNumber, TxHash};
 use alloy::providers::Provider;
-use alloy::rpc::types::{Filter, Log};
+use alloy::rpc::types::{Filter, Header, Log};
 use alloy::sol_types::SolEvent;
 use anyhow::Context;
 use futures::stream::{self, StreamExt};
@@ -182,7 +182,16 @@ impl CommittedBatchProvider {
         swept: &StartupCommits,
         batch_numbers: Vec<u64>,
     ) -> anyhow::Result<()> {
-        stream::iter(batch_numbers)
+        let Some(&last_batch) = batch_numbers.iter().max() else {
+            return Ok(());
+        };
+        let tip = swept
+            .tip
+            .as_ref()
+            .context("missing startup commit snapshot")?;
+        let anchor = util::commit_read_block(&self.diamond_proxy_l1, tip);
+        let mut verified = tip.clone();
+        let mut groups = stream::iter(batch_numbers)
             .map(|batch_number| async move {
                 let swept_commit = swept.commits.get(&batch_number).with_context(|| {
                     format!(
@@ -206,7 +215,7 @@ impl CommittedBatchProvider {
                 // checks the decoded calldata and commitment.
                 let live_hash = self
                     .diamond_proxy_l1
-                    .stored_batch_hash(batch_number, swept.anchor)
+                    .stored_batch_hash(batch_number, anchor)
                     .await?;
                 anyhow::ensure!(
                     batch_info.hash() == live_hash,
@@ -217,27 +226,37 @@ impl CommittedBatchProvider {
                     batch_number,
                     "discovered committed batch {batch_number} on startup"
                 );
-                self.insert_with_commit_location(
+                anyhow::Ok((
                     DiscoveredCommittedBatch {
                         batch_info,
                         block_range: swept_commit.block_range.clone(),
                     },
                     swept_commit.l1_block_number,
-                );
-                anyhow::Ok(())
+                ))
             })
             .buffer_unordered(INIT_MAX_PARALLEL_BATCH_FETCHES)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<anyhow::Result<Vec<_>>>()?;
+            .chunks(INIT_MAX_PARALLEL_BATCH_FETCHES);
+        while let Some(group) = groups.next().await {
+            let group = group.into_iter().collect::<anyhow::Result<Vec<_>>>()?;
+            verified = util::advance_commit_snapshot(
+                &self.diamond_proxy_l1,
+                &verified,
+                last_batch,
+                swept.window,
+            )
+            .await?;
+            for (batch, location) in group {
+                self.insert_with_commit_location(batch, location);
+            }
+        }
         Ok(())
     }
 }
 
 struct StartupCommits {
     commits: HashMap<u64, SweptCommit>,
-    anchor: BlockId,
+    tip: Option<Header>,
+    window: u64,
 }
 
 /// Locates the live commits of all `batch_numbers` with one predicate search and one chunked
@@ -256,7 +275,8 @@ async fn sweep_startup_commits(
     }) else {
         return Ok(StartupCommits {
             commits: HashMap::new(),
-            anchor: BlockId::latest(),
+            tip: None,
+            window: max_blocks_per_query,
         });
     };
 
@@ -282,7 +302,11 @@ async fn sweep_startup_commits(
     let commits =
         sweep_committed_batch_events(diamond_proxy_l1, from_block, max_blocks_per_query, &tip)
             .await?;
-    Ok(StartupCommits { commits, anchor })
+    Ok(StartupCommits {
+        commits,
+        tip: Some(tip),
+        window: max_blocks_per_query,
+    })
 }
 
 /// A batch commit collected by [`sweep_committed_batch_events`]: the batch's last
@@ -489,7 +513,7 @@ pub async fn fetch_live_committed_batch(
         "batch {batch_number} reconstructed from L1 block {l1_block_with_commit} does not hash \
          to the live `storedBatchHash` value {live_hash}",
     );
-    util::ensure_commit_anchor(diamond_proxy, &tip).await?;
+    util::advance_commit_snapshot(diamond_proxy, &tip, batch_number, max_blocks_per_query).await?;
     Ok((batch, commit_tx_hash))
 }
 
