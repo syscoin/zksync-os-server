@@ -1,9 +1,10 @@
 use crate::watcher::L1WatcherError;
 use alloy::consensus::Transaction;
 use alloy::eips::BlockId;
-use alloy::primitives::{B256, BlockNumber, Log, TxHash, U256};
+use alloy::network::TransactionResponse;
+use alloy::primitives::{Address, B256, BlockNumber, Log, TxHash, U256};
 use alloy::providers::Provider;
-use alloy::rpc::types::Filter;
+use alloy::rpc::types::{Filter, Header, Log as RpcLog, Topic};
 use alloy::sol_types::SolEvent;
 use anyhow::Context;
 use backon::{ConstantBuilder, Retryable};
@@ -63,7 +64,7 @@ pub async fn find_l1_block_by_predicate<Fut: Future<Output = anyhow::Result<bool
 ///
 /// Requires `predicate(latest) == true` (checked by the caller). Far-from-tip transitions cost up
 /// to ~log2(range / initial distance) extra probes over a plain binary search.
-async fn find_first_true_block<Fut: Future<Output = anyhow::Result<bool>>>(
+pub(crate) async fn find_first_true_block<Fut: Future<Output = anyhow::Result<bool>>>(
     start_block_number: BlockNumber,
     latest: BlockNumber,
     predicate: impl Fn(BlockNumber) -> Fut,
@@ -99,45 +100,136 @@ async fn find_first_true_block<Fut: Future<Output = anyhow::Result<bool>>>(
     Ok(lo)
 }
 
-/// Finds the settlement-layer block containing the live (non-reverted) commit of `batch_number`,
-/// returning it together with the batch's live `storedBatchHash` value.
-///
-/// Every commit writes `storedBatchHashes[batch_number] = hash(StoredBatchInfo)`; re-commits
-/// overwrite it and reverts do not clear it — hence the guard that the batch is currently
-/// committed. Under that guard, `storedBatchHash(batch_number, block) == <live hash>` is a
-/// monotonic predicate whose first `true` block is the live commit block, so no `BlocksRevert`
-/// scanning is needed.
-///
-/// Works for batch 0 too: its stored hash is written at contract initialization, so the result
-/// is the deployment block (genesis has no commit event or transaction).
+/// A revert leaves the stored batch hash in the diamond. Even an identical recommit
+/// has a new transaction, so the live incarnation is determined by the commit counter
+/// and the last revert that removed this batch.
 pub(crate) async fn find_l1_commit_block_by_batch_number(
     zk_chain: &ZkChain<NodeProvider>,
     batch_number: u64,
+    max_blocks_per_query: u64,
 ) -> anyhow::Result<(BlockNumber, B256)> {
-    let latest = zk_chain.provider().get_block_number().await?;
-    let total_committed = zk_chain.get_total_batches_committed(latest.into()).await?;
+    let tip = commit_search_tip(zk_chain).await?;
+    find_l1_commit_block_at(zk_chain, batch_number, max_blocks_per_query, &tip).await
+}
+
+pub(crate) async fn commit_search_tip(chain: &ZkChain<NodeProvider>) -> anyhow::Result<Header> {
+    Ok(chain
+        .provider()
+        .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
+        .await?
+        .context("missing settlement tip for commit search")?
+        .header)
+}
+
+pub(crate) fn commit_read_block(chain: &ZkChain<NodeProvider>, header: &Header) -> BlockId {
+    if chain.provider().requires_finalized_tag() {
+        BlockId::hash_canonical(header.hash)
+    } else {
+        header.number.into()
+    }
+}
+
+pub(crate) async fn ensure_commit_anchor(
+    chain: &ZkChain<NodeProvider>,
+    tip: &Header,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        chain
+            .provider()
+            .get_block_by_number(tip.number.into())
+            .await?
+            .is_some_and(|block| block.header.hash == tip.hash),
+        "settlement anchor changed during commit lookup"
+    );
+    Ok(())
+}
+
+pub(crate) async fn find_l1_commit_block_at(
+    zk_chain: &ZkChain<NodeProvider>,
+    batch_number: u64,
+    max_blocks_per_query: u64,
+    tip: &Header,
+) -> anyhow::Result<(BlockNumber, B256)> {
+    anyhow::ensure!(max_blocks_per_query > 0, "zero L1 log query window");
+    let provider = zk_chain.provider().clone().without_logs_cache();
+    let anchor = commit_read_block(zk_chain, tip);
+    let total_committed = zk_chain.get_total_batches_committed(anchor).await?;
     anyhow::ensure!(
         total_committed >= batch_number,
-        "batch {batch_number} is not committed on L1 \
-         (batches committed as of block {latest}: {total_committed})",
+        "batch {batch_number} is not committed on L1 (batches committed at {}: {total_committed})",
+        tip.number
     );
-    let live_hash = zk_chain
-        .stored_batch_hash(batch_number, latest.into())
-        .await?;
-
-    let deployment_block = zk_chain.deployment_block().await?;
-    let live_commit_block = find_l1_block_by_predicate(
-        zk_chain.provider(),
-        deployment_block,
-        move |block| async move {
-            Ok(zk_chain
-                .stored_batch_hash(batch_number, block.into())
-                .await?
-                == live_hash)
-        },
+    let live_hash = zk_chain.stored_batch_hash(batch_number, anchor).await?;
+    let deployment = zk_chain.deployment_block().await?;
+    if batch_number == 0 {
+        return Ok((deployment, live_hash));
+    }
+    let committed_at = |height: u64| async move {
+        Ok(zk_chain.get_total_batches_committed(height.into()).await? >= batch_number)
+    };
+    let filter = Filter::new()
+        .address(*zk_chain.address())
+        .event_signature(IExecutor::BlocksRevert::SIGNATURE_HASH);
+    let revert_in = |start, end| {
+        let filter = filter.clone().from_block(start).to_block(end);
+        let provider = &provider;
+        async move {
+            let mut latest = None;
+            for log in provider.get_logs(&filter).await? {
+                let height = log.block_number.context("revert log without height")?;
+                anyhow::ensure!(
+                    !log.removed
+                        && log.address() == *zk_chain.address()
+                        && (start..=end).contains(&height),
+                    "revert outside requested canonical logs"
+                );
+                let reverted = IExecutor::BlocksRevert::decode_log(&log.inner)?.data;
+                if reverted.totalBatchesCommitted < batch_number {
+                    latest = Some(height.max(latest.unwrap_or(height)));
+                }
+            }
+            Ok(latest)
+        }
+    };
+    let height = live_commit_height(
+        deployment,
+        tip.number,
+        max_blocks_per_query,
+        committed_at,
+        revert_in,
     )
     .await?;
-    Ok((live_commit_block, live_hash))
+    ensure_commit_anchor(zk_chain, tip).await?;
+    Ok((height, live_hash))
+}
+
+async fn live_commit_height<C, R>(
+    deployment: u64,
+    tip: u64,
+    window: u64,
+    committed_at: impl Fn(u64) -> C,
+    revert_in: impl Fn(u64, u64) -> R,
+) -> anyhow::Result<u64>
+where
+    C: Future<Output = anyhow::Result<bool>>,
+    R: Future<Output = anyhow::Result<Option<u64>>>,
+{
+    anyhow::ensure!(
+        window > 0 && deployment <= tip,
+        "invalid L1 commit search bounds"
+    );
+    // The first probe need only find a committed block. The counter may have crossed
+    // the threshold more than once. The last affecting revert makes the suffix monotone.
+    let candidate = find_first_true_block(deployment, tip, &committed_at).await?;
+    let mut end = tip;
+    while end > candidate {
+        let start = end.saturating_sub(window - 1).max(candidate + 1);
+        if let Some(revert) = revert_in(start, end).await? {
+            return find_first_true_block(revert, tip, committed_at).await;
+        }
+        end = start - 1;
+    }
+    Ok(candidate)
 }
 
 /// Finds first L1 block that contains batch execution event on L1 matching requested batch.
@@ -197,14 +289,29 @@ pub async fn fetch_stored_batch_data(
     l1_block_number: BlockNumber,
     batch_number: u64,
 ) -> anyhow::Result<Option<(DiscoveredCommittedBatch, TxHash)>> {
-    let Some((commit_log, tx_hash)) =
-        find_commit_log(zk_chain, l1_block_number, batch_number).await?
+    let commit_block = zk_chain
+        .provider()
+        .get_block_by_number(l1_block_number.into())
+        .await?
+        .context("missing canonical L1 commit block")?
+        .header;
+    let Some((commit_log, tx_hash)) = find_commit_log(
+        zk_chain,
+        commit_read_block(zk_chain, &commit_block),
+        batch_number,
+    )
+    .await?
     else {
         return Ok(None);
     };
-    let batch_info = fetch_committed_batch_data(zk_chain, tx_hash, l1_block_number, batch_number)
-        .await?
-        .into_stored();
+    let committed =
+        fetch_committed_batch_data(zk_chain, tx_hash, l1_block_number, batch_number).await?;
+    if committed.commit_info.first_block_number.is_some()
+        || committed.commit_info.last_block_number.is_some()
+    {
+        validate_commit_report(&committed.commit_info, &commit_log)?;
+    }
+    let batch_info = committed.into_stored();
 
     Ok(Some((
         DiscoveredCommittedBatch {
@@ -243,16 +350,27 @@ pub async fn reported_executed_batch(
         .address(*chain.address())
         .event_signature(ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH)
         .topic1(U256::from(batch));
+    anyhow::ensure!(max_blocks_to_process > 0, "zero L1 log query window");
     let mut end = execution_height;
-    let log = loop {
+    let height = loop {
         let start = end.saturating_sub(max_blocks_to_process.saturating_sub(1));
-        if let Some(log) = chain
+        let logs = chain
             .provider()
             .get_logs(&filter.clone().from_block(start).to_block(end))
-            .await?
-            .pop()
-        {
-            break log;
+            .await?;
+        let mut last = None;
+        for log in logs {
+            let height = log.block_number.context("commit report without height")?;
+            anyhow::ensure!(
+                !log.removed
+                    && log.address() == *chain.address()
+                    && (start..=end).contains(&height),
+                "commit report outside requested range"
+            );
+            last = Some(height.max(last.unwrap_or(height)));
+        }
+        if let Some(height) = last {
+            break height;
         }
         anyhow::ensure!(
             start > 0,
@@ -260,13 +378,15 @@ pub async fn reported_executed_batch(
         );
         end = start - 1;
     };
-    let report = ReportCommittedBatchRangeZKsyncOS::decode_log(&log.inner)?.data;
-    let height = log
-        .block_number
-        .ok_or_else(|| anyhow::anyhow!("commit log without height"))?;
-    let tx = log
-        .transaction_hash
-        .ok_or_else(|| anyhow::anyhow!("commit log without transaction hash"))?;
+    let header = chain
+        .provider()
+        .get_block_by_number(height.into())
+        .await?
+        .context("missing canonical block for executed commit")?
+        .header;
+    let (report, tx) = find_commit_log(&chain, commit_read_block(&chain, &header), batch)
+        .await?
+        .context("no surviving commit for executed batch")?;
     let committed = fetch_committed_batch_data(&chain, tx, height, batch).await?;
     require_poda_finality(strict, committed.commit_info.l2_da_commitment_scheme)?;
     if !strict {
@@ -452,38 +572,85 @@ pub async fn check_certified_execution_scan(
 }
 
 /// Finds the `ReportCommittedBatchRangeZKsyncOS` commit event for `batch_number` in
-/// `l1_block_number`, returning the decoded event together with the hash of the transaction that
+/// `l1_block`, returning the decoded event together with the hash of the transaction that
 /// emitted it, or `None` if no matching event is present in that block.
 pub(crate) async fn find_commit_log(
     zk_chain: &ZkChain<NodeProvider>,
-    l1_block_number: BlockNumber,
+    l1_block: BlockId,
     batch_number: u64,
 ) -> anyhow::Result<Option<(Log<ReportCommittedBatchRangeZKsyncOS>, TxHash)>> {
+    let filter = Filter::new().address(*zk_chain.address()).event_signature(
+        Topic::default()
+            .extend(ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH)
+            .extend(IExecutor::BlocksRevert::SIGNATURE_HASH),
+    );
+    let filter = match l1_block {
+        BlockId::Hash(hash) => filter.at_block_hash(hash.block_hash),
+        BlockId::Number(number) => filter.from_block(number).to_block(number),
+    };
     let logs = zk_chain
         .provider()
-        .get_logs(
-            &Filter::new()
-                .address(*zk_chain.address())
-                .event_signature(ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH)
-                .from_block(l1_block_number)
-                .to_block(l1_block_number),
-        )
+        .clone()
+        .without_logs_cache()
+        .get_logs(&filter)
         .await?;
-    // Take the *last* matching log in the block: if the batch was committed, reverted and
-    // re-committed within a single L1 block, only the latest commit is the live one.
-    Ok(logs
-        .into_iter()
-        .filter_map(|log| {
-            let batch_log = ReportCommittedBatchRangeZKsyncOS::decode_log(&log.inner)
-                .expect("unable to decode `ReportCommittedBatchRangeZKsyncOS` log");
-            (batch_log.batchNumber == batch_number).then(|| {
-                (
-                    batch_log,
-                    log.transaction_hash.expect("indexed log without tx hash"),
-                )
-            })
-        })
-        .next_back())
+    surviving_commit_log(logs, *zk_chain.address(), l1_block, batch_number)
+}
+
+fn surviving_commit_log(
+    mut logs: Vec<RpcLog>,
+    address: Address,
+    l1_block: BlockId,
+    batch_number: u64,
+) -> anyhow::Result<Option<(Log<ReportCommittedBatchRangeZKsyncOS>, TxHash)>> {
+    // Revert and replacement can share a transaction, so the block-wide log index determines
+    // which commit survived. Reverting higher batch numbers leaves this batch intact.
+    logs.sort_unstable_by_key(|log| log.log_index);
+    anyhow::ensure!(
+        logs.iter().all(|log| log.log_index.is_some())
+            && logs
+                .windows(2)
+                .all(|pair| pair[0].log_index != pair[1].log_index),
+        "settlement events have missing or duplicate log positions"
+    );
+    for log in logs.iter().rev() {
+        anyhow::ensure!(
+            !log.removed && log.address() == address,
+            "removed settlement log or unexpected emitter"
+        );
+        if let BlockId::Hash(hash) = l1_block {
+            anyhow::ensure!(
+                log.block_hash == Some(hash.block_hash),
+                "settlement log returned for a different block than requested"
+            );
+        }
+        if let BlockId::Number(alloy::eips::BlockNumberOrTag::Number(height)) = l1_block {
+            anyhow::ensure!(
+                log.block_number == Some(height),
+                "settlement log returned for a different height than requested"
+            );
+        }
+        match log.topic0() {
+            Some(signature) if *signature == IExecutor::BlocksRevert::SIGNATURE_HASH => {
+                if IExecutor::BlocksRevert::decode_log(&log.inner)?.totalBatchesCommitted
+                    < batch_number
+                {
+                    return Ok(None);
+                }
+            }
+            Some(signature) if *signature == ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH => {
+                let batch_log = ReportCommittedBatchRangeZKsyncOS::decode_log(&log.inner)?;
+                if batch_log.batchNumber == batch_number {
+                    let tx_hash = log
+                        .transaction_hash
+                        .context("indexed log without tx hash")?;
+                    return Ok(Some((batch_log, tx_hash)));
+                }
+            }
+            _ => anyhow::bail!("unexpected settlement event signature"),
+        }
+    }
+    Ok(None)
 }
 
 /// Fetches batch commit transaction and extra data from L1 required to construct `CommitedBatch`.
@@ -498,7 +665,7 @@ pub async fn fetch_committed_batch_data(
     // event (which carries the commitment) are independent given the batch number, so we fetch
     // them concurrently. Both can transiently lag right after the commit is observed when hitting
     // a load-balanced RPC, so each is retried.
-    let tx_fut = fetch_commit_batch_info(zk_chain, tx_hash, batch_number);
+    let tx_fut = fetch_commit_batch_info(zk_chain, tx_hash, l1_block_number, batch_number);
 
     // The batch commitment is emitted in the `BlockCommit` event (indexed by batch number) of the
     // commit transaction. Reading it from L1 directly is safe and accurate, unlike deriving it from
@@ -522,7 +689,8 @@ pub async fn fetch_committed_batch_data(
                 .map_err(|e| L1WatcherError::Other(e.into()))?
                 .into_iter()
                 // Each same-block re-commit can have its own BlockCommit event.
-                .rfind(|log| !zk_chain.provider().requires_finalized_tag() || log.transaction_hash == Some(tx_hash))
+                .filter(|log| !log.removed && log.transaction_hash == Some(tx_hash) && log.block_number == Some(l1_block_number) && log.log_index.is_some() && log.address() == *zk_chain.address())
+                .max_by_key(|log| log.log_index)
                 .ok_or_else(|| {
                     L1WatcherError::Other(anyhow::anyhow!(
                         "`BlockCommit` event for batch {batch_number} not found in L1 block {l1_block_number}"
@@ -555,6 +723,7 @@ pub async fn fetch_committed_batch_data(
 pub(crate) async fn fetch_commit_batch_info(
     zk_chain: &ZkChain<NodeProvider>,
     tx_hash: TxHash,
+    l1_block_number: BlockNumber,
     batch_number: u64,
 ) -> Result<CommitBatchInfo, L1WatcherError> {
     let tx = (|| async {
@@ -566,11 +735,11 @@ pub(crate) async fn fetch_commit_batch_info(
             .ok_or_else(|| {
                 L1WatcherError::Other(anyhow::anyhow!("commit tx {tx_hash} not found"))
             })?;
-        tx.block_number.ok_or_else(|| {
-            L1WatcherError::Other(anyhow::anyhow!(
-                "commit tx {tx_hash} has no block number (still pending)"
-            ))
-        })?;
+        if tx.tx_hash() != tx_hash || tx.block_number != Some(l1_block_number) {
+            return Err(L1WatcherError::Other(anyhow::anyhow!(
+                "commit tx {tx_hash} is not mined in the reported block {l1_block_number}"
+            )));
+        }
         Ok::<_, L1WatcherError>(tx)
     })
     .retry(COMMIT_DATA_RETRY_POLICY)
@@ -590,7 +759,115 @@ pub(crate) async fn fetch_commit_batch_info(
 
 #[cfg(test)]
 mod tests {
-    use super::find_first_true_block;
+    use super::{
+        Address, B256, BlockId, IExecutor, ReportCommittedBatchRangeZKsyncOS, RpcLog, SolEvent,
+        U256, find_first_true_block, live_commit_height, surviving_commit_log,
+    };
+    #[test]
+    fn same_block_commit_revert_and_recommit_selects_only_the_surviving_range() {
+        let block_hash = B256::repeat_byte(1);
+        let tx_hash = B256::repeat_byte(2);
+        let log = |data, index| RpcLog {
+            inner: alloy::primitives::Log {
+                address: Address::ZERO,
+                data,
+            },
+            block_hash: Some(block_hash),
+            transaction_hash: Some(tx_hash),
+            log_index: Some(index),
+            ..RpcLog::default()
+        };
+        let commit = |first, last, index| {
+            log(
+                ReportCommittedBatchRangeZKsyncOS {
+                    batchNumber: 7,
+                    firstBlockNumber: first,
+                    lastBlockNumber: last,
+                }
+                .encode_log_data(),
+                index,
+            )
+        };
+        let revert = |kept: u64, index| {
+            log(
+                IExecutor::BlocksRevert {
+                    totalBatchesCommitted: U256::from(kept),
+                    totalBatchesVerified: U256::ZERO,
+                    totalBatchesExecuted: U256::ZERO,
+                }
+                .encode_log_data(),
+                index,
+            )
+        };
+        let select = |logs| {
+            surviving_commit_log(logs, Address::ZERO, BlockId::hash_canonical(block_hash), 7)
+        };
+        let original = commit(70, 79, 3);
+        let rollback = revert(6, 5);
+        let mut replacement = commit(80, 95, 7);
+        let replacement_tx = B256::repeat_byte(3);
+        replacement.transaction_hash = Some(replacement_tx);
+        let higher_batch_rollback = revert(7, 9);
+
+        let (matched, hash) = select(vec![
+            replacement.clone(),
+            higher_batch_rollback,
+            rollback.clone(),
+            original.clone(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (matched.firstBlockNumber, matched.lastBlockNumber, hash),
+            (80, 95, replacement_tx)
+        );
+        assert!(select(vec![rollback, original]).unwrap().is_none());
+        assert!(
+            select(vec![replacement.clone(), revert(6, 8)])
+                .unwrap()
+                .is_none()
+        );
+        assert!(select(vec![replacement, revert(6, 7)]).is_err());
+    }
+
+    #[tokio::test]
+    async fn finds_current_commit_across_window_boundaries() {
+        use std::cell::RefCell;
+        let query = RefCell::new(Vec::new());
+        // B1 first committed at 10, withdrawn at 80, identically committed again at 90.
+        let resolved = live_commit_height(
+            1,
+            110,
+            10,
+            |height| std::future::ready(Ok((10..80).contains(&height) || height >= 90)),
+            |start, end| {
+                query.borrow_mut().push((start, end));
+                std::future::ready(Ok((start..=end).contains(&80).then_some(80)))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved, 90);
+        assert!(
+            query
+                .borrow()
+                .iter()
+                .all(|(start, end)| start <= end && end - start < 10)
+        );
+        assert_eq!(query.borrow()[0], (101, 110));
+        assert!(query.borrow().contains(&(71, 80)));
+        let simple = live_commit_height(
+            1,
+            110,
+            10,
+            |height| std::future::ready(Ok(height >= 10)),
+            |_, _| std::future::ready(Ok(None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(simple, 10);
+    }
+
     use std::sync::Mutex;
 
     /// Runs the search against a synthetic monotonic predicate (`block >= first_true`) and
