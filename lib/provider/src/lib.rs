@@ -31,7 +31,7 @@ use alloy::rpc::types::{
     AccountInfo, Bundle, EIP1186AccountProofResponse, EthCallResponse, FeeHistory, Filter,
     FilterChanges, Index, Log, SyncStatus,
 };
-use alloy::transports::TransportResult;
+use alloy::transports::{TransportErrorKind, TransportResult};
 use logs_cache::LogsCache;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
@@ -430,6 +430,11 @@ impl NodeProvider {
         Ok(*block)
     }
 
+    /// Finalized watchers bypass the moving-head cache while checking the same mined-log filter.
+    pub async fn uncached_mined_logs(&self, filter: &Filter) -> TransportResult<Vec<Log>> {
+        validate_mined_logs(filter, self.inner.get_logs(filter).await?)
+    }
+
     /// Binary-searches for the first block where `address` has non-empty code. See
     /// [`Self::deployment_block`] for the `0` fallback semantics.
     async fn discover_deployment_block(&self, address: Address) -> anyhow::Result<u64> {
@@ -451,6 +456,18 @@ impl NodeProvider {
         tracing::debug!(%address, deployment_block = lo, "discovered contract deployment block");
         Ok(lo)
     }
+}
+
+fn validate_mined_logs(filter: &Filter, logs: Vec<Log>) -> TransportResult<Vec<Log>> {
+    if logs
+        .iter()
+        .any(|log| log.removed || !filter.rpc_matches(log))
+    {
+        return Err(TransportErrorKind::custom_str(
+            "RPC returned a removed log or a log outside the requested filter",
+        ));
+    }
+    Ok(logs)
 }
 
 impl Clone for NodeProvider {
@@ -693,10 +710,19 @@ impl Provider<Ethereum> for NodeProvider {
     }
 
     async fn get_logs(&self, filter: &Filter) -> TransportResult<Vec<Log>> {
-        if let Some(log_cache) = &self.log_cache {
+        let result = if let Some(log_cache) = &self.log_cache {
             log_cache.get_logs(self.inner.root(), filter).await
         } else {
             self.inner.get_logs(filter).await
+        }?;
+        // Only numeric ranges and exact hashes identify mined blocks locally.
+        // Pending or symbolic endpoints retain the provider's RPC semantics.
+        if matches!(filter.extract_block_range(), (Some(_), Some(_)))
+            || filter.get_block_hash().is_some()
+        {
+            validate_mined_logs(filter, result)
+        } else {
+            Ok(result)
         }
     }
 
@@ -928,6 +954,40 @@ mod tests {
         let mut block: Block = Block::default();
         block.header.inner.number = number;
         block
+    }
+
+    #[test]
+    fn mined_logs_must_match_the_exact_request() {
+        let hash = B256::repeat_byte(7);
+        let log = Log {
+            block_number: Some(42),
+            block_hash: Some(hash),
+            ..Log::default()
+        };
+        let range = Filter::new().from_block(40).to_block(42);
+        assert!(validate_mined_logs(&range, vec![log.clone()]).is_ok());
+        assert!(validate_mined_logs(&range.clone().to_block(41), vec![log.clone()]).is_err());
+        assert!(
+            validate_mined_logs(
+                &range.clone().address(Address::repeat_byte(4)),
+                vec![log.clone()]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_mined_logs(&Filter::new().at_block_hash(B256::ZERO), vec![log.clone()])
+                .is_err()
+        );
+        assert!(
+            validate_mined_logs(
+                &range,
+                vec![Log {
+                    removed: true,
+                    ..log
+                }]
+            )
+            .is_err()
+        );
     }
 
     fn unsupported_method() -> ErrorPayload {
