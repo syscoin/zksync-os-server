@@ -92,7 +92,23 @@ pub trait ReadRpcStorage: ReadStateHistory + Clone {
         let Some(block_number) = self.resolve_block_number(block_id)? else {
             return Err(RpcStorageError::BlockNotFound(block_id));
         };
-        Ok(self.state_view_at(block_number)?)
+        let state = self.state_view_at(block_number)?;
+        self.check_state_hash(block_id, block_number)?;
+        Ok(state)
+    }
+
+    /// A reorg between resolving the header and acquiring the height-indexed view must
+    /// not return replacement state under the requested hash.
+    fn check_state_hash(&self, block_id: BlockId, number: BlockNumber) -> RpcStorageResult<()> {
+        if let BlockId::Hash(hash) = block_id
+            && !self
+                .repository()
+                .get_block_by_number(number)?
+                .is_some_and(|block| block.hash() == hash.block_hash)
+        {
+            return Err(RpcStorageError::BlockNotFound(block_id));
+        }
+        Ok(())
     }
 
     /// Fetch state as stored at the end of the provided block. If there is no such block yet, then

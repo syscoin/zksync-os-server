@@ -328,6 +328,10 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         let storage_view = self
             .storage
             .state_at_block_number_or_latest(execution_env.block_context.block_number)?;
+        if let Some(id) = block {
+            self.storage
+                .check_state_hash(id, execution_env.block_context.block_number)?;
+        }
         let state_view = OverriddenStateView::with_state_overrides(
             storage_view,
             state_overrides.unwrap_or_default(),

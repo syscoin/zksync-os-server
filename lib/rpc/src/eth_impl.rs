@@ -263,12 +263,10 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> EthNamespace<RpcStorage, Me
     }
 
     fn balance_impl(&self, address: Address, block_id: Option<BlockId>) -> EthResult<U256> {
-        // todo(#36): re-implement, move to a state handler
-        let block_id = block_id.unwrap_or_default();
-        let Some(block_number) = self.storage.resolve_block_number(block_id)? else {
-            return Err(EthError::BlockNotFound(block_id));
-        };
-        Ok(self.storage.state_view_at(block_number)?.balance(address))
+        Ok(self
+            .storage
+            .state_at_block_id_or_latest(block_id)?
+            .balance(address))
     }
 
     fn storage_at_impl(
@@ -277,17 +275,11 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> EthNamespace<RpcStorage, Me
         key: JsonStorageKey,
         block_id: Option<BlockId>,
     ) -> EthResult<B256> {
-        // todo(#36): re-implement, move to a state handler
-        let block_id = block_id.unwrap_or_default();
-        let Some(block_number) = self.storage.resolve_block_number(block_id)? else {
-            return Err(EthError::BlockNotFound(block_id));
-        };
-
         let flat_key = derive_flat_storage_key(
             &B160::from_be_bytes(address.into_array()),
             &(key.as_b256().0.into()),
         );
-        let mut state = self.storage.state_view_at(block_number)?;
+        let mut state = self.storage.state_at_block_id_or_latest(block_id)?;
         Ok(state
             .read(flat_key.as_u8_array().into())
             .unwrap_or_default())
@@ -324,14 +316,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> EthNamespace<RpcStorage, Me
     }
 
     fn get_code_impl(&self, address: Address, block_id: Option<BlockId>) -> EthResult<Bytes> {
-        // todo(#36): re-implement, move to a state handler
-        let block_id = block_id.unwrap_or_default();
-        let Some(block_number) = self.storage.resolve_block_number(block_id)? else {
-            return Err(EthError::BlockNotFound(block_id));
-        };
-
-        // todo(#36): distinguish between N/A blocks and actual missing accounts
-        let mut view = self.storage.state_view_at(block_number)?;
+        let mut view = self.storage.state_at_block_id_or_latest(block_id)?;
         let Some(props) = view.get_account(address) else {
             return Ok(Bytes::default());
         };
