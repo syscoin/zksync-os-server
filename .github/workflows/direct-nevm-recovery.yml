@@ -50,7 +50,7 @@ jobs:
           echo "f669130691cf7c62e4c87736c62b1f147b87131c9768325cd60c056ccf340d7d  $ZKSYS_V33_GENESIS" | sha256sum --check
       - name: Check the assembled host lock
         run: |
-          echo "bf5c0a6c5567c9d22095a5bf86365be019e72f0bd23c5c6622e70162d4c0beb6  Cargo.lock" | sha256sum --check
+          echo "2c143611fcaab507a608dc0729933885483cdf748d1b32e62e8be5dab2d8444a  Cargo.lock" | sha256sum --check
           echo "a3c50de6e6a4b5050c5ccb2345ae8513766a96a3111e8b3ff21762891fd21627  loadbase/Cargo.lock" | sha256sum --check
       - name: Qualify selected recovery and local replay controls
         shell: bash
@@ -65,6 +65,9 @@ jobs:
           check zksync_os_server local_finality
           check zksync_os_server batcher::direct_poda::tests
           check zksync_os_server direct_finality_tests
+          check zksync_os_server replay_profile_tests
+      - name: Exercise five historical scalar implementations
+        run: python3 .github/scripts/check-historical-recovery.py
       - name: Check the standalone load generator signer
         run: |
           cargo test --locked --manifest-path loadbase/Cargo.toml --test signer_roundtrip | tee "$RUNNER_TEMP/signer-result"
