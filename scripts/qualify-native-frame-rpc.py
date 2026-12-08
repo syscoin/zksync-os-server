@@ -72,6 +72,8 @@ def word(number):
 def check_genesis(url, fixture):
     check(rpc(url, "eth_chainId"), "0x7a69", "chain ID")
     genesis = rpc(url, "eth_getBlockByNumber", "0x0", False)
+    check(rpc(url, "eth_getBlockByHash", genesis["hash"], False)["number"], "0x0", "genesis by hash")
+    check(rpc(url, "eth_getRawTransactionByHash", "0x" + "ff" * 32), None, "unknown raw transaction")
     block = pinned(genesis["hash"])
     check(rpc(url, "eth_getStorageAt", BOOTLOADER, MARKER_SLOT, block), CANONICAL_MARKER, "frame marker")
     for account, data in fixture["alloc"].items():
@@ -90,7 +92,7 @@ def check_genesis(url, fixture):
     print(f"PASS private genesis, bytecode, marker, nonce and guardian eth_call at {genesis['hash']}", flush=True)
 
 
-def check_included(url, sender, expected):
+def check_included(url, sender, expected, paid_gas):
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         receipt = rpc(url, "eth_getTransactionReceipt", expected["id"])
@@ -101,6 +103,9 @@ def check_included(url, sender, expected):
         raise TimeoutError(f"receipt missing for {expected['id']}")
     check(receipt["transactionHash"], expected["id"], "receipt identification")
     check(receipt["type"], "0x6", "receipt type")
+    check(receipt["effectiveGasPrice"], "0x2", "paid price per gas")
+    check(receipt["gasUsed"], paid_gas, "paid gas after refunds")
+    check(receipt["cumulativeGasUsed"], paid_gas, "single-transaction cumulative paid gas")
     check(receipt["payer"].lower(), expected["payer"], "payer")
     check([{"status": fr["status"], **fr["gasUsed"]} for fr in receipt["frameReceipts"]],
           expected["frameReceipts"], "frame status and gas")
@@ -136,15 +141,24 @@ def main():
     contents = source.read_bytes()
     check(hashlib.sha256(contents).hexdigest(), FIXTURE_SHA256, "compiled reference fixture")
     fixture = json.loads(contents)
+    # Both signed fixtures have zero net value transfer and pay a base fee and tip of one each.
+    balance = int(fixture["alloc"][fixture["sender"]]["balance"], 16)
+    transactions = []
+    for entry in fixture["transactions"]:
+        new_balance = int(entry["balance"], 16)
+        paid_gas, remainder = divmod(balance - new_balance, 2)
+        check(remainder, 0, "reference fee")
+        transactions.append((entry, hex(paid_gas)))
+        balance = new_balance
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         with node(binary, root / "data", source, root / "node.log") as url:
             check_genesis(url, fixture)
             if args.preflight_only:
                 return
-            for entry in fixture["transactions"]:
+            for entry, paid_gas in transactions:
                 check(rpc(url, "eth_sendRawTransaction", entry["raw"]), entry["id"], "submitted transaction ID")
-                check_included(url, fixture["sender"], entry)
+                check_included(url, fixture["sender"], entry, paid_gas)
                 before = rpc(url, "eth_blockNumber")
                 try:
                     rpc(url, "eth_sendRawTransaction", entry["raw"])
@@ -155,8 +169,8 @@ def main():
                 check(rpc(url, "eth_blockNumber"), before, "unchanged head after duplicate")
         with node(binary, root / "data", source, root / "restored.log") as url:
             check_genesis(url, fixture)
-            for entry in fixture["transactions"]:
-                check_included(url, fixture["sender"], entry)
+            for entry, paid_gas in transactions:
+                check_included(url, fixture["sender"], entry, paid_gas)
         print("PASS restart and replay", flush=True)
 
 
