@@ -382,7 +382,11 @@ zksync_os_alloy_ext = { version = "=0.23.0", path = "lib/alloy_ext" }
 
 zksync_os_server = { version = "=0.23.0", path = "node/bin" }
 
-#[patch.crates-io]
+[patch.crates-io]
+# Historical Airbender simulators and addr2line 0.22 depend on two older object
+# readers. Forward their read-only APIs to the maintained zstd implementation.
+legacy-object-35 = { package = "object", path = "compat/object-035" }
+legacy-object-37 = { package = "object", path = "compat/object-037" }
 #zksync_os_evm_errors = { path = "../zksync-os-interface/crates/evm-errors" }
 #zksync_os_interface = { path = "../zksync-os-interface/crates/interface" }
 

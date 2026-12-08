@@ -1,0 +1,18 @@
+[package]
+name = "object"
+version = "0.37.3"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+object_reader = { package = "object", version = "=0.40.0", default-features = false }
+
+[features]
+default = ["read", "compression"]
+read = ["object_reader/read"]
+std = ["object_reader/std"]
+compression = ["object_reader/compression"]
