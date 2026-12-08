@@ -1,17 +1,32 @@
+use crate::L2PooledTransaction as Tx;
+use alloy::consensus::Transaction;
 use alloy::primitives::U256;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_ethereum_primitives::Block as EthBlock;
 use reth_evm_ethereum::EthEvmConfig;
 use reth_primitives_traits::SealedBlock;
 use reth_storage_api::{AccountInfoReader, StateProviderFactory};
+use reth_transaction_pool::PoolTransaction;
 use reth_transaction_pool::error::InvalidPoolTransactionError;
 use reth_transaction_pool::{
-    EthPoolTransaction, EthTransactionValidator, TransactionOrigin, TransactionValidationOutcome,
-    TransactionValidator,
+    EthTransactionValidator, TransactionOrigin, TransactionValidationOutcome, TransactionValidator,
 };
 use std::sync::RwLock;
 use zk_os_api::helpers::validate_l2_tx_intrinsic_native_resources;
 use zksync_os_types::{FeeParams, ProtocolSemanticVersion};
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct PrivateFramePoolError(&'static str);
+
+impl reth_transaction_pool::error::PoolTransactionError for PrivateFramePoolError {
+    fn is_bad_transaction(&self) -> bool {
+        false
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 
 /// A wrapper around [`EthTransactionValidator`] that adds ZKSync OS specific
 /// stateless validation on top of the standard Ethereum checks.
@@ -30,7 +45,7 @@ use zksync_os_types::{FeeParams, ProtocolSemanticVersion};
 ///             └─ inner.validate_stateful   (delegated to EthTransactionValidator)
 /// ```
 #[derive(Debug)]
-pub(crate) struct ZkTransactionValidator<Client, Tx> {
+pub(crate) struct ZkTransactionValidator<Client> {
     inner: EthTransactionValidator<Client, Tx, EthEvmConfig>,
     fee_params: RwLock<FeeParams>,
     /// Protocol version expected for the next produced block. Drives version-gated
@@ -40,7 +55,7 @@ pub(crate) struct ZkTransactionValidator<Client, Tx> {
     protocol_version: RwLock<Option<ProtocolSemanticVersion>>,
 }
 
-impl<Client, Tx> ZkTransactionValidator<Client, Tx> {
+impl<Client> ZkTransactionValidator<Client> {
     pub(crate) fn new(inner: EthTransactionValidator<Client, Tx, EthEvmConfig>) -> Self {
         // Before the first `update_fee_params` call, treat the chain as a 0 gas price chain with
         // unlimited native resource: basefee/pubdata are 0, native_price is 1 (not 0) so that any
@@ -66,10 +81,9 @@ impl<Client, Tx> ZkTransactionValidator<Client, Tx> {
     }
 }
 
-impl<Client, Tx> ZkTransactionValidator<Client, Tx>
+impl<Client> ZkTransactionValidator<Client>
 where
     Client: ChainSpecProvider<ChainSpec: EthChainSpec + EthereumHardforks> + StateProviderFactory,
-    Tx: EthPoolTransaction,
 {
     /// Checks that the transaction's `gas_limit` and `gas_price` covers the intrinsic native
     /// resources (computational + pubdata) cost under the currently cached fee params.
@@ -164,6 +178,53 @@ where
         }
 
         let state = maybe_state.as_deref().expect("provider is set");
+        if matches!(transaction.transaction.inner(), zksync_os_types::L2Envelope::Frame(frame) if frame.is_general())
+        {
+            // Old EOA bytecode rules cannot apply to an account that authorizes in EVM code.
+            // Only a self-paying ordinary-guest receipt can authorize entry into this local lane.
+            let checked = transaction.frame_admission.as_ref().is_some_and(|a| {
+                a.hash() == *transaction.hash() && a.reservation() == transaction.cost
+            });
+            if !matches!(origin, TransactionOrigin::Private)
+                || !checked
+                || transaction.chain_id() != Some(31337)
+            {
+                return TransactionValidationOutcome::Invalid(
+                    transaction,
+                    reth_transaction_pool::error::InvalidPoolTransactionError::Other(Box::new(
+                        PrivateFramePoolError("missing private frame authorization"),
+                    )),
+                );
+            }
+            let account = match state.basic_account(transaction.sender_ref()) {
+                Ok(account) => account.unwrap_or_default(),
+                Err(error) => {
+                    return TransactionValidationOutcome::Error(
+                        *transaction.hash(),
+                        Box::new(error),
+                    );
+                }
+            };
+            if transaction.nonce() != account.nonce || transaction.cost > account.balance {
+                return TransactionValidationOutcome::Invalid(
+                    transaction,
+                    reth_transaction_pool::error::InvalidPoolTransactionError::Other(Box::new(
+                        PrivateFramePoolError("private frame account or reservation changed"),
+                    )),
+                );
+            }
+            return TransactionValidationOutcome::Valid {
+                balance: account.balance,
+                state_nonce: account.nonce,
+                bytecode_hash: account.bytecode_hash,
+                transaction: reth_transaction_pool::validate::ValidTransaction::new(
+                    transaction,
+                    None,
+                ),
+                propagate: false,
+                authorities: None,
+            };
+        }
         self.inner.validate_stateful(origin, transaction, state)
     }
 
@@ -199,10 +260,9 @@ where
     }
 }
 
-impl<Client, Tx> TransactionValidator for ZkTransactionValidator<Client, Tx>
+impl<Client> TransactionValidator for ZkTransactionValidator<Client>
 where
     Client: ChainSpecProvider<ChainSpec: EthChainSpec + EthereumHardforks> + StateProviderFactory,
-    Tx: EthPoolTransaction,
 {
     type Transaction = Tx;
     type Block = EthBlock;

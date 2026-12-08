@@ -54,6 +54,80 @@ macro_rules! into_pubdata_used_block_output {
     }};
 }
 
+/// A non-serializable pool reservation issued only by the ordinary private guest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedFrame {
+    hash: alloy::primitives::B256,
+    reservation: alloy::primitives::U256,
+}
+
+impl AdmittedFrame {
+    pub fn hash(&self) -> alloy::primitives::B256 {
+        self.hash
+    }
+    pub fn reservation(&self) -> alloy::primitives::U256 {
+        self.reservation
+    }
+
+    pub fn execute(
+        tx: &zksync_os_types::L2Transaction,
+        context: BlockContext,
+        state: impl zksync_os_storage_api::ViewState,
+    ) -> anyhow::Result<Self> {
+        use alloy::consensus::Transaction;
+        use zksync_os_interface::tracing::{NopTracer, NopValidator};
+        use zksync_os_interface::traits::{NoopTxCallback, TxListSource};
+        use zksync_os_types::{L2Envelope, ZksyncOsEncode};
+        anyhow::ensure!(
+            context.chain_id == 31337 && context.execution_version == ExecutionVersion::V8 as u32,
+            "unsupported frame admission context"
+        );
+        let L2Envelope::Frame(frame) = tx.inner() else {
+            anyhow::bail!("expected a frame envelope");
+        };
+        anyhow::ensure!(
+            frame.is_general() && frame.claimed_sender() == tx.signer(),
+            "unexpected frame sender"
+        );
+        let wire = zk_os_api_0_5_6::frame_wire::FrameTransaction::decode(frame.raw())
+            .map_err(|_| anyhow::anyhow!("invalid frame wire"))?;
+        let fees = wire
+            .validate_static()
+            .map_err(|_| anyhow::anyhow!("invalid frame limits"))?
+            .fee_budget(context.eip1559_basefee, context.blob_fee)
+            .map_err(|_| anyhow::anyhow!("invalid frame fee budget"))?;
+        let reservation = fees
+            .max_cost
+            .checked_add(frame.value())
+            .ok_or_else(|| anyhow::anyhow!("frame reservation overflow"))?;
+        let output = run_block(
+            context,
+            state.clone(),
+            state,
+            TxListSource {
+                transactions: vec![tx.clone().encode()].into(),
+            },
+            NoopTxCallback,
+            &mut NopTracer,
+            &mut NopValidator,
+        )?;
+        let receipt = output
+            .frame_receipts
+            .get(&0)
+            .and_then(|r| r.as_receipt())
+            .and_then(|r| r.frames.as_ref());
+        anyhow::ensure!(
+            matches!(output.tx_results.as_slice(), [Ok(_)])
+                && receipt.is_some_and(|r| r.payer == tx.signer()),
+            "private pool requires a self-paid frame admitted by the canonical guest"
+        );
+        Ok(Self {
+            hash: *tx.hash(),
+            reservation,
+        })
+    }
+}
+
 pub fn run_block<
     Storage: ReadStorage,
     PreimgSrc: PreimageSource,

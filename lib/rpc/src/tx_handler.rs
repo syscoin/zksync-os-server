@@ -105,7 +105,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             None
         };
 
-        let l2_tx = if tx_bytes.first() == Some(&6) {
+        let (l2_tx, frame_admission) = if tx_bytes.first() == Some(&6) {
             if self.chain_id != 31337
                 || self.config.local_private_payments_genesis.is_none()
                 || self.tx_forwarder.is_some()
@@ -128,7 +128,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| EthSendRawTransactionError::PrivateVerificationBusy)?;
-            let work = tokio::task::spawn_blocking(move || -> anyhow::Result<L2Transaction> {
+            let work = tokio::task::spawn_blocking(move || -> anyhow::Result<(L2Transaction, Option<zksync_os_multivm::AdmittedFrame>)> {
                 let _permit = permit;
                 use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
                 use zksync_os_interface::traits::ReadStorage as _;
@@ -160,8 +160,8 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                         .map_err(anyhow::Error::msg)?;
                     let sender = frame.claimed_sender();
                     let recovered = L2Transaction::new_unchecked(L2Envelope::Frame(frame), sender);
-                    crate::sandbox::validate_frame_admission(recovered.clone().into(), ctx, state)?;
-                    return Ok(recovered);
+                    let admission = zksync_os_multivm::AdmittedFrame::execute(&recovered, ctx, state)?;
+                    return Ok((recovered, Some(admission)));
                 }
                 anyhow::ensure!(profile == FrameProfile::Legacy, "unsupported frame profile");
                 let mut preimages = state.clone();
@@ -181,7 +181,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 let tx = zksync_os_types::FrameEnvelope::from_verified(&verified)
                     .map_err(anyhow::Error::msg)?;
                 let sender = tx.claimed_sender();
-                Ok(L2Transaction::new_unchecked(L2Envelope::Frame(tx), sender))
+                Ok((L2Transaction::new_unchecked(L2Envelope::Frame(tx), sender), None))
             });
             work.await
                 .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?
@@ -189,9 +189,12 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
         } else {
             let transaction = L2Envelope::decode_2718(&mut tx_bytes.as_ref())
                 .map_err(|_| EthSendRawTransactionError::FailedToDecodeSignedTransaction)?;
-            transaction
-                .try_into_recovered()
-                .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?
+            (
+                transaction
+                    .try_into_recovered()
+                    .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?,
+                None,
+            )
         };
         let hash = *l2_tx.hash();
         if self.config.l2_signer_blacklist.contains(&l2_tx.signer()) {
@@ -248,13 +251,14 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             // every insertion path — this one and, once consensus lands, gossip — is covered by
             // the same gate. Its rejection is carried through `PoolError` and unpacked here into
             // the dedicated variant so `retryAfterMs` still reaches the caller.
-            self.mempool
-                .add_l2_transaction(l2_tx)
-                .await
-                .map_err(|err| match gas_rate_limit_retry_after(&err) {
-                    Some(retry_after) => EthSendRawTransactionError::GasRateLimited { retry_after },
-                    None => EthSendRawTransactionError::PoolError(err),
-                })?;
+            let submitted = match frame_admission {
+                Some(approval) => self.mempool.add_admitted_frame(l2_tx, approval).await,
+                None => self.mempool.add_l2_transaction(l2_tx).await,
+            };
+            submitted.map_err(|err| match gas_rate_limit_retry_after(&err) {
+                Some(retry_after) => EthSendRawTransactionError::GasRateLimited { retry_after },
+                None => EthSendRawTransactionError::PoolError(err),
+            })?;
         }
         Ok(hash)
     }
