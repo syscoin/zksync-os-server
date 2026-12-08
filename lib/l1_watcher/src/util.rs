@@ -1,5 +1,6 @@
 use crate::watcher::L1WatcherError;
 use alloy::consensus::Transaction;
+use alloy::eips::BlockId;
 use alloy::primitives::{B256, BlockNumber, Log, TxHash, U256};
 use alloy::providers::Provider;
 use alloy::rpc::types::Filter;
@@ -10,9 +11,10 @@ use std::time::Duration;
 use zksync_os_batch_types::{CommittedBatchInfo, DiscoveredCommittedBatch};
 use zksync_os_contract_interface::IExecutor::ReportCommittedBatchRangeZKsyncOS;
 use zksync_os_contract_interface::calldata::CommitCalldata;
-use zksync_os_contract_interface::models::CommitBatchInfo;
+use zksync_os_contract_interface::models::{CommitBatchInfo, DACommitmentScheme};
 use zksync_os_contract_interface::{Bridgehub, IExecutor, MessageRoot, ZkChain};
 use zksync_os_provider::NodeProvider;
+use zksync_os_types::ProtocolSemanticVersion;
 
 /// Retry policy for data that can transiently lag right after a commit is observed on a
 /// load-balanced RPC.
@@ -211,6 +213,104 @@ pub async fn fetch_stored_batch_data(
     )))
 }
 
+/// Resolves the executed range from the last canonical commit before execution. A
+/// revert can replace a range even when the contract's stored batch hash is unchanged.
+pub async fn reported_executed_batch(
+    chain: &ZkChain<NodeProvider>,
+    batch: u64,
+    execution_height: u64,
+    anchor: BlockId,
+    max_blocks_to_process: u64,
+) -> anyhow::Result<Option<DiscoveredCommittedBatch>> {
+    let strict = chain.provider().requires_finalized_tag();
+    if !strict {
+        let version =
+            ProtocolSemanticVersion::try_from(chain.get_raw_protocol_version(anchor).await?)?;
+        if version < ProtocolSemanticVersion::new(0, 33, 0) {
+            return Ok(None);
+        }
+    }
+    let chain = ZkChain::new(
+        *chain.address(),
+        chain.provider().clone().without_logs_cache(),
+    );
+    let filter = Filter::new()
+        .address(*chain.address())
+        .event_signature(ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH)
+        .topic1(U256::from(batch));
+    let mut end = execution_height;
+    let log = loop {
+        let start = end.saturating_sub(max_blocks_to_process.saturating_sub(1));
+        if let Some(log) = chain
+            .provider()
+            .get_logs(&filter.clone().from_block(start).to_block(end))
+            .await?
+            .pop()
+        {
+            break log;
+        }
+        anyhow::ensure!(
+            start > 0,
+            "no canonical commit range for executed batch {batch}"
+        );
+        end = start - 1;
+    };
+    let report = ReportCommittedBatchRangeZKsyncOS::decode_log(&log.inner)?.data;
+    let height = log
+        .block_number
+        .ok_or_else(|| anyhow::anyhow!("commit log without height"))?;
+    let tx = log
+        .transaction_hash
+        .ok_or_else(|| anyhow::anyhow!("commit log without transaction hash"))?;
+    let committed = fetch_committed_batch_data(&chain, tx, height, batch).await?;
+    require_poda_finality(strict, committed.commit_info.l2_da_commitment_scheme)?;
+    if !strict {
+        // The batch used the network's previous DA scheme. Its existing finality policy applies.
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        committed.commit_info.first_block_number == Some(report.firstBlockNumber)
+            && committed.commit_info.last_block_number == Some(report.lastBlockNumber),
+        "committed calldata and reported block range disagree for batch {batch}"
+    );
+    let stored = committed.into_stored();
+    anyhow::ensure!(
+        report.batchNumber == batch
+            && report.firstBlockNumber <= report.lastBlockNumber
+            && chain.stored_batch_hash(batch, anchor).await? == stored.hash(),
+        "canonical commit for executed batch {batch} disagrees with settlement"
+    );
+    Ok(Some(DiscoveredCommittedBatch {
+        batch_info: stored,
+        block_range: report.firstBlockNumber..=report.lastBlockNumber,
+    }))
+}
+
+pub(crate) fn require_poda_finality(
+    strict: bool,
+    scheme: DACommitmentScheme,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        strict || scheme != DACommitmentScheme::SyscoinPoDA,
+        "Syscoin PoDA batch requires certified settlement finality; restart with the direct provider"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_execution_event(
+    batch: &DiscoveredCommittedBatch,
+    event: &IExecutor::BlockExecution,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        U256::from(batch.number()) == event.batchNumber
+            && batch.batch_info.state_commitment == event.batchHash
+            && batch.batch_info.commitment == event.commitment,
+        "execute event disagrees with committed batch {}",
+        batch.number()
+    );
+    Ok(())
+}
+
 /// Finds the `ReportCommittedBatchRangeZKsyncOS` commit event for `batch_number` in
 /// `l1_block_number`, returning the decoded event together with the hash of the transaction that
 /// emitted it, or `None` if no matching event is present in that block.
@@ -281,9 +381,8 @@ pub async fn fetch_committed_batch_data(
                 .await
                 .map_err(|e| L1WatcherError::Other(e.into()))?
                 .into_iter()
-                // Take the *last* event in the block — same-block re-commit handling, see
-                // `find_commit_log`.
-                .next_back()
+                // Each same-block re-commit can have its own BlockCommit event.
+                .rfind(|log| !zk_chain.provider().requires_finalized_tag() || log.transaction_hash == Some(tx_hash))
                 .ok_or_else(|| {
                     L1WatcherError::Other(anyhow::anyhow!(
                         "`BlockCommit` event for batch {batch_number} not found in L1 block {l1_block_number}"

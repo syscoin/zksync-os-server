@@ -1,9 +1,11 @@
-use super::{settlement_provider_for_protocol, validate_persisted_direct_frontier};
+use super::{
+    open_batch_history, settlement_provider_for_protocol, validate_persisted_direct_frontier,
+};
 use alloy::network::EthereumWallet;
 use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy::providers::ProviderBuilder;
-use alloy::rpc::types::Block;
-use alloy::sol_types::{SolCall, SolValue};
+use alloy::rpc::types::{Block, Filter, Log};
+use alloy::sol_types::{SolCall, SolEvent, SolValue};
 use axum::{Json, Router, routing::post};
 use reth_tasks::Runtime;
 use serde_json::{Value, json};
@@ -11,12 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zksync_os_contract_interface::l1_discovery::L1State;
-use zksync_os_contract_interface::{IBridgehub, IZKChain, ZkChain};
+use zksync_os_contract_interface::{IBridgehub, IExecutor, IZKChain, ZkChain};
 use zksync_os_l1_watcher::{
     CommittedBatchProvider, L1FinalizedExecuteWatcher, L1PersistBatchWatcher, L1WatcherConfig,
 };
 use zksync_os_provider::NodeProvider;
-use zksync_os_storage::{db::ExecutedBatchStorage, in_memory::Finality};
+use zksync_os_storage::in_memory::Finality;
 use zksync_os_storage_api::{FinalityStatus, PersistedBatch, ReadBatch, ReadFinality, WriteBatch};
 
 const EDGE: u64 = 6567;
@@ -34,6 +36,85 @@ struct Settlement {
     tag_requests: AtomicU64,
     scans: Mutex<Vec<(Value, Value)>>,
     state_reads: Mutex<Vec<Value>>,
+    logs: Mutex<Vec<Log>>,
+    transaction: Mutex<Value>,
+}
+
+fn log_at(address: Address, height: u64, event: impl SolEvent) -> Log {
+    Log {
+        inner: alloy::primitives::Log {
+            address,
+            data: event.encode_log_data(),
+        },
+        block_number: Some(height),
+        block_hash: Some(B256::repeat_byte(height as u8)),
+        transaction_hash: Some(B256::repeat_byte(height as u8)),
+        transaction_index: Some(0),
+        log_index: Some(0),
+        ..Default::default()
+    }
+}
+
+fn executed_fixture(network: &Settlement, address: Address) -> B256 {
+    use zksync_os_batch_types::PendingBatchInfo;
+    use zksync_os_contract_interface::calldata::encode_commit_batch_data;
+    let previous =
+        serde_json::from_str(include_str!("../examples/fixtures/registered_batch0.json")).unwrap();
+    let pending: PendingBatchInfo =
+        serde_json::from_str(include_str!("../examples/fixtures/registered_batch1.json")).unwrap();
+    let data = encode_commit_batch_data(&previous, pending.commit_info.clone(), 33);
+    let input = IExecutor::commitBatchesSharedBridgeCall::new((
+        address,
+        U256::from(1),
+        U256::from(1),
+        data.into(),
+    ))
+    .abi_encode();
+    let batch = pending.into_stored();
+    *network.transaction.lock().unwrap() = json!({
+        "hash": B256::repeat_byte(10), "from":address, "to":address, "type":"0x0","nonce":"0x0",
+        "gasPrice":"0x1","gas":"0x100000","value":"0x0","v":"0x1b","r":"0x1","s":"0x1",
+        "input":Bytes::from(input),"blockNumber":"0xa","blockHash":B256::repeat_byte(10),"transactionIndex":"0x0"
+    });
+    *network.logs.lock().unwrap() = vec![
+        log_at(
+            address,
+            8,
+            IExecutor::ReportCommittedBatchRangeZKsyncOS {
+                batchNumber: 1,
+                firstBlockNumber: 1,
+                lastBlockNumber: 50,
+            },
+        ),
+        log_at(
+            address,
+            10,
+            IExecutor::ReportCommittedBatchRangeZKsyncOS {
+                batchNumber: 1,
+                firstBlockNumber: 1,
+                lastBlockNumber: 1,
+            },
+        ),
+        log_at(
+            address,
+            10,
+            IExecutor::BlockCommit {
+                batchNumber: U256::from(1),
+                batchHash: batch.state_commitment,
+                commitment: batch.commitment,
+            },
+        ),
+        log_at(
+            address,
+            11,
+            IExecutor::BlockExecution {
+                batchNumber: U256::from(1),
+                batchHash: batch.state_commitment,
+                commitment: batch.commitment,
+            },
+        ),
+    ];
+    batch.hash()
 }
 
 async fn wait_until(mut ready: impl FnMut() -> bool) {
@@ -140,8 +221,17 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
                         .lock()
                         .unwrap()
                         .push((params[0]["topics"].clone(), params[0]["toBlock"].clone()));
-                    json!([])
+                    let filter: Filter = serde_json::from_value(params[0].clone()).unwrap();
+                    json!(
+                        seen.logs
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|log| filter.rpc_matches(log))
+                            .collect::<Vec<_>>()
+                    )
                 }
+                "eth_getTransactionByHash" => seen.transaction.lock().unwrap().clone(),
                 _ => return error(),
             };
             Json(json!({"jsonrpc":"2.0","id":id,"result":value}))
@@ -186,14 +276,18 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
     for parent in [57, 5700] {
         network.parent_chain.store(parent, Ordering::SeqCst);
         network.scheme.store(4, Ordering::SeqCst);
-        assert!(
-            settlement_provider_for_protocol(&chain, false)
-                .await
-                .unwrap()
-                .requires_finalized_tag()
-        );
+        for minor in [32, 33, 34] {
+            network.minor.store(minor, Ordering::SeqCst);
+            assert!(
+                settlement_provider_for_protocol(&chain, false)
+                    .await
+                    .unwrap()
+                    .requires_finalized_tag()
+            );
+        }
     }
     network.parent_chain.store(31337, Ordering::SeqCst);
+    network.minor.store(33, Ordering::SeqCst);
     network.scheme.store(0, Ordering::SeqCst);
     assert!(
         settlement_provider_for_protocol(&chain, false)
@@ -206,7 +300,7 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
         .await
         .unwrap();
 
-    let startup = tokio::spawn(L1State::fetch(direct, address, EDGE));
+    let startup = tokio::spawn(L1State::fetch(direct.clone(), address, EDGE));
     wait_until(|| network.tag_requests.load(Ordering::SeqCst) >= 3).await;
     assert!(!startup.is_finished());
     network.latest.store(LATEST + 2, Ordering::SeqCst);
@@ -237,7 +331,18 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
         last_finalized_executed_batch: 0,
     });
     let temp = tempfile::tempdir().unwrap();
-    let batches = ExecutedBatchStorage::new(temp.path());
+    let legacy_history = open_batch_history(temp.path(), &legacy);
+    let mut older = genesis.clone();
+    older.batch_number = 1;
+    legacy_history.write(PersistedBatch {
+        committed_batch: zksync_os_batch_types::DiscoveredCommittedBatch {
+            batch_info: older,
+            block_range: 1..=50,
+        },
+        execute_sl_block_number: Some(99),
+    });
+    let batches = open_batch_history(temp.path(), &direct);
+    assert_eq!(batches.latest_batch(), 0);
     let config = L1WatcherConfig {
         confirmations: 0,
         max_blocks_to_process: 100,
@@ -296,18 +401,38 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
                 .all(|(_, to)| *to == json!("0x7") || *to == json!("0x9"))
         );
     }
+    let hash = executed_fixture(&network, address);
+    *network.persisted_hash.lock().unwrap() = hash;
+    network.certificate.store(11, Ordering::SeqCst);
+    wait_until(|| {
+        frontier.get_finality_status().last_finalized_executed_block == 1
+            && batches.latest_batch() == 1
+    })
+    .await;
+    let batch = batches.get_batch_by_number(1).unwrap().unwrap();
+    assert_eq!(batch.block_range, 1..=1);
+    assert_eq!(batch.execute_sl_block_number, Some(11));
+    assert_eq!(batch.hash(), hash);
+    assert_eq!(
+        legacy_history
+            .get_batch_by_number(1)
+            .unwrap()
+            .unwrap()
+            .execute_sl_block_number,
+        Some(99)
+    );
+    let before_upgrade = ZkChain::new(address, legacy);
+    let result =
+        zksync_os_l1_watcher::util::reported_executed_batch(&before_upgrade, 1, 11, 11.into(), 2)
+            .await
+            .unwrap_err();
+    assert!(
+        result
+            .to_string()
+            .contains("requires certified settlement finality")
+    );
     execute.abort();
     persist.abort();
-    let mut batch_info = genesis;
-    batch_info.batch_number = 1;
-    let hash = batch_info.hash();
-    batches.write(PersistedBatch {
-        committed_batch: zksync_os_batch_types::DiscoveredCommittedBatch {
-            batch_info,
-            block_range: 1..=3,
-        },
-        execute_sl_block_number: Some(7),
-    });
     assert!(
         validate_persisted_direct_frontier(&state.diamond_proxy_l1, &batches)
             .await
@@ -316,6 +441,7 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
             .contains("ahead of finalized batch")
     );
     network.executed.store(1, Ordering::SeqCst);
+    *network.persisted_hash.lock().unwrap() = B256::ZERO;
     assert!(
         validate_persisted_direct_frontier(&state.diamond_proxy_l1, &batches)
             .await

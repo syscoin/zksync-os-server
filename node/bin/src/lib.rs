@@ -385,7 +385,13 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         last_l1_proved_block,
         last_l1_executed_block,
         last_l1_finalized_executed_block,
-    ) = commit_proof_execute_block_numbers(&l1_state, &committed_batch_provider).await;
+    ) = commit_proof_execute_block_numbers(
+        &l1_state,
+        &committed_batch_provider,
+        config.l1_watcher_config.max_blocks_to_process,
+    )
+    .await
+    .expect("failed to resolve settlement block ranges");
 
     let node_startup_state = NodeStateOnStartup {
         node_role,
@@ -795,7 +801,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
     );
 
     let persistent_batch_storage =
-        ExecutedBatchStorage::new(&config.general_config.rocks_db_path.join(BATCH_DB_NAME));
+        open_batch_history(&config.general_config.rocks_db_path, &l1_provider);
     validate_persisted_direct_frontier(&l1_state.diamond_proxy_l1, &persistent_batch_storage)
         .await
         .expect("persisted batch history disagrees with finalized settlement");
@@ -1074,15 +1080,14 @@ async fn settlement_provider_for_protocol(
     use zksync_os_contract_interface::L2DACommitmentScheme;
 
     let provider = diamond.provider().clone();
+    // Parent finality is independent of the current child protocol and DA configuration.
+    if configured_for_poda || matches!(provider.get_chain_id().await?, 57 | 5700) {
+        return Ok(provider.with_required_finalized_tag());
+    }
     let version = ProtocolSemanticVersion::try_from(
         diamond.get_raw_protocol_version(BlockId::latest()).await?,
     )?;
-    if version.is_direct_poda_v33() {
-        // On the two public NEVM networks finality belongs to the parent chain even if
-        // governance changes the diamond's DA pair while an external node is running.
-        if configured_for_poda || matches!(provider.get_chain_id().await?, 57 | 5700) {
-            return Ok(provider.with_required_finalized_tag());
-        }
+    if version >= ProtocolSemanticVersion::new(0, 33, 0) {
         // External nodes have no Core wallet config. An unconfigured v33 diamond can still
         // select PoDA, so it must not cache an immediate-finality fallback before activation.
         let scheme = diamond.get_da_commitment_scheme(BlockId::latest()).await?;
@@ -1100,6 +1105,17 @@ async fn settlement_provider_for_protocol(
     Ok(provider)
 }
 
+fn open_batch_history(root: &Path, provider: &NodeProvider) -> ExecutedBatchStorage {
+    // The old index has no certificate provenance, including for execution heights of
+    // older rows. Rebuild this derived index from canonical L1 logs once on direct nodes.
+    let directory = if provider.requires_finalized_tag() {
+        "batch-certified-v1"
+    } else {
+        BATCH_DB_NAME
+    };
+    ExecutedBatchStorage::new(&root.join(directory))
+}
+
 async fn validate_persisted_direct_frontier(
     diamond: &ZkChain<NodeProvider>,
     batches: &impl ReadBatch,
@@ -1107,7 +1123,7 @@ async fn validate_persisted_direct_frontier(
     if !diamond.provider().requires_finalized_tag() || batches.latest_batch() == 0 {
         return Ok(());
     }
-    // Older nodes could have persisted optimistic executions that a restart must not serve.
+    // A restored index must still agree with the settlement network before RPC opens.
     let number = batches.latest_batch();
     let head = diamond.provider().required_finalized_header().await;
     let block = BlockId::hash_canonical(head.hash);
@@ -1725,7 +1741,8 @@ fn check_required_operator_keys(config: &Config) {
 async fn commit_proof_execute_block_numbers(
     l1_state: &L1State,
     committed_batch_provider: &CommittedBatchProvider,
-) -> (u64, u64, u64, u64) {
+    max_blocks_to_process: u64,
+) -> anyhow::Result<(u64, u64, u64, u64)> {
     let last_committed_block = if l1_state.last_committed_batch == 0 {
         0
     } else {
@@ -1756,17 +1773,46 @@ async fn commit_proof_execute_block_numbers(
     let last_finalized_executed_block = if l1_state.last_finalized_executed_batch == 0 {
         0
     } else {
-        committed_batch_provider
-            .get(l1_state.last_finalized_executed_batch)
-            .expect("last_finalized_executed_batch is expected to be loaded")
-            .last_block_number()
+        let chain = &l1_state.diamond_proxy_l1;
+        let batch = l1_state.last_finalized_executed_batch;
+        let height =
+            zksync_os_l1_watcher::util::find_l1_execute_block_by_batch_number(chain, batch).await?;
+        anyhow::ensure!(
+            height <= l1_state.finalized_l1_block_number,
+            "execution is newer than the finalized snapshot"
+        );
+        let anchor = if chain.provider().requires_finalized_tag() {
+            let header = chain.provider().required_finalized_header().await;
+            anyhow::ensure!(
+                header.number >= l1_state.finalized_l1_block_number,
+                "settlement finalized head regressed"
+            );
+            BlockId::hash_canonical(header.hash)
+        } else {
+            l1_state.finalized_l1_block_number.into()
+        };
+        match zksync_os_l1_watcher::util::reported_executed_batch(
+            chain,
+            batch,
+            height,
+            anchor,
+            max_blocks_to_process,
+        )
+        .await?
+        {
+            Some(batch) => batch.last_block_number(),
+            None => committed_batch_provider
+                .get(batch)
+                .context("last finalized executed batch is missing")?
+                .last_block_number(),
+        }
     };
-    (
+    Ok((
         last_committed_block,
         last_proved_block,
         last_executed_block,
         last_finalized_executed_block,
-    )
+    ))
 }
 
 fn run_fake_snark_provers(
