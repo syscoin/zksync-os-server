@@ -39,6 +39,7 @@ pub struct RebuildOptions {
 /// External node command source.
 #[derive(Debug)]
 pub struct ExternalNodeCommandSource {
+    pub next_block: u64,
     pub up_to_block: Option<u64>,
     pub replays_for_sequencer: mpsc::Receiver<ReplayRecord>,
     pub pipeline_gate: PipelineAdmissionReceiver,
@@ -292,6 +293,16 @@ impl PipelineComponent for ExternalNodeCommandSource {
                 break;
             };
             let block_number = record.block_context.block_number;
+            // SYSCOIN: The prefix below the startup replay position is available for
+            // finality verification while this single consumer applies the replacement suffix.
+            anyhow::ensure!(
+                block_number == self.next_block,
+                "external replay expected block {}, received {block_number}",
+                self.next_block
+            );
+            self.next_block = block_number
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("replay block number overflow"))?;
             let timestamp = record.block_context.timestamp;
             let txs = record.transactions.len();
             let force_preimages = record.force_preimages.len();

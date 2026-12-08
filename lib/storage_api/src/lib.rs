@@ -10,7 +10,7 @@ mod replay;
 pub use replay::{ReadReplay, ReadReplayExt, WriteReplay};
 
 mod batch;
-pub use batch::{PersistedBatch, ReadBatch, WriteBatch};
+pub use batch::{LocalReplayCheckpoint, PersistedBatch, ReadBatch, WriteBatch};
 
 pub mod notifications;
 

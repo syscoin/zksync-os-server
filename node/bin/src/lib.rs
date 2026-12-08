@@ -12,6 +12,7 @@ mod direct_finality_tests;
 mod en_remote_config;
 mod init_tx_forwarder;
 mod l1_revert;
+mod local_finality;
 mod main_node_client;
 mod node_state_on_startup;
 pub mod pig_telemetry;
@@ -906,10 +907,75 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         effective_pubdata_mode,
     );
 
+    let mut completed_tree = None;
+    let rpc_finality = if node_role.is_external() && l1_provider.requires_finalized_tag() {
+        let diamond = &l1_state.diamond_proxy_l1;
+        let head = l1_provider.required_finalized_header().await;
+        let anchor = BlockId::hash_canonical(head.hash);
+        let genesis_batch = load_genesis_stored_batch_info(
+            genesis.state().await,
+            genesis_root_hash,
+            genesis_root_leaves,
+        )
+        .await
+        .expect("invalid local genesis");
+        assert_eq!(
+            genesis_batch.hash(),
+            diamond
+                .stored_batch_hash(0, anchor)
+                .await
+                .expect("cannot read certified genesis"),
+            "local genesis differs from certified registration"
+        );
+        assert_eq!(
+            repositories
+                .get_block_by_number(0)
+                .expect("cannot read RPC genesis")
+                .expect("missing RPC genesis")
+                .hash(),
+            genesis.state().await.header.hash(),
+            "RPC genesis differs from certified registration"
+        );
+        // SYSCOIN: Startup can rewrite its replay suffix. Only the prefix below its first
+        // replay block is stable until the local tree manager completes each replacement.
+        let stable_prefix = starting_block
+            .saturating_sub(1)
+            .min(node_startup_state.repositories_persisted_block)
+            .min(node_startup_state.block_replay_storage_last_block)
+            .min(node_startup_state.tree_last_block)
+            .min(*node_startup_state.state_block_range_available.end());
+        let (sender, completed) = watch::channel(stable_prefix);
+        completed_tree = Some(sender);
+        let published = local_finality::rpc_finality(&finality_storage);
+        runtime.spawn_critical_task(
+            "external node settlement status",
+            local_finality::follow_settlement(finality_storage.subscribe(), published.clone()),
+        );
+        let verifier = local_finality::Verifier {
+            local: local_finality::LocalHistory {
+                replay: block_replay_storage.clone(),
+                repository: repositories.clone(),
+                state: state.clone(),
+                tree: tree_db.clone(),
+                chain_id,
+                sl_chain_id: l1_state.l1_chain_id,
+            },
+            batches: persistent_batch_storage.clone(),
+            diamond: diamond.clone(),
+            settled: finality_storage.clone(),
+            published: published.clone(),
+            completed,
+        };
+        verifier.start(runtime, genesis_batch).await;
+        published
+    } else {
+        finality_storage.clone()
+    };
+
     let rpc_storage = RpcStorage::new(
         repositories.clone(),
         block_replay_storage.clone(),
-        finality_storage.clone(),
+        rpc_finality,
         persistent_batch_storage.clone(),
         state.clone(),
         tree_for_rpc,
@@ -1025,6 +1091,8 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         run_en_pipeline(
             &config,
             replays_for_sequencer,
+            starting_block,
+            completed_tree,
             committed_batch_provider.clone(),
             node_startup_state,
             archiving_block_replay_storage,
@@ -1413,6 +1481,7 @@ async fn run_main_node_pipeline(
                 }),
         )
         .pipe(TreeManager {
+            completed_tree: None,
             tree: tree.clone(),
             runtime: runtime.clone(),
         });
@@ -1620,6 +1689,8 @@ async fn run_main_node_pipeline(
 async fn run_en_pipeline(
     config: &Config,
     replays_for_sequencer: tokio::sync::mpsc::Receiver<ReplayRecord>,
+    starting_block: u64,
+    completed_tree: Option<watch::Sender<u64>>,
     committed_batch_provider: CommittedBatchProvider,
     node_state_on_startup: NodeStateOnStartup,
     block_replay_storage: impl WriteReplay + Clone,
@@ -1649,6 +1720,7 @@ async fn run_en_pipeline(
 
     let pipeline = Pipeline::new(runtime.clone())
         .pipe(ExternalNodeCommandSource {
+            next_block: starting_block,
             replays_for_sequencer,
             up_to_block: config.sequencer_config.en_sync_up_to_block,
             pipeline_gate,
@@ -1682,6 +1754,7 @@ async fn run_en_pipeline(
                 }),
         )
         .pipe(TreeManager {
+            completed_tree,
             tree: tree.clone(),
             runtime: runtime.clone(),
         });

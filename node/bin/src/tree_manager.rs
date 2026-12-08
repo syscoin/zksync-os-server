@@ -21,6 +21,7 @@ const MAX_BLOCKS_PER_ITERATION: usize = 32;
 
 pub(crate) struct TreeManager {
     pub tree: MerkleTree<RocksDBWrapper>,
+    pub completed_tree: Option<tokio::sync::watch::Sender<u64>>,
     pub runtime: Runtime,
 }
 
@@ -132,6 +133,9 @@ impl PipelineComponent for TreeManager {
                 .expect("uninitialized tree after applying blocks");
             assert_eq!(last_processed_block, last_block_number);
 
+            if let Some(completed) = &self.completed_tree {
+                completed.send_replace(last_block_number);
+            }
             // Forward each block downstream.
             for tree_block in tree_blocks {
                 output.send_and_record(tree_block, &state_reporter)?;

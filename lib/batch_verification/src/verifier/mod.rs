@@ -138,7 +138,7 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone>
                     .iter()
                     .map(|block| NativeBatchBlock {
                         replay_record: &block.record,
-                        tree_data: &block.tree,
+                        tree_data: Some(&block.tree),
                     })
                     .collect::<Vec<_>>();
                 if direct {
@@ -511,7 +511,7 @@ mod tests {
             ProvingVersion::V8,
             &[NativeBatchBlock {
                 replay_record: &tree_block.record,
-                tree_data: &tree_block.tree,
+                tree_data: Some(&tree_block.tree),
             }],
             &read_state,
             tree.clone(),
@@ -572,13 +572,37 @@ mod tests {
         let run = zksync_os_native_pig::generate_syscoin_poda_batch_run(
             &[NativeBatchBlock {
                 replay_record: &block.record,
-                tree_data: &block.tree,
+                tree_data: Some(&block.tree),
+            }],
+            &state,
+            tree.clone(),
+        )
+        .unwrap();
+
+        let historical = generate_syscoin_poda_batch_run(
+            &[NativeBatchBlock {
+                replay_record: &block.record,
+                tree_data: None,
             }],
             &state,
             tree,
         )
         .unwrap();
-
+        assert_eq!(
+            historical.batch_public_input_hash,
+            run.batch_public_input_hash
+        );
+        assert_eq!(historical.pubdata, run.pubdata);
+        let (from_history, _) = historical
+            .seal_syscoin_poda_batch(
+                &previous,
+                BATCH_NUMBER,
+                1..=1,
+                &protocol,
+                CHAIN_ID,
+                SL_CHAIN_ID,
+            )
+            .unwrap();
         assert_eq!((run.chain_id, run.sl_chain_id), (CHAIN_ID, SL_CHAIN_ID));
         assert!(!run.prover_input.is_empty());
         assert!(run.pubdata.starts_with(&[3, 0]));
@@ -603,6 +627,10 @@ mod tests {
         assert_eq!(
             (pending.first_block_number, pending.last_block_number),
             (Some(1), Some(1))
+        );
+        assert_eq!(
+            from_history.into_stored().hash(),
+            pending.clone().into_stored().hash()
         );
         assert_eq!(pending.operator_da_input, ids);
         assert_eq!(pending.da_commitment, keccak256(&ids));
@@ -669,7 +697,7 @@ mod tests {
             ProvingVersion::V8,
             &[NativeBatchBlock {
                 replay_record: &tree_block.record,
-                tree_data: &tree_block.tree,
+                tree_data: Some(&tree_block.tree),
             }],
             &read_state,
             tree.clone(),
@@ -721,7 +749,7 @@ mod tests {
             ProvingVersion::V8,
             &[NativeBatchBlock {
                 replay_record: &tree_block.record,
-                tree_data: &tree_block.tree,
+                tree_data: Some(&tree_block.tree),
             }],
             read_state,
             tree.clone(),
@@ -814,7 +842,7 @@ mod tests {
         let run = zksync_os_native_pig::generate_syscoin_poda_batch_run(
             &[NativeBatchBlock {
                 replay_record: &block.record,
-                tree_data: &block.tree,
+                tree_data: Some(&block.tree),
             }],
             &state,
             tree,

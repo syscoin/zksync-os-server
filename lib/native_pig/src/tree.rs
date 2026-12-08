@@ -317,40 +317,51 @@ impl Drop for VersionedMerkleTree {
 /// at all.
 #[derive(Debug)]
 pub struct EfficientTreeAdapter {
-    main: TreeOutputAdapter,
+    main: Option<TreeOutputAdapter>,
     fallback: VersionedMerkleTree,
 }
 
 impl EfficientTreeAdapter {
     pub fn new(tree_data: BlockMerkleTreeData, fallback: VersionedMerkleTree) -> Self {
         Self {
-            main: TreeOutputAdapter::new(tree_data),
+            main: Some(TreeOutputAdapter::new(tree_data)),
+            fallback,
+        }
+    }
+
+    pub fn from_history(fallback: VersionedMerkleTree) -> Self {
+        Self {
+            main: None,
             fallback,
         }
     }
 
     pub fn read(&mut self, key: B256) -> Option<B256> {
         self.main
-            .read(key)
-            .unwrap_or_else(|_| self.fallback.read(key))
+            .as_mut()
+            .and_then(|proof| proof.read(key).ok())
+            .unwrap_or_else(|| self.fallback.read(key))
     }
 
     pub fn tree_index(&mut self, key: B256) -> Option<u64> {
         self.main
-            .tree_index(key)
-            .unwrap_or_else(|_| self.fallback.tree_index(key))
+            .as_mut()
+            .and_then(|proof| proof.tree_index(key).ok())
+            .unwrap_or_else(|| self.fallback.tree_index(key))
     }
 
     pub fn merkle_proof(&mut self, tree_index: u64) -> RawLeafProof {
         self.main
-            .merkle_proof(tree_index)
-            .unwrap_or_else(|_| self.fallback.merkle_proof(tree_index))
+            .as_mut()
+            .and_then(|proof| proof.merkle_proof(tree_index).ok())
+            .unwrap_or_else(|| self.fallback.merkle_proof(tree_index))
     }
 
     pub fn prev_tree_index(&mut self, key: B256) -> u64 {
         self.main
-            .prev_tree_index(key)
-            .unwrap_or_else(|_| self.fallback.prev_tree_index(key))
+            .as_mut()
+            .and_then(|proof| proof.prev_tree_index(key).ok())
+            .unwrap_or_else(|| self.fallback.prev_tree_index(key))
     }
 }
 

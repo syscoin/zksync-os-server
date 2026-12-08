@@ -4,7 +4,7 @@ use anyhow::Context;
 use std::path::Path;
 use zksync_os_rocksdb::RocksDB;
 use zksync_os_rocksdb::db::{NamedColumnFamily, WriteBatch as RocksdbWriteBatch};
-use zksync_os_storage_api::{PersistedBatch, ReadBatch, WriteBatch};
+use zksync_os_storage_api::{LocalReplayCheckpoint, PersistedBatch, ReadBatch, WriteBatch};
 
 #[derive(Clone, Debug)]
 pub struct ExecutedBatchStorage {
@@ -49,6 +49,45 @@ impl ExecutedBatchStorage {
 
         // todo: initialize with genesis
         Self { db }
+    }
+
+    // SYSCOIN: Keep verified local replay checkpoints distinct from the settlement
+    // watcher cursor. Startup may rewrite a suffix and needs its nearest stable prefix.
+    const LOCAL_REPLAY: &'static [u8] = b"local-replay/v1/";
+
+    pub fn save_local_replay(&self, checkpoint: &LocalReplayCheckpoint) -> anyhow::Result<()> {
+        let key = [Self::LOCAL_REPLAY, &checkpoint.block.to_be_bytes()].concat();
+        let mut write = self.db.new_write_batch();
+        write.put_cf(
+            ExecutedBatchColumnFamily::Latest,
+            &key,
+            &serde_json::to_vec(checkpoint)?,
+        );
+        self.db.write(write)?;
+        Ok(())
+    }
+
+    pub fn local_replay_at_or_before(
+        &self,
+        height: u64,
+    ) -> anyhow::Result<Option<LocalReplayCheckpoint>> {
+        let end = [Self::LOCAL_REPLAY, &height.to_be_bytes()].concat();
+        let row = self
+            .db
+            .to_iterator_cf(ExecutedBatchColumnFamily::Latest, ..=end.as_slice())
+            .next();
+        let Some((key, value)) = row else {
+            return Ok(None);
+        };
+        let Some(number) = key.strip_prefix(Self::LOCAL_REPLAY) else {
+            return Ok(None);
+        };
+        let checkpoint: LocalReplayCheckpoint = serde_json::from_slice(&value)?;
+        anyhow::ensure!(
+            number == checkpoint.block.to_be_bytes(),
+            "inconsistent local replay checkpoint"
+        );
+        Ok(Some(checkpoint))
     }
 
     fn write_batch_unchecked(&self, executed_batch: PersistedBatch) {

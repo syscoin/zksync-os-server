@@ -34,10 +34,12 @@ pub(super) fn seal(
             );
             Ok(NativeBatchBlock {
                 replay_record: &block.record,
-                tree_data: block
-                    .tree_data
-                    .as_ref()
-                    .context("direct batch requires per-block tree data")?,
+                tree_data: Some(
+                    block
+                        .tree_data
+                        .as_ref()
+                        .context("direct batch requires per-block tree data")?,
+                ),
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;

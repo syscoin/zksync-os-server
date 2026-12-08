@@ -165,7 +165,7 @@ impl Capture {
             .iter()
             .map(|(replay_record, tree_data, _)| NativeBatchBlock {
                 replay_record,
-                tree_data,
+                tree_data: Some(tree_data),
             })
             .collect();
         let (genesis_root, genesis_leaves) = self.tree.root_info(0)?.context("missing genesis")?;

@@ -1,7 +1,21 @@
-use alloy::primitives::{B256, BlockNumber};
+use alloy::primitives::{Address, B256, BlockNumber};
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
 use zksync_os_batch_types::DiscoveredCommittedBatch;
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LocalReplayCheckpoint {
+    pub chain_id: u64,
+    pub sl_chain_id: u64,
+    pub diamond: Address,
+    pub execute_sl_block_number: u64,
+    pub execute_sl_block_hash: B256,
+    pub genesis: B256,
+    pub batch: u64,
+    pub block: u64,
+    pub stored: B256,
+    pub header: B256,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PersistedBatch {
