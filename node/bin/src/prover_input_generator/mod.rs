@@ -76,8 +76,8 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> PipelineComponent
                 // Even with PIG disabled, the V8+ batcher consumes per-block tree data at seal
                 // time (the native batch run produces the canonical commit data, not just the
                 // prover input); pre-V8 blocks don't need it.
-                let needs_tree_data =
-                    ProvingVersion::try_from(replay_record.protocol_version.clone())
+                let needs_tree_data = replay_record.protocol_version.is_direct_poda_v33()
+                    || ProvingVersion::try_from(replay_record.protocol_version.clone())
                         .is_ok_and(|v| v >= ProvingVersion::V8);
                 output.send_and_record(
                     ProverBlock {
@@ -165,15 +165,18 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> ProverInputGenerator<
             .adapt_for_protocol_version(&replay_record.protocol_version)
             .da_commitment_scheme();
         let block_number = replay_record.block_context.block_number;
-        let proving_version = ProvingVersion::try_from(replay_record.protocol_version.clone())
-            .expect("invalid protocol version");
         tracing::debug!(
             block_number,
             "ProverInputGenerator started processing block {} with {} transactions",
             block_number,
             replay_record.transactions.len(),
         );
-        if proving_version >= ProvingVersion::V8 {
+        let proving_version = ProvingVersion::try_from(replay_record.protocol_version.clone());
+        if replay_record.protocol_version.is_direct_poda_v33()
+            || proving_version
+                .as_ref()
+                .is_ok_and(|&v| v >= ProvingVersion::V8)
+        {
             // V8 prover input is generated natively at batch seal time; pass the block's tree
             // data along so the batch run can serve tree queries without I/O.
             let _ = result_tx.send(ProverBlock {
@@ -186,6 +189,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> ProverInputGenerator<
             return result_rx;
         }
 
+        let proving_version = proving_version.expect("invalid protocol version");
         let versioned_tree = VersionedMerkleTree::new(self.merkle_tree.clone(), block_number - 1);
 
         let mut handle = tokio::task::spawn_blocking(move || {

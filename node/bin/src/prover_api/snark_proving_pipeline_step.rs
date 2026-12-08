@@ -71,7 +71,14 @@ impl PipelineComponent for SnarkProvingPipelineStep {
         tokio::select! {
             result = async {
                 while let Some(batch) = input.recv_and_record_picked(&state_reporter).await {
-                    if batch.batch_number() > self.last_proved_batch_number {
+                    if batch.batch.batch_info.protocol_version.is_direct_poda_v33() && batch.batch_number() > self.last_proved_batch_number {
+                        let command = ProofCommand::direct(batch)?;
+                        output.send_and_record(L1SenderCommand::SendToL1(command), &state_reporter)?;
+                    } else if batch.batch_number() > self.last_proved_batch_number {
+                        anyhow::ensure!(
+                            batch.batch.batch_info.protocol_version.minor <= 32,
+                            "the legacy SNARK worker cannot settle this protocol"
+                        );
                         self.snark_job_manager.add_job(batch).await;
                     } else {
                         let passthrough = L1SenderCommand::Passthrough(Box::new(batch));

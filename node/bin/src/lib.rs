@@ -1232,6 +1232,22 @@ async fn run_main_node_pipeline(
         config.prover_api_config.max_assigned_batch_range,
     );
 
+    let fri_proving_step = fri_proving_step.with_direct_receipts(
+        config
+            .batcher_config
+            .direct_poda_rehearsal
+            .as_ref()
+            .and_then(|deployment| {
+                deployment.gkr_worker.clone().map(|worker| {
+                    prover_api::direct_receipts::DirectReceipts::new(
+                        l1_provider.clone(),
+                        worker,
+                        deployment.settlement_chain_id,
+                    )
+                })
+            }),
+    );
+
     let (snark_proving_step, snark_job_manager) = SnarkProvingPipelineStep::new(
         config.prover_api_config.max_fris_per_snark,
         node_state_on_startup.l1_state.last_proved_batch,

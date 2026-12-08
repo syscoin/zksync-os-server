@@ -182,10 +182,6 @@ impl<BatchStorage: WriteBatch> ProcessRawEvents for L1PersistBatchWatcher<BatchS
             .extend(BlockExecution::SIGNATURE_HASH)
     }
 
-    fn filter_events(&self, logs: Vec<Log>) -> Vec<Log> {
-        logs
-    }
-
     async fn process_raw_event(
         &mut self,
         provider: &NodeProvider,

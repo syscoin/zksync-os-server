@@ -78,7 +78,7 @@ jobs:
 
       - name: Build
         env:
-          RUSTFLAGS: '--cfg tokio_unstable'
+          RUSTFLAGS: '--cfg tokio_unstable --cfg curve25519_dalek_backend="serial"'
         run: |
           cargo build --profile "${RELEASE_PROFILE}" \
             --target "${{ matrix.target }}" --bin "${ZKSYNC_OS_SERVER_BIN}" --features gcp

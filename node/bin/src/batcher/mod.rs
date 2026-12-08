@@ -4,6 +4,7 @@ use crate::config::BatcherConfig;
 use crate::prover_block::ProverBlock;
 use alloy::consensus::BlobTransactionSidecar;
 use alloy::primitives::Address;
+use anyhow::Context as _;
 use async_trait::async_trait;
 use std::pin::Pin;
 use tokio::sync::mpsc;
@@ -24,6 +25,8 @@ use zksync_os_types::PubdataMode;
 
 pub mod batch_builder;
 mod batch_deadline_policy;
+mod direct_gkr;
+mod direct_poda;
 mod seal_criteria;
 pub mod util;
 
@@ -330,11 +333,106 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
             .pubdata_mode
             .adapt_for_protocol_version(protocol_version);
 
+        if protocol_version.is_direct_poda_v33() {
+            let sealed = self
+                .seal_direct_batch(blocks, prev_batch_info, batch_number, pubdata_mode, None)
+                .await?;
+            return Ok(Some(sealed));
+        }
+
         /* ---------- seal the batch ---------- */
         let batch_envelope = self
             .seal_batch_blocking(blocks, prev_batch_info.clone(), batch_number, pubdata_mode)
             .await?;
         Ok(Some(batch_envelope))
+    }
+
+    async fn seal_direct_batch(
+        &self,
+        blocks: Vec<ProverBlock>,
+        previous: &StoredBatchInfo,
+        batch_number: u64,
+        pubdata_mode: PubdataMode,
+        committed: Option<alloy::primitives::B256>,
+    ) -> anyhow::Result<BatchForSigning<ProverInput>> {
+        let deployment = self
+            .batcher_config
+            .direct_poda_rehearsal
+            .as_ref()
+            .context("direct PoDA deployment is not configured")?;
+        anyhow::ensure!(
+            deployment.settlement_chain_id == self.sl_chain_id,
+            "unexpected direct settlement chain"
+        );
+        let (chain_id, sl_chain_id, diamond) =
+            (self.chain_id, self.sl_chain_id, self.chain_address);
+        let previous = previous.clone();
+        let state = self.read_state.clone();
+        let tree = self.merkle_tree.clone();
+        let worker = deployment.gkr_worker.clone();
+        let core_genesis = deployment.core_genesis_hash;
+        let (envelope, publication) = tokio::task::spawn_blocking(move || {
+            let (batch, publication, statement, words) = direct_poda::seal(
+                &blocks,
+                &previous,
+                batch_number,
+                chain_id,
+                sl_chain_id,
+                &state,
+                tree,
+            )?;
+            if let Some(expected) = committed {
+                anyhow::ensure!(
+                    batch.clone().into_stored().hash() == expected,
+                    "replayed direct batch differs from its settlement commitment"
+                );
+            }
+            let view = state.state_view_at(
+                blocks
+                    .last()
+                    .context("empty direct batch")?
+                    .output
+                    .header
+                    .number,
+            )?;
+            let multichain_root = zksync_os_storage_api::read_multichain_root(view);
+            if let Some(worker) = &worker {
+                direct_gkr::export_job(
+                    worker,
+                    core_genesis,
+                    diamond,
+                    &previous,
+                    &batch,
+                    statement,
+                    &words,
+                )?;
+            }
+            let envelope = batch_builder::finish_envelope(
+                &blocks,
+                previous,
+                batch,
+                diamond,
+                pubdata_mode,
+                None,
+                multichain_root,
+                ProverInput::Real(words),
+            )?;
+            anyhow::Ok((envelope, publication))
+        })
+        .await??;
+        if committed.is_none() {
+            direct_poda::publish(
+                deployment,
+                &envelope.batch.batch_info.operator_da_input,
+                &publication,
+            )
+            .await?;
+        }
+        anyhow::ensure!(
+            deployment.gkr_worker.is_some(),
+            "direct PoDA rehearsal completed; a GKR receipt worker is required for settlement"
+        );
+        Ok(envelope)
     }
 
     /// Runs [`batch_builder::seal_batch`] on a blocking thread: sealing runs batch PIG
@@ -418,6 +516,19 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
             existing_batch.last_block_number(),
             "Block number mismatch in last block of a rebuilt batch"
         );
+
+        if blocks[0].record.protocol_version.is_direct_poda_v33() {
+            let envelope = self
+                .seal_direct_batch(
+                    blocks,
+                    prev_batch_info,
+                    batch_number,
+                    self.pubdata_mode,
+                    Some(existing_batch.batch_info.hash()),
+                )
+                .await?;
+            return Ok(Some(envelope));
+        }
 
         // Rebuild the batch from blocks.
         // Assume pubdata mode does not change
