@@ -1,7 +1,8 @@
-"""Execute the two signed Pali transactions with the Bogota EELS state transition."""
+"""Execute signed Pali transactions in separate blocks of the pinned Bogota reference VM."""
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from ethereum_rlp import rlp
@@ -11,13 +12,13 @@ from ethereum.crypto.hash import keccak256
 from ethereum.forks.bogota.block_access_lists import BlockAccessListBuilder
 from ethereum.forks.bogota.blocks import FrameTransactionReceipt
 from ethereum.forks.bogota.fork_types import ExecutionGas
-from ethereum.forks.bogota.frame_processing import process_frame_transaction
-from ethereum.forks.bogota.state_tracker import BlockState, TransactionState, get_account, get_code, get_storage
+from ethereum.forks.bogota.fork import process_transaction
+from ethereum.forks.bogota.state_tracker import BlockState, TransactionState, extract_block_diff, get_account, get_code, get_storage
 from ethereum.forks.bogota.transactions import decode_transaction, get_transaction_hash
 from ethereum.forks.bogota.transactions.frame_transaction import compute_frame_signature_hash
 from ethereum.forks.bogota.vm import BlockEnvironment, BlockOutput
 from ethereum.forks.bogota.vm.protocol_verifiers.mapping import PROTOCOL_VERIFIERS, ProtocolVerifier
-from ethereum.merkle_patricia_trie import trie_get
+from ethereum.merkle_patricia_trie import root as trie_root, trie_get
 from ethereum.state import Account, Address, EMPTY_CODE_HASH
 
 
@@ -43,6 +44,18 @@ class PreState:
 
     def get_storage(self, addr, key):
         return self.storage.get((addr, key), U256(0))
+
+
+    def apply(self, diff):
+        for addr, account in diff.account_changes.items():
+            if account is None:
+                self.accounts.pop(addr, None)
+            else:
+                self.accounts[addr] = account
+        self.code.update(diff.code_changes)
+        self.storage = {k: v for k, v in self.storage.items() if k[0] not in diff.storage_clears}
+        for addr, writes in diff.storage_changes.items():
+            self.storage.update({(addr, slot): value for slot, value in writes.items()})
 
 
 def compile_evm(solc, source):
@@ -93,7 +106,11 @@ def main():
     recovery = compile_evm(solc, root / "src/pali/PaliFrameRecovery.sol")
     assert keccak256(template) == unhex(fixture["creationCodeHash"])
     assert factory == address(fixture["factory"]) and fixture["chainId"] == 31337
-    assert len(fixture["transactions"]) == 2
+    values = fixture.get("suite") == "value-transfer"
+    assert len(fixture["transactions"]) == (4 if values else 2)
+    recipient = address("aaaa000000000000000000000000000000000070")
+    reverter = address("aaaa000000000000000000000000000000000099")
+    forwarder = address("aaaa000000000000000000000000000000000066")
 
     module = address("aaaa000000000000000000000000000000000088")
     guardian = address("42")
@@ -108,7 +125,10 @@ def main():
     assert len(runtime) > 0
     factory_code = unhex("7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3")
     codes = {factory: factory_code, module: runtime, impl_addr: impl_code,
-             address("aaaa000000000000000000000000000000000099"): unhex("60006000fd")}
+             reverter: unhex("60006000fd")}
+    if values:
+        # Forward CALLVALUE to the existing recipient and revert if the nested call fails.
+        codes[forwarder] = unhex("5f5f5f5f3473") + recipient + unhex("5af115602157005b5f5ffd")
     accounts = {addr: Account(Uint(1), U256(0), keccak256(code)) for addr, code in codes.items()}
     accounts[sender] = Account(Uint(0), U256(10**18), EMPTY_CODE_HASH)
     guardian_slot = keccak256(guardian.rjust(32, b"\x00") + bytes(32))
@@ -140,7 +160,6 @@ def main():
         return verdict == "valid"
 
     PROTOCOL_VERIFIERS[address("0102")] = ProtocolVerifier(gas_cost=ExecutionGas(Uint(250_000)), verify=verify)
-    output = BlockOutput()
     balance = 10**18
     for i, entry in enumerate(fixture["transactions"]):
         raw = unhex(entry["raw"])
@@ -148,47 +167,60 @@ def main():
         assert transaction.sender == sender
         assert get_transaction_hash(raw) == unhex(entry["txID"])
         assert compute_frame_signature_hash(transaction) == unhex(entry["signatureHash"])
-        before = int(output.cumulative_gas_used)
-        execution_before = int(output.block_gas_used)
-        state_before = int(output.block_state_gas_used)
-        process_frame_transaction(env, output, transaction, Uint(i))
-        encoded = trie_get(output.receipts_trie, rlp.encode(Uint(i)))
+        env = replace(env, state=BlockState(pre_state=state), number=Uint(i + 1),
+                      time=U256(1000 + i), slot_number=U64(i + 1), block_access_list_builder=BlockAccessListBuilder())
+        output = BlockOutput()
+        process_transaction(env, output, transaction, Uint(0))
+        encoded = trie_get(output.receipts_trie, rlp.encode(Uint(0)))
         assert encoded[0] == 6
         receipt = rlp.decode_to(FrameTransactionReceipt, encoded[1:])
         frames = receipt.frame_receipts
         assert receipt.payer == sender
-        assert [int(fr.status) for fr in frames] == ([1, 1, 1, 1, 1] if i == 0 else [1, 1, 1, 0])
+        reverted = i == (2 if values else 1)
+        assert [int(fr.status) for fr in frames] == [1] * (4 if i == 0 else 3) + [int(not reverted)]
         view = TransactionState(parent=env.state)
         current = get_account(view, sender)
         def slot(index):
             return int(get_storage(view, sender, Bytes32(index.to_bytes(32, "big"))))
         assert slot(0) == int(entry["nextCommitment"], 16)
         assert slot(1) & (2**64 - 1) == i + 1
-        assert slot(3) == int.from_bytes(module, "big")
-        assert slot(4) == 1 and current.nonce == i + 2
+        assert slot(3) == (0 if values else int.from_bytes(module, "big"))
+        assert slot(4) == (0 if values else 1) and current.nonce == i + 2
         expected_code = unhex("363d3d373d3d3d363d73") + impl_addr + unhex("5af43d82803e903d91602b57fd5bf3")
         assert get_code(view, current.code_hash) == expected_code
-        used = int(output.cumulative_gas_used) - before
-        assert balance - int(current.balance) == 2 * used
+        used = int(output.cumulative_gas_used)
+        paid = (12345, 321, 0, 19)[i] if values else 0
+        assert balance - int(current.balance) == 2 * used + paid
+        value_state = {}
+        if values:
+            def transfer(origin, target, amount):
+                return (address("ff" * 19 + "fe"),
+                        (keccak256(b"Transfer(address,address,uint256)"), origin.rjust(32, b"\0"), target.rjust(32, b"\0")),
+                        amount.to_bytes(32, "big"))
+            assert all(not fr.logs for fr in frames[:-1])
+            events = [(log.address, tuple(log.topics), log.data) for log in frames[-1].logs]
+            expected_events = ([transfer(sender, recipient, paid)] if i < 2 else [] if reverted else
+                               [transfer(sender, forwarder, paid), transfer(forwarder, recipient, paid)])
+            assert events == expected_events
+            balances = {as_hex(a): hex(get_account(view, a).balance) for a in (recipient, reverter, forwarder)}
+            assert get_account(view, recipient).balance == (12345, 12666, 12666, 12685)[i]
+            assert get_account(view, reverter).balance == get_account(view, forwarder).balance == 0
+            value_state = {"recipientBalances": balances, "transferLogs": [
+                {"address": as_hex(a), "topics": [as_hex(t) for t in topics], "data": as_hex(data)}
+                for a, topics, data in events]}
         if fixture_output is not None:
-            # The node fixture seals one transaction per block. All other receipt fields
-            # come directly from the committed EELS receipt.
-            single = b"\x06" + rlp.encode((Uint(used), receipt.payer, frames))
-            def root_of_only_entry(value):
-                # Compact leaf path for the trie key RLP(0), with value encoded as a byte string.
-                return as_hex(keccak256(rlp.encode((b"\x20\x80", value))))
             expected.append({
                 "raw": entry["raw"], "id": as_hex(get_transaction_hash(raw)),
-                "headerGasUsed": hex(max(int(output.block_gas_used) - execution_before,
-                                         int(output.block_state_gas_used) - state_before)),
-                "receiptsRoot": root_of_only_entry(single), "transactionsRoot": root_of_only_entry(raw),
-                "receipt": as_hex(single), "payer": as_hex(receipt.payer),
+                "headerGasUsed": hex(max(output.block_gas_used, output.block_state_gas_used)),
+                "receiptsRoot": as_hex(trie_root(output.receipts_trie)), "transactionsRoot": as_hex(trie_root(output.transactions_trie)),
+                "receipt": as_hex(encoded), "payer": as_hex(receipt.payer),
                 "frameReceipts": [{"status": hex(fr.status), "execution": hex(fr.gas_used.execution),
                                   "state": hex(fr.gas_used.state)} for fr in frames],
                 "nonce": hex(current.nonce), "balance": hex(current.balance),
                 "storage": {hex(slot_id): hex(slot(slot_id)) for slot_id in (0, 1, 3, 4)},
-                "accountCode": as_hex(expected_code),
+                "accountCode": as_hex(expected_code), **value_state,
             })
+        state.apply(extract_block_diff(env.state))
         balance = int(current.balance)
         print(json.dumps({"tx": entry["txID"], "paidGas": used, "nonce": int(current.nonce),
                           "rotation": i + 1, "receipt": "0x" + encoded.hex()}))
