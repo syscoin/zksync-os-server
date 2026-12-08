@@ -41,3 +41,7 @@ futures-util = "0.3"
 reqwest = "0.11.27"
 serde_json = "1.0.140"
 
+# SYSCOIN: The standalone Ethers load generator uses the same legacy K256 signer.
+[patch.crates-io]
+elliptic-curve = { git = "https://github.com/syscoin/rustcrypto-traits", rev = "b088b0f54727acfa57bd681df110e06402e288b6" }
+k256 = { git = "https://github.com/syscoin/rustcrypto-elliptic-curves", rev = "d4faa83d9e14fbc121a4b2aebebe632917a0c2a8" }
