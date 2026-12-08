@@ -14,7 +14,7 @@ def main():
     for package in packages:
         name = package["name"]
         source = package.get("source", "")
-        if name == "crypto" or (name == "airbender-crypto" and "73b33d99ea74dbd08160b15af71e0ea2f105ad43" in source):
+        if name == "crypto" or (name == "airbender-crypto" and "aedd616f8dd49d448099271c284e9df21d489e49" not in source):
             git_url, revision = source.rsplit("#", 1)
             lanes[f"{git_url}#{name}@{package['version']}"] = revision
     if len(lanes) != 5:
