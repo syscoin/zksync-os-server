@@ -134,6 +134,16 @@ pub struct RepositoryDb {
 }
 
 impl RepositoryDb {
+    #[cfg(test)]
+    pub(crate) fn new_for_cache_test(path: &Path, genesis: &Sealed<Block<TxHash>>) -> Self {
+        let db = RocksDB::<RepositoryCF>::new(path).unwrap();
+        Self::write_block_inner(&db, genesis, &[]);
+        Self {
+            db,
+            latest_block_number: watch::channel(0).0,
+        }
+    }
+
     pub async fn new(db_path: &Path, genesis: &Genesis) -> Self {
         let db = RocksDB::<RepositoryCF>::new(db_path).expect("Failed to open db");
         let db_block_number = db
