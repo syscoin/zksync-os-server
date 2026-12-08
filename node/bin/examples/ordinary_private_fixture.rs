@@ -102,16 +102,16 @@ impl ReadRpcStorage for Storage {
         self.tree.as_ref()
     }
 }
-fn context(general_frames: bool) -> BlockContext {
+fn context(general_frames: bool, reference_fees: bool) -> BlockContext {
     BlockContext {
         chain_id: 31337,
         gas_limit: 100_000_000,
         pubdata_limit: 2_000_000,
         execution_version: zksync_os_types::ExecutionVersion::V8 as u32,
-        coinbase: Address::repeat_byte(0x96),
+        coinbase: Address::repeat_byte(if general_frames { 0xab } else { 0x96 }),
         eip1559_basefee: U256::from(if general_frames { 1 } else { 100_000 }),
-        pubdata_price: U256::from(10),
-        native_price: U256::ONE,
+        pubdata_price: U256::from(if reference_fees { 0 } else { 10 }),
+        native_price: U256::from(u8::from(!reference_fees)),
         blob_fee: U256::ONE,
         ..Default::default()
     }
@@ -324,7 +324,9 @@ async fn main() -> Result<()> {
     let root = Path::new(&dir);
     std::fs::create_dir_all(root)?;
     let arg = args.next();
-    let general_frames = arg.as_deref() == Some("--frame-fixture");
+    let reference_fees = arg.as_deref() == Some("--frame-fixture");
+    let general_frames = reference_fees || arg.as_deref() == Some("--frame-fixture-priced");
+    let initial_context = context(general_frames, reference_fees);
     let state = if general_frames {
         let path = args
             .next()
@@ -365,9 +367,9 @@ async fn main() -> Result<()> {
     );
     let mut header = zksync_os_genesis::genesis_header().into_inner();
     header.state_root = expected;
-    header.gas_limit = context(general_frames).gas_limit;
-    header.timestamp = context(general_frames).timestamp;
-    header.base_fee_per_gas = Some(context(general_frames).eip1559_basefee.to());
+    header.gas_limit = initial_context.gas_limit;
+    header.timestamp = initial_context.timestamp;
+    header.base_fee_per_gas = Some(initial_context.eip1559_basefee.to());
     let header = Sealed::new(header);
     let hash = header.hash();
     let repo = RepositoryInMemory::new(Sealed::new_unchecked(
@@ -378,9 +380,16 @@ async fn main() -> Result<()> {
         hash,
     ));
     let replay = BlockReplayStorage::new_without_genesis(&root.join("wal"), 31337);
-    if replay.get_context(0).is_none() {
+    if let Some(saved) = replay.get_context(0) {
+        ensure!(
+            saved.native_price == initial_context.native_price
+                && saved.pubdata_price == initial_context.pubdata_price
+                && saved.coinbase == initial_context.coinbase,
+            "fixture fee context differs from stored genesis"
+        );
+    } else {
         let r = ReplayRecord {
-            block_context: context(general_frames),
+            block_context: initial_context,
             transactions: vec![],
             previous_block_timestamp: 0,
             node_version: "0.1.0".parse()?,
@@ -463,7 +472,7 @@ async fn main() -> Result<()> {
             zksync_os_mempool::TransactionPool::remove_transactions(&pool, vec![*tx.hash()]);
             continue;
         }
-        let mut ctx = context(general_frames);
+        let mut ctx = initial_context;
         ctx.block_number = height;
         ctx.timestamp = height;
         ctx.block_hashes = replay.get_context(height - 1).unwrap().block_hashes;

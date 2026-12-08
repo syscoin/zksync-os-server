@@ -36,9 +36,10 @@ def rpc(url, method, *params):
 
 
 @contextmanager
-def node(binary, datadir, fixture, log):
+def node(binary, datadir, fixture, log, *, priced=False):
     with log.open("wb") as output:
-        child = subprocess.Popen([binary, datadir, "127.0.0.1:0", "--frame-fixture", fixture],
+        profile = "--frame-fixture-priced" if priced else "--frame-fixture"
+        child = subprocess.Popen([binary, datadir, "127.0.0.1:0", profile, fixture],
                                  stdout=output, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 60
@@ -172,6 +173,20 @@ def main():
             for entry, paid_gas in transactions:
                 check_included(url, fixture["sender"], entry, paid_gas)
         print("PASS restart and replay", flush=True)
+        with node(binary, root / "priced", source, root / "priced.log", priced=True) as url:
+            check_genesis(url, fixture)
+            first = fixture["transactions"][0]
+            try:
+                rpc(url, "eth_sendRawTransaction", first["raw"])
+            except RpcError as error:
+                if "OutOfNativeResourcesDuringValidation" not in str(error):
+                    raise
+            else:
+                raise ValueError("the reference fee covered a priced native SHRINCS verification")
+            check(rpc(url, "eth_blockNumber"), "0x0", "unchanged priced head")
+            check(rpc(url, "eth_getTransactionReceipt", first["id"]), None, "priced rejection has no receipt")
+            check(rpc(url, "eth_getTransactionCount", fixture["sender"], "latest"), "0x0", "priced rejection nonce")
+            print("PASS priced native work requires sufficient signed fees", flush=True)
 
 
 if __name__ == "__main__":
