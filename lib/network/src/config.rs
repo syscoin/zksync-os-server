@@ -4,6 +4,7 @@ use std::net::Ipv4Addr;
 
 #[derive(Debug, Clone)]
 pub struct NetworkConfig {
+    pub replay_profile: crate::version::ReplayProfile,
     /// The node's secret key, from which the node's identity is derived. Used during initial RLPx
     /// handshake.
     pub secret_key: SecretKey,

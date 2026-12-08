@@ -29,8 +29,12 @@ connections.
 
 ## Supported versions
 
-- `zks/5` — the only production version registered by the network service. It carries
+- `zks/5` — the default version registered by the network service. It carries
   `GetBlockReplays` (0x00) and `BlockReplays` (0x01), using the v3 replay record encoding.
+- `zks/6` — peers on private chain 31337 with the canonical EIP-8141 genesis marker advertise
+  only this capability. Its v5 record carries each transaction as its exact EIP-2718 bytes.
+  Main and external nodes select the profile from their own verified genesis. A peer without
+  that capability cannot sync the private chain. Replay still executes the frame in the guest.
 - `zks/0` — a bare-bones version kept in-tree for tests only. Its replay records carry just the
   block number, and the network service never registers it.
 - `zks/1`–`zks/4` are retired and no longer accepted. `zks/3` and `zks/4` carried the verifier

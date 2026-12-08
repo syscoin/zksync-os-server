@@ -1,3 +1,4 @@
+use alloy::eips::Encodable2718;
 use alloy::primitives::{Address, B256, BlockNumber, Bytes};
 use alloy::signers::local::PrivateKeySigner;
 use assert_matches::assert_matches;
@@ -18,13 +19,18 @@ use zksync_os_network::protocol::{
     ExternalNodeProtocolConfig, HandlerSharedState, ProtocolEvent, ZksProtocolHandler,
 };
 use zksync_os_network::twofa::{ExternalNode2faConfig, MainNode2faConfig, Zks2faProtocolHandler};
-use zksync_os_network::version::{ZksProtocolV0, ZksProtocolV5, ZksProtocolVersionSpec};
+use zksync_os_network::version::{
+    ZksProtocolV0, ZksProtocolV5, ZksProtocolV6, ZksProtocolVersionSpec,
+};
 use zksync_os_network::{
     PeerVerifyBatchResult, RecordOverride, VerifyBatchOutcome, VerifyBatchResult,
 };
 use zksync_os_storage_api::BlockContext;
 use zksync_os_storage_api::{ReadReplay, ReplayRecord};
-use zksync_os_types::{BlockStartCursors, NodeRole, ProtocolSemanticVersion};
+use zksync_os_types::{
+    BlockStartCursors, ExecutionVersion, FrameEnvelope, L2Envelope, NodeRole,
+    ProtocolSemanticVersion, SystemTxEnvelope, ZkEnvelope, ZkTransaction,
+};
 
 #[derive(Debug, Clone, Default)]
 struct InMemReplay {
@@ -97,6 +103,125 @@ fn dummy_record<P: ZksProtocolVersionSpec>(block_number: BlockNumber) -> ReplayR
     zks_record
         .try_into()
         .expect("failed to do full round conversion")
+}
+
+fn canonical_record() -> (ReplayRecord, Bytes) {
+    let raw: Bytes = include_str!("../../types/tests/fixtures/eip8141-proxy-install.hex")
+        .trim()
+        .parse()
+        .unwrap();
+    let tx = ZkEnvelope::L2(L2Envelope::Frame(
+        FrameEnvelope::parse_general(raw.clone()).unwrap(),
+    ))
+    .try_into_recovered()
+    .unwrap();
+    let mut record = dummy_record::<ZksProtocolV5>(1);
+    record.block_context.chain_id = 31337;
+    record.block_context.execution_version = ExecutionVersion::V8 as u32;
+    record.protocol_version = ProtocolSemanticVersion::new(0, 33, 2);
+    record.transactions = vec![SystemTxEnvelope::set_sl_chain_id(31338, 0).into(), tx];
+    record.force_preimages = vec![(B256::repeat_byte(9), vec![7, 8])];
+    (record, raw)
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn streams_exact_canonical_frame_to_external_node() {
+    let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let (record, raw) = canonical_record();
+    assert!(ZksProtocolV6::can_serve(&record));
+    assert!(!ZksProtocolV5::can_serve(&record));
+    net.peers_mut()[0].add_zks_sub_protocol_with_storage::<ZksProtocolV6>(
+        NodeRole::MainNode,
+        0,
+        InMemReplay::new([(1, record.clone())]),
+        vec![],
+        100,
+        HashSet::new(),
+    );
+    let mut external = net.peers_mut()[1].add_zks_sub_protocol_with_storage::<ZksProtocolV6>(
+        NodeRole::ExternalNode,
+        1,
+        InMemReplay::default(),
+        vec![],
+        100,
+        HashSet::new(),
+    );
+    let handle = net.spawn();
+    handle.connect_peers().await;
+    let received = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        external.replay_rx.recv(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(received, record);
+    assert_eq!(
+        received.transactions[1]
+            .envelope()
+            .encoded_2718()
+            .as_slice(),
+        raw.as_ref()
+    );
+    assert_ne!(
+        *received.transactions[1].hash(),
+        alloy::primitives::keccak256(&raw)
+    );
+}
+
+#[test]
+fn canonical_record_rejects_unselected_context_and_local_archive_tags() {
+    let (mut record, raw) = canonical_record();
+    let original = record.clone();
+    record.block_context.chain_id = 5757;
+    assert!(!ZksProtocolV6::can_serve(&record));
+    let wire: <ZksProtocolV6 as ZksProtocolVersionSpec>::Record = record.into();
+    assert!(ReplayRecord::try_from(wire).is_err());
+    for (execution_version, protocol) in [(7, 33), (8, 32)] {
+        let mut record = original.clone();
+        record.block_context.execution_version = execution_version;
+        record.protocol_version = ProtocolSemanticVersion::new(0, protocol, 0);
+        assert!(!ZksProtocolV6::can_serve(&record));
+        let wire: <ZksProtocolV6 as ZksProtocolVersionSpec>::Record = record.into();
+        assert!(ReplayRecord::try_from(wire).is_err());
+    }
+    let mut wire: <ZksProtocolV6 as ZksProtocolVersionSpec>::Record = original.clone().into();
+    assert_eq!(wire.transactions[1], raw);
+    wire.transactions[1] = original.transactions[1].storage_bytes().into();
+    assert!(ReplayRecord::try_from(wire).is_err());
+    let mut wire: <ZksProtocolV6 as ZksProtocolVersionSpec>::Record = original.into();
+    let mut system_with_trailer = wire.transactions[0].to_vec();
+    system_with_trailer.push(0);
+    wire.transactions[0] = system_with_trailer.into();
+    assert!(ReplayRecord::try_from(wire).is_err());
+}
+
+#[test]
+fn legacy_private_payment_keeps_its_original_replay_decoder() {
+    use alloy_rlp::{Decodable, Encodable};
+    let raw: Bytes = include_str!("../../types/tests/fixtures/private-payment-birth.hex")
+        .trim()
+        .parse()
+        .unwrap();
+    let (mut record, _) = canonical_record();
+    record.transactions = vec![ZkTransaction::from_storage_bytes(&raw).unwrap()];
+    assert!(ZksProtocolV5::can_serve(&record));
+    assert!(!ZksProtocolV6::can_serve(&record));
+    type Legacy = <ZksProtocolV5 as ZksProtocolVersionSpec>::Record;
+    let mut bytes = Vec::new();
+    Legacy::from(record.clone()).encode(&mut bytes);
+    let mut input = bytes.as_slice();
+    let legacy = Legacy::decode(&mut input).unwrap();
+    assert!(input.is_empty());
+    let received = ReplayRecord::try_from(legacy).unwrap();
+    assert_eq!(received, record);
+    assert_eq!(
+        received.transactions[0]
+            .envelope()
+            .encoded_2718()
+            .as_slice(),
+        raw.as_ref()
+    );
 }
 
 fn default_verifier_signing_key() -> SecretString {
@@ -586,18 +711,24 @@ async fn send_replay_record_different_versions() {
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn disconnects_peer_without_common_zks_version() {
-    // Peer 0 speaks only `zks/5` and peer 1 only `zks/0`, so capability negotiation yields no
-    // shared `zks` version. The handler must drop the whole session during capability negotiation
-    // of letting a never-syncing peer occupy a connection slot.
+    assert_disjoint_replay_versions::<ZksProtocolV5, ZksProtocolV0>().await;
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn canonical_peers_never_downgrade_to_legacy_replay() {
+    assert_disjoint_replay_versions::<ZksProtocolV6, ZksProtocolV5>().await;
+    assert_disjoint_replay_versions::<ZksProtocolV5, ZksProtocolV6>().await;
+}
+
+async fn assert_disjoint_replay_versions<M: ZksProtocolVersionSpec, E: ZksProtocolVersionSpec>() {
     let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
 
     let (mut from_peer0, _) =
-        net.peers_mut()[0].add_zks_sub_protocol::<ZksProtocolV5>(NodeRole::MainNode, 0, [], 100);
+        net.peers_mut()[0].add_zks_sub_protocol::<M>(NodeRole::MainNode, 0, [], 100);
     let peer1 = &mut net.peers_mut()[1];
     let peer1_id = peer1.peer_id();
     let peer1_addr = peer1.local_addr();
-    let (mut from_peer1, _) =
-        peer1.add_zks_sub_protocol::<ZksProtocolV0>(NodeRole::ExternalNode, 1, [], 100);
+    let (mut from_peer1, _) = peer1.add_zks_sub_protocol::<E>(NodeRole::ExternalNode, 1, [], 100);
 
     let handle = net.spawn();
     // `connect_peers()` would hang here: it waits for sessions that never establish. Dial

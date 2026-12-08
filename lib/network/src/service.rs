@@ -9,7 +9,7 @@ use crate::twofa::wire::Zks2faMessage;
 use crate::twofa::{
     ExternalNode2faConfig, MainNode2faConfig, Zks2faConnectionRegistry, Zks2faProtocolHandler,
 };
-use crate::version::ZksProtocolV5;
+use crate::version::{ReplayProfile, ZksProtocolV5, ZksProtocolV6};
 use crate::{VerifyBatch, VerifyBatchResult};
 use alloy::eips::eip2124::Head;
 use backon::{ConstantBuilder, Retryable};
@@ -419,6 +419,7 @@ impl NetworkService {
         let mut cfg_builder = match protocol_config {
             ZksProtocolConfig::MainNode(protocol) => Self::register_main_node_rlpx_sub_protocols(
                 cfg_builder,
+                config.replay_profile,
                 protocol,
                 replay,
                 protocol_tx,
@@ -428,6 +429,7 @@ impl NetworkService {
             ZksProtocolConfig::ExternalNode(protocol) => {
                 Self::register_external_node_rlpx_sub_protocols(
                     cfg_builder,
+                    config.replay_profile,
                     protocol,
                     replay,
                     protocol_tx,
@@ -470,6 +472,7 @@ impl NetworkService {
 
     fn register_main_node_rlpx_sub_protocols(
         builder: NetworkConfigBuilder,
+        profile: ReplayProfile,
         protocol: MainNodeProtocolConfig,
         replay: impl ReadReplay + Clone,
         protocol_tx: mpsc::UnboundedSender<ProtocolEvent>,
@@ -487,19 +490,27 @@ impl NetworkService {
         };
         let twofa_state =
             HandlerSharedState::new(protocol_tx, MAX_ACTIVE_CONNECTIONS, trusted_peers);
-        builder
-            .add_rlpx_sub_protocol(ZksProtocolHandler::<ZksProtocolV5, _>::for_main_node(
-                replay, state,
-            ))
-            .add_rlpx_sub_protocol(Zks2faProtocolHandler::for_main_node(
-                twofa_config,
-                twofa_state,
-                zks_2fa_registry,
-            ))
+        let builder =
+            match profile {
+                ReplayProfile::Legacy => {
+                    builder.add_rlpx_sub_protocol(
+                        ZksProtocolHandler::<ZksProtocolV5, _>::for_main_node(replay, state),
+                    )
+                }
+                ReplayProfile::CanonicalFrames => builder.add_rlpx_sub_protocol(
+                    ZksProtocolHandler::<ZksProtocolV6, _>::for_main_node(replay, state),
+                ),
+            };
+        builder.add_rlpx_sub_protocol(Zks2faProtocolHandler::for_main_node(
+            twofa_config,
+            twofa_state,
+            zks_2fa_registry,
+        ))
     }
 
     fn register_external_node_rlpx_sub_protocols(
         builder: NetworkConfigBuilder,
+        profile: ReplayProfile,
         protocol: ExternalNodeProtocolConfig,
         replay: impl ReadReplay + Clone,
         protocol_tx: mpsc::UnboundedSender<ProtocolEvent>,
@@ -520,9 +531,20 @@ impl NetworkService {
                 verify_batch_tx: verifier.verify_batch_tx,
                 outgoing_verify_results: verifier.outgoing_verify_results,
             });
-        let builder = builder.add_rlpx_sub_protocol(
-            ZksProtocolHandler::<ZksProtocolV5, _>::for_external_node(replay, protocol, state),
-        );
+        let builder = match profile {
+            ReplayProfile::Legacy => builder.add_rlpx_sub_protocol(ZksProtocolHandler::<
+                ZksProtocolV5,
+                _,
+            >::for_external_node(
+                replay, protocol, state
+            )),
+            ReplayProfile::CanonicalFrames => builder.add_rlpx_sub_protocol(ZksProtocolHandler::<
+                ZksProtocolV6,
+                _,
+            >::for_external_node(
+                replay, protocol, state,
+            )),
+        };
         match twofa_config {
             Some(twofa_config) => {
                 let twofa_state =

@@ -17,6 +17,7 @@ mod interop_commitment_tree;
 mod metrics;
 mod ots_impl;
 mod private_payments;
+pub use private_payments::committed_private_profile_marker;
 mod result;
 mod rpc_storage;
 mod simulate;

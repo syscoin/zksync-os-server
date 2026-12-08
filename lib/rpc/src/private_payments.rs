@@ -17,12 +17,12 @@ pub(crate) fn tx_gas_limit(block_limit: u64) -> u64 {
 fn rpc_error(error: impl std::fmt::Display) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(-32000, error.to_string(), None::<()>)
 }
-pub(crate) fn checked_genesis(
-    storage: &impl ReadRpcStorage,
+/// Returns the guest profile marker committed in the pinned genesis tree.
+pub fn committed_private_profile_marker(
+    tree_prover: &dyn zksync_os_merkle_tree_api::MerkleTreeProver,
     expected: B256,
-) -> anyhow::Result<FrameProfile> {
-    let (proof, tree) = storage
-        .tree()
+) -> anyhow::Result<Option<B256>> {
+    let (proof, tree) = tree_prover
         .prove(0, &[PROFILE_KEY])?
         .ok_or_else(|| anyhow::anyhow!("missing private genesis tree"))?;
     anyhow::ensure!(
@@ -31,15 +31,22 @@ pub(crate) fn checked_genesis(
     );
     let committed = proof.verify_reads(
         &zksync_os_merkle_tree_api::Blake2Hasher,
-        storage.tree().tree_depth(),
+        tree_prover.tree_depth(),
         tree,
         &[PROFILE_KEY],
     )?;
-    let marker = committed
+    committed
         .read_entries
         .get(&PROFILE_KEY)
         .copied()
-        .flatten()
+        .ok_or_else(|| anyhow::anyhow!("genesis proof omitted requested marker key"))
+}
+
+pub(crate) fn checked_genesis(
+    storage: &impl ReadRpcStorage,
+    expected: B256,
+) -> anyhow::Result<FrameProfile> {
+    let marker = committed_private_profile_marker(storage.tree(), expected)?
         .ok_or_else(|| anyhow::anyhow!("private profile marker missing from pinned genesis"))?;
     anyhow::ensure!(
         storage.state_view_at(0)?.read(PROFILE_KEY) == Some(marker),

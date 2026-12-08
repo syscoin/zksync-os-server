@@ -136,6 +136,21 @@ const BATCH_DB_NAME: &str = "batch";
 const CERTIFIED_BATCH_DB: &str = "batch-certified-v2";
 pub const INTERNAL_CONFIG_FILE_NAME: &str = "internal_config.json";
 
+fn private_replay_profile(
+    tree: &dyn zksync_os_merkle_tree_api::MerkleTreeProver,
+    genesis_root: alloy::primitives::B256,
+) -> anyhow::Result<zksync_os_network::version::ReplayProfile> {
+    use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
+    use zksync_os_network::version::ReplayProfile;
+    let marker =
+        zksync_os_rpc::committed_private_profile_marker(tree, genesis_root)?.unwrap_or_default();
+    match frame_profile::from_marker(31337, marker.0) {
+        FrameProfile::Disabled | FrameProfile::Legacy => Ok(ReplayProfile::Legacy),
+        FrameProfile::Canonical => Ok(ReplayProfile::CanonicalFrames),
+        FrameProfile::Unsupported => anyhow::bail!("unsupported private replay genesis marker"),
+    }
+}
+
 pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
     let BoundListeners {
         rpc: rpc_listener,
@@ -518,6 +533,21 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
     };
     let network = if config.network_config.enabled {
         tracing::info!("initializing p2p networking");
+        let mut network_config: zksync_os_network::config::NetworkConfig =
+            config.network_config.clone().into();
+        if chain_id == 31337 {
+            // Recheck the locally supplied genesis commitment even when the database was
+            // restored and the L1 batch provider already knows a later batch.
+            load_genesis_stored_batch_info(
+                genesis.state().await,
+                genesis_root_hash,
+                genesis_root_leaves,
+            )
+            .await
+            .expect("private replay genesis commitment mismatch");
+            network_config.replay_profile = private_replay_profile(&tree_db, genesis_root_hash)
+                .expect("could not verify private replay genesis profile");
+        }
         let batch_verification_policy_config: BatchVerificationPolicyConfig =
             config.batch_verification_config.clone().into();
         let (network_service, bound_network_ports) = if node_role.is_main() {
@@ -528,7 +558,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
                     .expect("invalid effective batch verification policy");
             }
             NetworkService::new(
-                config.network_config.clone().into(),
+                network_config,
                 runtime.clone(),
                 ZksProtocolConfig::MainNode(MainNodeProtocolConfig {
                     accepted_verifier_signers,
@@ -550,7 +580,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
                 })
                 .collect();
             NetworkService::new(
-                config.network_config.clone().into(),
+                network_config,
                 runtime.clone(),
                 ZksProtocolConfig::ExternalNode(ExternalNodeProtocolConfig {
                     starting_block: Arc::new(RwLock::new(starting_block)),
@@ -2126,5 +2156,37 @@ mod tests {
         let warned = check_batch_verification_mismatch(&server_config, &l1_config);
 
         assert!(!warned);
+    }
+}
+
+#[cfg(test)]
+mod replay_profile_tests {
+    use super::private_replay_profile;
+    use alloy::primitives::B256;
+    use zk_os_api_0_5_6::frame_profile::{CANONICAL_MARKER, LEGACY_MARKER, marker_key};
+    use zksync_os_merkle_tree::{MerkleTree, PatchSet};
+    use zksync_os_merkle_tree_api::TreeEntry;
+    use zksync_os_network::version::ReplayProfile;
+
+    #[test]
+    fn peer_replay_profile_requires_the_pinned_genesis_marker() {
+        for (marker, profile) in [
+            (None, Some(ReplayProfile::Legacy)),
+            (Some(LEGACY_MARKER), Some(ReplayProfile::Legacy)),
+            (Some(CANONICAL_MARKER), Some(ReplayProfile::CanonicalFrames)),
+            (Some([1; 32]), None),
+        ] {
+            let mut tree = MerkleTree::<PatchSet>::new(Default::default()).unwrap();
+            let entries: Vec<_> = marker
+                .into_iter()
+                .map(|value| TreeEntry {
+                    key: B256::from(marker_key().as_u8_array()),
+                    value: value.into(),
+                })
+                .collect();
+            let genesis = tree.extend(&entries).unwrap().root_hash;
+            assert_eq!(private_replay_profile(&tree, genesis).ok(), profile);
+            assert!(private_replay_profile(&tree, B256::ZERO).is_err());
+        }
     }
 }
