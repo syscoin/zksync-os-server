@@ -67,6 +67,31 @@ pub fn execute_with<T: AnyTracer, V: AnyTxValidator>(
     )
 }
 
+/// General frames carry a claimed sender and can authorize a different payer. The
+/// ordinary block path enforces payment and authorization; call simulation relaxes fees.
+pub(crate) fn validate_frame_admission(
+    tx: ZkTransaction,
+    context: BlockContext,
+    state: impl ViewState,
+) -> anyhow::Result<()> {
+    let output = run_block(
+        context,
+        state.clone(),
+        state,
+        TxListSource {
+            transactions: vec![tx.encode()].into(),
+        },
+        NoopTxCallback,
+        &mut NopTracer,
+        &mut NopValidator,
+    )?;
+    anyhow::ensure!(
+        matches!(output.tx_results.as_slice(), [Ok(_)]) && output.frame_receipts.contains_key(&0),
+        "general frame was not admitted by the canonical guest"
+    );
+    Ok(())
+}
+
 pub fn call_trace_simulate(
     tx: ZkTransaction,
     mut block_context: BlockContext,

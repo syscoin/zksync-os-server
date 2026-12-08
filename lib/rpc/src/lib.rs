@@ -109,7 +109,11 @@ pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
                 && tx_forwarder.is_none(),
             "private payments require a local 31337 main node"
         );
-        private_payments::checked_genesis(&storage, genesis)?;
+        anyhow::ensure!(
+            private_payments::checked_genesis(&storage, genesis)?
+                == zk_os_api_0_5_6::frame_profile::FrameProfile::Legacy,
+            "general frames require the isolated ordinary fixture until peer replay supports their profile"
+        );
         private_payments::register(&mut rpc, storage.clone(), genesis, || true)?;
     }
     let eth_call_handler = EthCallHandler::new(
@@ -272,7 +276,7 @@ pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
             .is_loopback(),
         "expected loopback"
     );
-    private_payments::checked_genesis(&storage, genesis)?;
+    let profile = private_payments::checked_genesis(&storage, genesis)?;
     let fixture_limit = config.ordinary_fixture_max_blocks;
     let capacity_pool = pool.clone();
     let capacity_storage = storage.clone();
@@ -322,6 +326,8 @@ pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
     for n in unused {
         module.remove_method(n);
     }
-    private_payments::register(&mut module, storage, genesis, has_capacity)?;
+    if profile == zk_os_api_0_5_6::frame_profile::FrameProfile::Legacy {
+        private_payments::register(&mut module, storage, genesis, has_capacity)?;
+    }
     Ok(module)
 }

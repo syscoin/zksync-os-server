@@ -130,7 +130,9 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 .map_err(|_| EthSendRawTransactionError::PrivateVerificationBusy)?;
             let work = tokio::task::spawn_blocking(move || -> anyhow::Result<L2Transaction> {
                 let _permit = permit;
-                crate::private_payments::checked_genesis(&storage, genesis)?;
+                use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
+                use zksync_os_interface::traits::ReadStorage as _;
+                let genesis_profile = crate::private_payments::checked_genesis(&storage, genesis)?;
                 let ctx = build_pending_block_context(&storage, 31337);
                 let parent = ctx
                     .block_number
@@ -146,6 +148,22 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                     "private chain context mismatch"
                 );
                 let mut state = storage.state_view_at(parent)?;
+                let key = B256::from(frame_profile::marker_key().as_u8_array());
+                let profile =
+                    frame_profile::from_marker(ctx.chain_id, state.read(key).unwrap_or_default().0);
+                anyhow::ensure!(
+                    profile == genesis_profile,
+                    "block-start frame profile mismatch"
+                );
+                if profile == FrameProfile::Canonical {
+                    let frame = zksync_os_types::FrameEnvelope::parse_general(raw)
+                        .map_err(anyhow::Error::msg)?;
+                    let sender = frame.claimed_sender();
+                    let recovered = L2Transaction::new_unchecked(L2Envelope::Frame(frame), sender);
+                    crate::sandbox::validate_frame_admission(recovered.clone().into(), ctx, state)?;
+                    return Ok(recovered);
+                }
+                anyhow::ensure!(profile == FrameProfile::Legacy, "unsupported frame profile");
                 let mut preimages = state.clone();
                 let verified = zk_os_api_0_5_6::dev_frame::VerifiedLocalCall::parse(&raw, 31337)
                     .map_err(|_| anyhow::anyhow!("invalid private payment signature"))?;
@@ -160,13 +178,10 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 verified
                     .authorize_from_storage(ctx.eip1559_basefee, &mut state, &mut preimages)
                     .map_err(|_| anyhow::anyhow!("private payment authorization failed"))?;
-                let tx = zksync_os_types::PrivatePayment::from_verified(&verified)
+                let tx = zksync_os_types::FrameEnvelope::from_verified(&verified)
                     .map_err(anyhow::Error::msg)?;
                 let sender = tx.claimed_sender();
-                Ok(L2Transaction::new_unchecked(
-                    L2Envelope::PrivatePayment(tx),
-                    sender,
-                ))
+                Ok(L2Transaction::new_unchecked(L2Envelope::Frame(tx), sender))
             });
             work.await
                 .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?

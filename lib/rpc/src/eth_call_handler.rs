@@ -127,6 +127,9 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         block_context: &BlockContext,
         relax_fee_validation: bool,
     ) -> Result<ZkTransaction, EthCallError> {
+        if request.transaction_type == Some(6) {
+            return Err(EthCallError::FrameRequestUnsupported);
+        }
         let tx_type = request.minimal_tx_type();
 
         let TransactionRequest {
@@ -694,7 +697,7 @@ impl GasRange {
 
 fn set_gas_limit(tx: &mut ZkTransaction, gas_limit: u64) -> Result<(), EthCallError> {
     match tx.inner.inner_mut() {
-        ZkEnvelope::L2(L2Envelope::PrivatePayment(_)) => {
+        ZkEnvelope::L2(L2Envelope::Frame(_)) => {
             return Err(EthCallError::PrivatePaymentNotEstimatable);
         }
         ZkEnvelope::System(_) => {
@@ -771,7 +774,11 @@ pub enum EthCallError {
     UpgradeTxNotEstimatable,
     #[error("system transactions cannot be estimated")]
     SystemTxNotEstimatable,
-    #[error("a signed private payment gas reservation is immutable")]
+    #[error(
+        "frame calls require signed frame data and cannot be simulated from an Ethereum call object"
+    )]
+    FrameRequestUnsupported,
+    #[error("a signed frame gas reservation is immutable")]
     PrivatePaymentNotEstimatable,
 
     /// Error while decoding or validating transaction request fees.

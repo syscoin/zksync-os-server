@@ -150,7 +150,9 @@ impl<Ok> ToRpcResult<Ok, EthCallError> for Result<Ok, EthCallError> {
                 err.to_string(),
                 None,
             ),
-            EthCallError::CallFees(_) => invalid_params_rpc_err(err.to_string()),
+            EthCallError::FrameRequestUnsupported | EthCallError::CallFees(_) => {
+                invalid_params_rpc_err(err.to_string())
+            }
             EthCallError::Storage(RpcStorageError::BlockNotFound(_)) => {
                 invalid_params_rpc_err(err.to_string())
             }

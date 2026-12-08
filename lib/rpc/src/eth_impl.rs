@@ -922,7 +922,7 @@ pub fn build_api_receipt(
         blob_gas_used: None,
         blob_gas_price: None,
         from: tx.signer(),
-        to: tx.to(),
+        to: tx.rpc_recipient(),
         contract_address: meta.contract_address,
     }
 }

@@ -3,6 +3,7 @@ use alloy::eips::Typed2718;
 use alloy::primitives::{Address, B256, U256, b256};
 use jsonrpsee::{RpcModule, types::ErrorObjectOwned};
 use serde_json::{Value, json};
+use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
 use zksync_os_interface::traits::ReadStorage;
 
 const PRIVATE_GUEST_SHA256: B256 =
@@ -16,7 +17,10 @@ pub(crate) fn tx_gas_limit(block_limit: u64) -> u64 {
 fn rpc_error(error: impl std::fmt::Display) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(-32000, error.to_string(), None::<()>)
 }
-pub(crate) fn checked_genesis(storage: &impl ReadRpcStorage, expected: B256) -> anyhow::Result<()> {
+pub(crate) fn checked_genesis(
+    storage: &impl ReadRpcStorage,
+    expected: B256,
+) -> anyhow::Result<FrameProfile> {
     let (proof, tree) = storage
         .tree()
         .prove(0, &[PROFILE_KEY])?
@@ -31,22 +35,32 @@ pub(crate) fn checked_genesis(storage: &impl ReadRpcStorage, expected: B256) -> 
         tree,
         &[PROFILE_KEY],
     )?;
+    let marker = committed
+        .read_entries
+        .get(&PROFILE_KEY)
+        .copied()
+        .flatten()
+        .ok_or_else(|| anyhow::anyhow!("private profile marker missing from pinned genesis"))?;
     anyhow::ensure!(
-        committed.read_entries.get(&PROFILE_KEY) == Some(&Some(PROFILE_VALUE)),
-        "private profile marker missing from pinned genesis"
-    );
-    anyhow::ensure!(
-        storage.state_view_at(0)?.read(PROFILE_KEY) == Some(PROFILE_VALUE),
+        storage.state_view_at(0)?.read(PROFILE_KEY) == Some(marker),
         "private genesis marker mismatch"
     );
-    Ok(())
+    let profile = frame_profile::from_marker(31337, marker.0);
+    anyhow::ensure!(
+        matches!(profile, FrameProfile::Legacy | FrameProfile::Canonical),
+        "unsupported private genesis profile"
+    );
+    Ok(profile)
 }
 fn snapshot(
     storage: &impl ReadRpcStorage,
     genesis: B256,
     requested: Option<u64>,
 ) -> anyhow::Result<(u64, B256)> {
-    checked_genesis(storage, genesis)?;
+    anyhow::ensure!(
+        checked_genesis(storage, genesis)? == FrameProfile::Legacy,
+        "unsupported private payment RPC profile"
+    );
     let height = requested.unwrap_or_else(|| storage.replay_storage().latest_record());
     let ctx = storage
         .replay_storage()

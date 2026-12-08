@@ -6,7 +6,7 @@ use zksync_os_batch_types::BlockMerkleTreeData;
 use zksync_os_interface::traits::AnyBlockContext;
 use zksync_os_pipeline::HasBlockRangeEnd;
 use zksync_os_types::{
-    BlockOutput, BlockStartCursors, Eip2718, ProtocolSemanticVersion, ZkEnvelope,
+    BlockOutput, BlockStartCursors, ProtocolSemanticVersion, ReplayTransaction, ZkEnvelope,
     ZkReceiptEnvelope, ZkTransaction,
 };
 
@@ -35,7 +35,7 @@ pub struct StoredTxData {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReplayRecord {
     pub block_context: BlockContext,
-    #[serde_as(as = "Vec<Eip2718>")]
+    #[serde_as(as = "Vec<ReplayTransaction>")]
     pub transactions: Vec<ZkTransaction>,
     /// The field is used to generate the prover input for the block in ProverInputGenerator.
     /// Will be moved to the BlockContext at some point
