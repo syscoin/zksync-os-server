@@ -104,6 +104,8 @@ def check_included(url, sender, expected):
     check(receipt["payer"].lower(), expected["payer"], "payer")
     check([{"status": fr["status"], **fr["gasUsed"]} for fr in receipt["frameReceipts"]],
           expected["frameReceipts"], "frame status and gas")
+    check([fr["logs"] for fr in receipt["frameReceipts"]], [[] for _ in expected["frameReceipts"]], "frame logs")
+    check(receipt["logs"], [], "flattened logs")
     check(receipt["status"], "0x1" if all(fr["status"] == "0x1" for fr in expected["frameReceipts"]) else "0x0",
           "summary status")
     header = rpc(url, "eth_getBlockByHash", receipt["blockHash"], True)
@@ -143,6 +145,14 @@ def main():
             for entry in fixture["transactions"]:
                 check(rpc(url, "eth_sendRawTransaction", entry["raw"]), entry["id"], "submitted transaction ID")
                 check_included(url, fixture["sender"], entry)
+                before = rpc(url, "eth_blockNumber")
+                try:
+                    rpc(url, "eth_sendRawTransaction", entry["raw"])
+                except RpcError:
+                    pass
+                else:
+                    raise ValueError("previously included frame was accepted again")
+                check(rpc(url, "eth_blockNumber"), before, "unchanged head after duplicate")
         with node(binary, root / "data", source, root / "restored.log") as url:
             check_genesis(url, fixture)
             for entry in fixture["transactions"]:
