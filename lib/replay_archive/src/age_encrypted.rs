@@ -16,6 +16,10 @@ const BYTES_PER_MEGABYTE: f64 = 1024.0 * 1024.0;
 /// age recipient used for replay archive record encryption.
 #[derive(Debug, Clone)]
 pub enum ArchiveRecipient {
+    #[expect(
+        deprecated,
+        reason = "SYSCOIN: Existing archive operators supply X25519 recipients."
+    )]
     X25519(age::x25519::Recipient),
     #[cfg(feature = "gcp")]
     GcpKms(GcpKmsRecipient),

@@ -298,8 +298,9 @@ test-casing = "0.2.0-beta.1"
 quote = "1"
 syn = "2"
 proc-macro2 = "1"
-age = "0.11.2"
-age-core = "0.11.0"
+# SYSCOIN: Keep existing X25519 replay archives readable and writable on the maintained Dalek backend.
+age = { version = "0.13", default-features = false, features = ["legacy"] }
+age-core = "0.13"
 rsa = "0.9"
 rand_core06 = { package = "rand_core", version = "0.6", features = ["getrandom"] }
 
@@ -311,25 +312,26 @@ opentelemetry-semantic-conventions = "0.31.0"
 opentelemetry-appender-tracing = "0.31.1"
 
 # Reth dependencies
-reth-db-models = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-chainspec = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-trie-common = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
+# SYSCOIN: Use one Reth source so replay, mempool and discovery share their v2.5 public types.
+reth-db-models = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-evm-ethereum = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-chainspec = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-trie-common = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-ethereum-primitives = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
 reth-primitives-traits = { version = "0.6.0", default-features = false }
-reth-revm = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-storage-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-execution-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-network = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-network-peers = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-net-nat = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-eth-wire = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-eth-wire-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-discv5 = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-provider = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-rpc-eth-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
-reth-tasks = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.5.0" }
+reth-revm = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-storage-api = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-transaction-pool = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-execution-types = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-network = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-network-peers = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-net-nat = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-eth-wire = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-eth-wire-types = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-discv5 = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-provider = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-rpc-eth-types = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+reth-tasks = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
 
 zksync-os-revm = { git = "https://github.com/matter-labs/zksync-os-revm", tag = "v0.2.0" }
 revm = { version = "=42.0.1", features = ["optional_balance_check"] }
