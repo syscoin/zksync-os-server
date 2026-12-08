@@ -107,9 +107,9 @@ def main():
     assert keccak256(template) == unhex(fixture["creationCodeHash"])
     assert factory == address(fixture["factory"]) and fixture["chainId"] == 31337
     suite = fixture.get("suite")
-    assert suite in (None, "value-transfer", "priced")
-    values = suite == "value-transfer"
-    price = 5001 if suite == "priced" else 2
+    assert suite in (None, "value-transfer", "priced", "priced-value-transfer")
+    values = suite in ("value-transfer", "priced-value-transfer")
+    price = 5001 if suite in ("priced", "priced-value-transfer") else 2
     assert len(fixture["transactions"]) == (4 if values else 2)
     recipient = address("aaaa000000000000000000000000000000000070")
     reverter = address("aaaa000000000000000000000000000000000099")
