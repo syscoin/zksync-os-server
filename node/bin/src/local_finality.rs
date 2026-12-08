@@ -81,12 +81,9 @@ impl LocalHistory {
         previous_block: u64,
         batch: &PersistedBatch,
     ) -> anyhow::Result<B256> {
-        let first = batch.first_block_number();
-        let last = batch.last_block_number();
-        ensure!(
-            previous_block.checked_add(1) == Some(first) && first <= last,
-            "discontinuous certified block range"
-        );
+        let (first, last) = authenticated_range(previous_block, batch, |last| {
+            self.terminal(last, self.history(last)?)
+        })?;
         let mut hashes = self.history(previous_block)?;
         let mut parent = self.header(previous_block)?;
         let mut records = Vec::new();
@@ -169,6 +166,26 @@ pub(super) async fn follow_settlement(
             break;
         }
     }
+}
+
+fn authenticated_range(
+    previous_block: u64,
+    batch: &PersistedBatch,
+    terminal: impl FnOnce(u64) -> anyhow::Result<B256>,
+) -> anyhow::Result<(u64, u64)> {
+    let first = batch.first_block_number();
+    let last = batch.last_block_number();
+    ensure!(
+        previous_block.checked_add(1) == Some(first) && first <= last,
+        "discontinuous certified block range"
+    );
+    // SYSCOIN: The range is an index hint. Authenticate its terminal height before
+    // allocating a batch or executing any WAL records for that interval.
+    ensure!(
+        terminal(last)? == batch.batch_info.state_commitment,
+        "indexed range ends at a different local state"
+    );
+    Ok((first, last))
 }
 
 fn check_output(
@@ -408,6 +425,40 @@ mod tests {
         different.commitment = !different.commitment;
         assert!(check_output(different, stored.state_commitment, &stored).is_err());
         assert!(check_output(stored.clone(), !stored.state_commitment, &stored).is_err());
+    }
+
+    #[test]
+    fn local_finality_checks_indexed_end_before_returning_a_replay_range() {
+        let pending: zksync_os_batch_types::PendingBatchInfo =
+            serde_json::from_str(include_str!("../examples/fixtures/registered_batch1.json"))
+                .unwrap();
+        let stored = pending.into_stored();
+        let mut batch = PersistedBatch {
+            committed_batch: zksync_os_batch_types::DiscoveredCommittedBatch {
+                batch_info: stored.clone(),
+                block_range: 1..=1_000_000,
+            },
+            execute_sl_block_hash: None,
+            execute_sl_block_number: None,
+        };
+        let err = authenticated_range(0, &batch, |last| {
+            assert_eq!(last, 1_000_000);
+            Ok(!stored.state_commitment)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("indexed range ends"));
+        batch.block_range = 2..=2;
+        assert!(
+            authenticated_range(0, &batch, |_| panic!(
+                "discontinuous range reached terminal lookup"
+            ))
+            .is_err()
+        );
+        batch.block_range = 1..=1;
+        assert_eq!(
+            authenticated_range(0, &batch, |_| Ok(stored.state_commitment)).unwrap(),
+            (1, 1)
+        );
     }
 
     #[test]
