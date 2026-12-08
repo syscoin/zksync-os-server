@@ -1,0 +1,61 @@
+name: Direct NEVM replay and recovery
+
+on:
+  push:
+    branches: [codex/v33-linux-recovery-checks]
+  pull_request:
+    paths:
+      - '.github/workflows/direct-nevm-recovery.yml'
+      - 'node/bin/src/batcher/direct_poda.rs'
+      - 'node/bin/src/local_finality*.rs'
+      - 'node/bin/src/local_finality/**'
+      - 'node/bin/src/lib.rs'
+      - 'lib/batch_verification/**'
+      - 'lib/l1_watcher/**'
+      - 'lib/rpc/src/rpc_storage.rs'
+      - 'lib/storage_api/**'
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    if: github.repository == 'syscoin/zksync-os-server'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libclang-dev protobuf-compiler
+          rustc -Vv
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+        with:
+          shared-key: direct-nevm-recovery
+      - name: Verify the public Era genesis fixture
+        run: |
+          ZKSYS_V33_GENESIS="$RUNNER_TEMP/v33-era-genesis.json"
+          echo "ZKSYS_V33_GENESIS=$ZKSYS_V33_GENESIS" >> "$GITHUB_ENV"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://raw.githubusercontent.com/matter-labs/era-contracts/0efa1dd07c556fe9dc43923a7c856167c0d3a558/configs/genesis/zksync-os/latest.json \
+            --output "$ZKSYS_V33_GENESIS"
+          echo "f669130691cf7c62e4c87736c62b1f147b87131c9768325cd60c056ccf340d7d  $ZKSYS_V33_GENESIS" | sha256sum --check
+      - name: Qualify selected recovery and local replay controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          check() {
+            cargo test --locked -p "$1" --lib "$2" -- "${@:3}" | tee "$RUNNER_TEMP/test-result"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/test-result"
+          }
+          check zksync_os_batch_verification v33_ --ignored
+          check zksync_os_server local_finality
+          check zksync_os_server batcher::direct_poda::tests
+          check zksync_os_server direct_finality_tests
