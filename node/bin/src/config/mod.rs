@@ -1531,9 +1531,10 @@ pub struct DirectPodaRehearsalConfig {
     /// Core RPC password.
     #[config(secret)]
     pub rpc_password: SecretString,
-    /// Existing funded Core wallet.
+    /// Dedicated funded Core wallet supporting syscoinpreparenevmblob and syscoinrelaynevmblob.
     pub wallet_name: String,
-    /// Existing persistent directory shared by rehearsal processes using this Core wallet.
+    /// Persistent directory shared by all publishers for this wallet. Preserve it across restarts
+    /// and wallet restores. Empty legacy claims require matching signed history in the original wallet.
     pub publication_journal: std::path::PathBuf,
     /// Expected getblockhash(0) of the Core chain hosting the NEVM settlement.
     pub core_genesis_hash: alloy::primitives::B256,
