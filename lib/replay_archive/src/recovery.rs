@@ -689,6 +689,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(deprecated, reason = "SYSCOIN: Exercise existing X25519 archive keys.")]
     async fn recover_records_to_rocksdb_decrypts_records_in_memory() {
         let input_root = tempfile::tempdir().unwrap();
         let replay_db = tempfile::tempdir().unwrap();
@@ -843,6 +844,10 @@ mod tests {
             .unwrap();
     }
 
+    #[expect(
+        deprecated,
+        reason = "SYSCOIN: Write the historical X25519 archive format."
+    )]
     async fn write_downloaded_encrypted_replay_record(
         input_root: &Path,
         block_number: BlockNumber,
