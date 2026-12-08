@@ -149,6 +149,8 @@ def main():
         assert get_transaction_hash(raw) == unhex(entry["txID"])
         assert compute_frame_signature_hash(transaction) == unhex(entry["signatureHash"])
         before = int(output.cumulative_gas_used)
+        execution_before = int(output.block_gas_used)
+        state_before = int(output.block_state_gas_used)
         process_frame_transaction(env, output, transaction, Uint(i))
         encoded = trie_get(output.receipts_trie, rlp.encode(Uint(i)))
         assert encoded[0] == 6
@@ -177,6 +179,8 @@ def main():
                 return as_hex(keccak256(rlp.encode((b"\x20\x80", value))))
             expected.append({
                 "raw": entry["raw"], "id": as_hex(get_transaction_hash(raw)),
+                "headerGasUsed": hex(max(int(output.block_gas_used) - execution_before,
+                                         int(output.block_state_gas_used) - state_before)),
                 "receiptsRoot": root_of_only_entry(single), "transactionsRoot": root_of_only_entry(raw),
                 "receipt": as_hex(single), "payer": as_hex(receipt.payer),
                 "frameReceipts": [{"status": hex(fr.status), "execution": hex(fr.gas_used.execution),
