@@ -56,6 +56,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> EthNamespace<RpcStorage, Me
         storage: RpcStorage,
         mempool: Mempool,
         eth_call_handler: EthCallHandler<RpcStorage>,
+        frame_profile: zk_os_api_0_5_6::frame_profile::FrameProfile,
         chain_id: u64,
         acceptance_state: watch::Receiver<TransactionAcceptanceState>,
         tx_forwarder: Option<TxForwarder>,
@@ -65,6 +66,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> EthNamespace<RpcStorage, Me
         let tx_handler = TxHandler::new(
             config.clone(),
             storage.clone(),
+            frame_profile,
             chain_id,
             mempool.clone(),
             acceptance_state,

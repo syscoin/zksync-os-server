@@ -85,6 +85,7 @@ use zksync_os_types::TransactionAcceptanceState;
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
     config: RpcConfig,
+    registered_frame_genesis: Option<alloy::primitives::B256>,
     listener: tokio::net::TcpListener,
     chain_id: u64,
     bridgehub_address: Address,
@@ -102,21 +103,33 @@ pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
 ) -> anyhow::Result<()> {
     metrics::register_task_monitor();
 
+    use zk_os_api_0_5_6::frame_profile::FrameProfile;
     let mut rpc = RpcModule::new(());
-    if let Some(genesis) = config.local_private_payments_genesis {
+    let profile = if let Some(genesis) = config.local_private_payments_genesis {
         anyhow::ensure!(
             chain_id == 31337
                 && listener.local_addr()?.ip().is_loopback()
                 && tx_forwarder.is_none(),
             "private payments require a local 31337 main node"
         );
-        anyhow::ensure!(
-            private_payments::checked_genesis(&storage, genesis)?
-                == zk_os_api_0_5_6::frame_profile::FrameProfile::Legacy,
-            "general frames require the isolated ordinary fixture until peer replay supports their profile"
-        );
-        private_payments::register(&mut rpc, storage.clone(), genesis, || true)?;
-    }
+        let profile = private_payments::checked_genesis(&storage, genesis)?;
+        match profile {
+            FrameProfile::Legacy => {
+                private_payments::register(&mut rpc, storage.clone(), genesis, || true)?
+            }
+            FrameProfile::Canonical => anyhow::ensure!(
+                registered_frame_genesis == Some(genesis),
+                "canonical frame RPC requires the pinned tree root registered on settlement"
+            ),
+            _ => anyhow::bail!("unsupported private frame genesis"),
+        }
+        profile
+    } else if registered_frame_genesis.is_some() {
+        // A read-only canonical node must also refuse legacy writes before they reach the pool.
+        FrameProfile::Canonical
+    } else {
+        FrameProfile::Disabled
+    };
     let eth_call_handler = EthCallHandler::new(
         config.clone(),
         storage.clone(),
@@ -130,6 +143,7 @@ pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
             storage.clone(),
             mempool.clone(),
             eth_call_handler.clone(),
+            profile,
             chain_id,
             acceptance_state,
             tx_forwarder,
@@ -301,6 +315,7 @@ pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
             storage.clone(),
             pool,
             handler,
+            profile,
             31337,
             active,
             None,

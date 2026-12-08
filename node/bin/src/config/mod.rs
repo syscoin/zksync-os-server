@@ -1056,7 +1056,8 @@ pub struct RpcConfig {
     #[config(default, with = Delimited::new(","))]
     pub l2_signer_blacklist: HashSet<Address>,
 
-    /// Admit SHRINCS payments on an isolated local chain with ID 31337.
+    /// Genesis tree root for loopback SHRINCS submissions on private chain 31337.
+    /// Canonical frames require the matching registered settlement batch zero.
     #[config(default)]
     pub local_private_payments_genesis: Option<B256>,
 

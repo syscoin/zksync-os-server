@@ -39,12 +39,14 @@ def rpc(url, method, *params):
 
 
 @contextmanager
-def node(binary, datadir, fixture, log, *, priced=False, direct=False, registration=None):
+def node(binary, datadir, fixture, log, *, priced=False, direct=False, registration=None, rpc_contracts=None):
     with log.open("wb") as output:
         profile = "--frame-fixture-priced" if priced else "--frame-fixture"
         if direct:
             profile = "--frame-fixture-direct"
         options = [profile, fixture] if registration is None else ["--frame-fixture-registered", fixture, *registration]
+        if rpc_contracts:
+            options = ["--frame-fixture-registered-rpc", fixture, *registration, *rpc_contracts]
         child = subprocess.Popen([binary, datadir, "127.0.0.1:0", *options],
                                  stdout=output, stderr=subprocess.STDOUT)
         try:
@@ -167,7 +169,7 @@ def check_included(url, sender, expected, paid_gas, gas_price):
     print(f"PASS canonical {expected['id']} at {header['hash']}", flush=True)
 
 
-def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=False, pig_out=None, registration=None, worker=None):
+def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=False, pig_out=None, registration=None, worker=None, rpc_contracts=None):
     contents = source.read_bytes()
     check(hashlib.sha256(contents).hexdigest(), digest, "compiled reference fixture")
     fixture = json.loads(contents)
@@ -186,8 +188,28 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
         balance = new_balance
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        with node(binary, root / "data", source, root / "node.log", priced=priced, direct=pig_out is not None, registration=registration) as (url, descriptor):
+        with node(binary, root / "data", source, root / "node.log", priced=priced, direct=pig_out is not None, registration=registration, rpc_contracts=rpc_contracts) as (url, descriptor):
             check_genesis(url, fixture, descriptor, registered=bool(registration))
+            if rpc_contracts:
+                check(rpc(url, "zks_getBridgehubContract").lower(), rpc_contracts[0].lower(), "ordinary RPC Bridgehub")
+                check(rpc(url, "zks_getBytecodeSupplierContract").lower(), rpc_contracts[1].lower(), "ordinary RPC bytecode supplier")
+                try:
+                    rpc(url, "zks_getPrivatePaymentProfile")
+                except RpcError as error:
+                    if "-32601" not in str(error):
+                        raise
+                else:
+                    raise ValueError("canonical listener exposed the legacy private payment API")
+                # Existing public signed legacy vector from zksync_os_types.
+                legacy = "0xf9015482078b8505d21dba0083022ef1947a250d5630b4cf539739df2c5dacb4c659f2488d880c46549a521b13d8b8e47ff36ab50000000000000000000000000000000000000000000066ab5a608bd00a23f2fe000000000000000000000000000000000000000000000000000000000000008000000000000000000000000048c04ed5691981c42154c6167398f95e8f38a7ff00000000000000000000000000000000000000000000000000000000632ceac70000000000000000000000000000000000000000000000000000000000000002000000000000000000000000c02aaa39b223fe8d0a0e5c4f27ead9083c756cc20000000000000000000000006c6ee5e31d828de241282b9606c8e98ea48526e225a0c9077369501641a92ef7399ff81c21639ed4fd8fc69cb793cfa1dbfab342e10aa0615facb2f1bcf3274a354cfe384a38d0cc008a11c2dd23a69111bc6930ba27a8"
+                for method in ("eth_sendRawTransaction", "eth_sendRawTransactionSync"):
+                    try:
+                        rpc(url, method, legacy)
+                    except RpcError as error:
+                        if "only admits type-6" not in str(error):
+                            raise
+                    else:
+                        raise ValueError(f"{method} queued an unsupported legacy transaction")
             if preflight_only:
                 return descriptor
             for entry, paid_gas in transactions:
@@ -201,7 +223,7 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
                 else:
                     raise ValueError("previously included frame was accepted again")
                 check(rpc(url, "eth_blockNumber"), before, "unchanged head after duplicate")
-        with node(binary, root / "data", source, root / "restored.log", priced=priced, direct=pig_out is not None, registration=registration) as (url, descriptor):
+        with node(binary, root / "data", source, root / "restored.log", priced=priced, direct=pig_out is not None, registration=registration, rpc_contracts=rpc_contracts) as (url, descriptor):
             check_genesis(url, fixture, descriptor, registered=bool(registration))
             for entry, paid_gas in transactions:
                 check_included(url, fixture["sender"], entry, paid_gas, gas_price)
@@ -265,14 +287,18 @@ def main():
     parser.add_argument("--priced-value-fixture", type=Path)
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--registration", nargs=2, type=Path, metavar=("GENESIS", "POINTER"), help="qualify the funded batch against an actual private NEVM registration")
+    parser.add_argument("--ordinary-rpc", nargs=2, metavar=("BRIDGEHUB", "BYTECODE_SUPPLIER"),
+                        help="qualify the ordinary loopback listener using the registered funded frame genesis")
     parser.add_argument("--worker-deployment", nargs=2, type=Path, metavar=("PINS", "GUEST"), help="bind a registered job to the operator-verified private verifier release and app.bin")
     parser.add_argument("--pig-out", type=Path, help="qualify a separate settlement-bound priced genesis and export its offline native PIG")
     parser.add_argument("--descriptor-dir", type=Path, help="write the locally computed Pali profiles here")
     args = parser.parse_args()
-    if args.worker_deployment and not args.registration:
-        parser.error("--worker-deployment requires --registration")
-    if args.registration and (not args.pig_out or not args.priced_value_fixture):
-        parser.error("--registration requires --pig-out and the funded priced fixture")
+    if args.ordinary_rpc and not args.registration:
+        parser.error("--ordinary-rpc requires --registration")
+    if args.worker_deployment and not (args.registration and args.pig_out):
+        parser.error("--worker-deployment requires --registration and --pig-out")
+    if args.registration and (not (args.pig_out or args.ordinary_rpc) or not args.priced_value_fixture):
+        parser.error("--registration requires the funded priced fixture and either --pig-out or --ordinary-rpc")
     if args.pig_out and (args.preflight_only or args.pig_out.exists()):
         parser.error("--pig-out requires complete qualification and a new output directory")
     if not args.preflight_only and args.priced_fixture is None:
@@ -289,10 +315,10 @@ def main():
     if args.priced_value_fixture:
         profiles["priced-value"] = qualify_pair(binary, args.priced_value_fixture.resolve(), PRICED_VALUE_SHA256, 5001,
                                                 priced=True, preflight_only=args.preflight_only)
-    if args.pig_out:
+    if args.pig_out or args.ordinary_rpc:
         source, digest = ((args.priced_value_fixture, PRICED_VALUE_SHA256) if args.priced_value_fixture else (args.priced_fixture, PRICED_SHA256))
-        profile = qualify_pair(binary, source.resolve(), digest, 5001, priced=True, pig_out=args.pig_out.resolve(),
-                               registration=[p.resolve() for p in args.registration] if args.registration else None,
+        profile = qualify_pair(binary, source.resolve(), digest, 5001, priced=True, pig_out=args.pig_out.resolve() if args.pig_out else None,
+                               rpc_contracts=args.ordinary_rpc, registration=[p.resolve() for p in args.registration] if args.registration else None,
                                worker=[p.resolve() for p in args.worker_deployment] if args.worker_deployment else None)
         if args.registration is None:
             profiles["direct"] = profile
