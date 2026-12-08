@@ -12,6 +12,7 @@ on:
       - 'node/bin/src/lib.rs'
       - 'lib/batch_verification/**'
       - 'lib/l1_watcher/**'
+      - 'lib/network/src/protocol/en.rs'
       - 'lib/rpc/src/rpc_storage.rs'
       - 'lib/storage_api/**'
 
@@ -55,6 +56,7 @@ jobs:
             cargo test --locked -p "$1" --lib "$2" -- "${@:3}" | tee "$RUNNER_TEMP/test-result"
             grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/test-result"
           }
+          check zksync_os_network simultaneous_peers_advance_one_shared_replay_cursor_once
           check zksync_os_batch_verification v33_ --ignored
           check zksync_os_server local_finality
           check zksync_os_server batcher::direct_poda::tests
