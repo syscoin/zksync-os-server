@@ -966,10 +966,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
             published: published.clone(),
             completed,
         };
-        runtime.spawn_critical_task(
-            "external node local finalized replay",
-            verifier.run(genesis_batch),
-        );
+        verifier.start(runtime, genesis_batch).await;
         published
     } else {
         finality_storage.clone()
