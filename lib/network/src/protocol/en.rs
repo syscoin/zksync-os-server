@@ -136,26 +136,30 @@ async fn receive_replays<P: ZksProtocolVersionSpec>(
                         }
                     };
 
-                    // Never panic on remote data: a panic here is swallowed by the runtime and
-                    // leaves a zombie session with no inactivity monitoring. Stalling reconnects
-                    // instead — transient causes self-heal, persistent ones fail loudly (and the
-                    // sequencer pipeline still enforces the sequence as a hard backstop).
-                    let expected_next_block = *starting_block.read().unwrap();
-                    if block_number != expected_next_block {
-                        tracing::warn!(
-                            block_number,
-                            expected_next_block,
-                            "replay block out of sequence; reporting stall"
-                        );
-                        report_stalled();
-                        return;
-                    }
-
-                    if replay_sender.send(record).await.is_err() {
+                    let Ok(permit) = replay_sender.reserve().await else {
                         tracing::trace!("network replay channel is closed");
                         return;
-                    }
-                    *starting_block.write().unwrap() += 1;
+                    };
+                    // SYSCOIN: Trusted peer sessions share this cursor. Reserve capacity
+                    // first, then publish the record and advance the cursor under one lock.
+                    let expected = {
+                        let mut next = starting_block.write().unwrap();
+                        if *next == block_number
+                            && let Some(following) = block_number.checked_add(1)
+                        {
+                            permit.send(record);
+                            *next = following;
+                            continue;
+                        }
+                        *next
+                    };
+                    tracing::warn!(
+                        block_number,
+                        expected,
+                        "replay block out of sequence; reporting stall"
+                    );
+                    report_stalled();
+                    return;
                 }
             }
         }
@@ -236,6 +240,41 @@ mod tests {
                 interop_fee_number: 456,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn simultaneous_peers_advance_one_shared_replay_cursor_once() {
+        let cursor = Arc::new(RwLock::new(1));
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender.send(test_record(0)).await.unwrap();
+        let (events, mut results) = mpsc::unbounded_channel();
+        let peer = |peer_id| {
+            let message = ZksMessage::<ZksProtocolV5>::block_replays(vec![test_record(1)]);
+            receive_replays(
+                futures::stream::iter([message]).chain(futures::stream::pending()),
+                cursor.clone(),
+                sender.clone(),
+                events.clone(),
+                peer_id,
+                INACTIVITY_TIMEOUT,
+            )
+        };
+        let first = peer(PeerId::random());
+        let second_id = PeerId::random();
+        let second = peer(second_id);
+        tokio::pin!(first, second);
+        // Backpressure places both sessions at the channel reservation before either can send.
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert_eq!(receiver.try_recv().unwrap().block_context.block_number, 0);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert_eq!(receiver.try_recv().unwrap().block_context.block_number, 1);
+        assert!(futures::poll!(&mut second).is_ready());
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(*cursor.read().unwrap(), 2);
+        assert_matches!(results.try_recv(), Ok(ProtocolEvent::ReplayStreamStalled { peer_id, next_block }) => {
+            assert_eq!((peer_id, next_block), (second_id, 2));
+        });
     }
 
     #[tokio::test(start_paused = true)]
