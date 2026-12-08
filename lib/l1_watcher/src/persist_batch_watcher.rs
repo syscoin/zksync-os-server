@@ -11,6 +11,7 @@ use zksync_os_contract_interface::IExecutor::{BlockExecution, ReportCommittedBat
 use zksync_os_contract_interface::ZkChain;
 use zksync_os_provider::NodeProvider;
 use zksync_os_storage_api::{PersistedBatch, WriteBatch};
+use zksync_os_types::ProtocolSemanticVersion;
 
 /// Watches finalized commit and execute events together and persists only irreversibly executed
 /// batches.
@@ -237,6 +238,21 @@ impl<BatchStorage: WriteBatch> ProcessRawEvents for L1PersistBatchWatcher<BatchS
                                 log.block_number.expect("Missing block number in log"),
                             ),
                         });
+                    } else if provider.requires_finalized_tag() && {
+                        let chain = ZkChain::new(log.address(), provider.clone());
+                        let anchor = BlockId::hash_canonical(
+                            log.block_hash.expect("indexed execute log without hash"),
+                        );
+                        ProtocolSemanticVersion::try_from(
+                            chain.get_raw_protocol_version(anchor).await?,
+                        )
+                        .map_err(|e| L1WatcherError::Other(e.into()))?
+                            < ProtocolSemanticVersion::new(0, 30, 0)
+                    } {
+                        tracing::debug!(
+                            batch_number,
+                            "skipping execution from historical pre-range contract"
+                        );
                     } else if !provider.requires_finalized_tag()
                         && self.last_processed_commit_batch == self.last_persisted_batch_on_start
                     {

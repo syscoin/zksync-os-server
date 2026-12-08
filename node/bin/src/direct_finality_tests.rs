@@ -31,6 +31,7 @@ struct Settlement {
     executed: AtomicU64,
     persisted_hash: Mutex<B256>,
     minor: AtomicU64,
+    anchored_version_reads: AtomicU64,
     scheme: AtomicU64,
     certificate: AtomicU64,
     conflicting_height: AtomicU64,
@@ -41,7 +42,7 @@ struct Settlement {
     transaction: Mutex<Value>,
 }
 
-fn log_at(address: Address, height: u64, event: impl SolEvent) -> Log {
+fn log_at<E: SolEvent>(address: Address, height: u64, event: E) -> Log {
     Log {
         inner: alloy::primitives::Log {
             address,
@@ -51,7 +52,9 @@ fn log_at(address: Address, height: u64, event: impl SolEvent) -> Log {
         block_hash: Some(B256::repeat_byte(height as u8)),
         transaction_hash: Some(B256::repeat_byte(height as u8)),
         transaction_index: Some(0),
-        log_index: Some(0),
+        log_index: Some(u64::from(
+            E::SIGNATURE_HASH == IExecutor::BlockCommit::SIGNATURE_HASH,
+        )),
         ..Default::default()
     }
 }
@@ -177,6 +180,7 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
                     };
                     let mut b: Block = Block::default();
                     b.header.inner.number = number;
+                    b.header.inner.parent_hash = B256::repeat_byte(number.saturating_sub(1) as u8);
                     b.header.hash = B256::repeat_byte(number as u8);
                     if params[0] != "finalized"
                         && number != 0
@@ -229,6 +233,9 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
                             .to_be_bytes::<32>()
                         ))
                     } else if selector == IZKChain::getProtocolVersionCall::SELECTOR {
+                        if params[1].is_object() {
+                            seen.anchored_version_reads.fetch_add(1, Ordering::SeqCst);
+                        }
                         json!(B256::from(
                             U256::from(seen.minor.load(Ordering::SeqCst) << 32).to_be_bytes::<32>()
                         ))
@@ -355,6 +362,9 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
         last_finalized_executed_batch: 0,
     });
     let temp = tempfile::tempdir().unwrap();
+    assert!(!super::has_certified_history(temp.path()).unwrap());
+    std::fs::create_dir(temp.path().join("batch-certified-v1")).unwrap();
+    assert!(super::has_certified_history(temp.path()).unwrap());
     let legacy_history = open_batch_history(temp.path(), &legacy);
     let mut older = genesis.clone();
     older.batch_number = 1;
@@ -387,7 +397,7 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
     .await
     .unwrap();
     let persist = L1PersistBatchWatcher::create_watcher(
-        config,
+        config.clone(),
         state.diamond_proxy_l1.clone(),
         batches.clone(),
     );
@@ -482,6 +492,30 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
             .await
             .unwrap_err();
     assert!(wrong.to_string().contains("disagrees with certified scan"));
+    network.conflicting_height.store(0, Ordering::SeqCst);
+    let mut reversed = logs.clone();
+    reversed.swap(0, 1);
+    let wrong_order =
+        zksync_os_l1_watcher::util::check_certified_execution_scan(chain, 10, 11, tip, &reversed)
+            .await
+            .unwrap_err();
+    assert!(wrong_order.to_string().contains("log position"));
+    let mut late_log = logs.last().unwrap().clone();
+    late_log.block_number = Some(12);
+    late_log.block_hash = Some(B256::repeat_byte(12));
+    let late = zksync_os_l1_watcher::util::check_certified_execution_scan(
+        chain,
+        10,
+        12,
+        (12, B256::repeat_byte(12)),
+        &[late_log],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        late.to_string()
+            .contains("do not match their reported block")
+    );
     network.conflicting_height.store(11, Ordering::SeqCst);
     assert!(
         validate_persisted_direct_frontier(chain, &batches)
@@ -491,6 +525,19 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
             .contains("noncanonical execution anchor")
     );
     network.conflicting_height.store(0, Ordering::SeqCst);
+    let mut later = batch.clone();
+    later.execute_sl_block_number = Some(12);
+    later.execute_sl_block_hash = Some(B256::repeat_byte(12));
+    batches.write(later);
+    network.certificate.store(12, Ordering::SeqCst);
+    assert!(
+        validate_persisted_direct_frontier(chain, &batches)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("did not execute at its recorded height")
+    );
+    batches.write(batch);
     network.executed.store(0, Ordering::SeqCst);
     assert!(
         validate_persisted_direct_frontier(&state.diamond_proxy_l1, &batches)
@@ -512,5 +559,31 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
     validate_persisted_direct_frontier(&state.diamond_proxy_l1, &batches)
         .await
         .unwrap();
+    *network.logs.lock().unwrap() = vec![logs.last().unwrap().clone()];
+    let history_dir = tempfile::tempdir().unwrap();
+    let history = open_batch_history(history_dir.path(), &direct);
+    let reads = network.anchored_version_reads.load(Ordering::SeqCst);
+    network.minor.store(29, Ordering::SeqCst);
+    let old = tokio::spawn(
+        L1PersistBatchWatcher::create_watcher(config.clone(), chain.clone(), history.clone())
+            .run(()),
+    );
+    wait_until(|| network.anchored_version_reads.load(Ordering::SeqCst) > reads).await;
+    assert!(!old.is_finished());
+    assert_eq!(history.latest_batch(), 0);
+    old.abort();
+    let _ = old.await;
+    network.minor.store(30, Ordering::SeqCst);
+    let missing_report = tokio::spawn(
+        L1PersistBatchWatcher::create_watcher(config, chain.clone(), history.clone()).run(()),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), missing_report)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is_panic()
+    );
+    assert_eq!(history.latest_batch(), 0);
     rpc.abort();
 }

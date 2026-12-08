@@ -225,12 +225,15 @@ pub async fn reported_executed_batch(
     max_blocks_to_process: u64,
 ) -> anyhow::Result<Option<DiscoveredCommittedBatch>> {
     let strict = chain.provider().requires_finalized_tag();
-    if !strict {
-        let version =
-            ProtocolSemanticVersion::try_from(chain.get_raw_protocol_version(anchor).await?)?;
-        if version < ProtocolSemanticVersion::new(0, 33, 0) {
-            return Ok(None);
-        }
+    let version = ProtocolSemanticVersion::try_from(
+        chain
+            .get_raw_protocol_version(execution_height.into())
+            .await?,
+    )?;
+    if version < ProtocolSemanticVersion::new(0, 30, 0)
+        || (!strict && version < ProtocolSemanticVersion::new(0, 33, 0))
+    {
+        return Ok(None);
     }
     let chain = ZkChain::new(
         *chain.address(),
@@ -322,6 +325,33 @@ pub(crate) fn validate_execution_event(
     Ok(())
 }
 
+pub async fn execution_counts_at(
+    chain: &ZkChain<NodeProvider>,
+    height: u64,
+    hash: B256,
+) -> anyhow::Result<(u64, u64)> {
+    let header = chain
+        .provider()
+        .get_block_by_number(height.into())
+        .await?
+        .context("missing execution block")?
+        .header;
+    anyhow::ensure!(
+        header.number == height && header.hash == hash,
+        "noncanonical execution anchor at height {height}"
+    );
+    let parent = BlockId::hash_canonical(header.parent_hash);
+    let before = if height == 0 || !chain.code_exists_at_block(parent).await? {
+        0
+    } else {
+        chain.get_total_batches_executed(parent).await?
+    };
+    let after = chain
+        .get_total_batches_executed(BlockId::hash_canonical(hash))
+        .await?;
+    Ok((before, after))
+}
+
 /// Check a complete execution-log window before changing the frontier or cursor. The
 /// settlement provider must serve one coherent history; these checks detect observable
 /// inconsistencies, including an empty log response despite a certified counter change.
@@ -338,9 +368,16 @@ pub async fn check_certified_execution_scan(
         "execution scan outside certified history"
     );
     let mut expected = BTreeMap::from([(tip, tip_hash)]);
+    let mut previous_position = None;
     for log in logs {
         let height = log.block_number.context("missing settlement log height")?;
         let hash = log.block_hash.context("missing settlement log hash")?;
+        let position = (height, log.log_index.context("missing mined log index")?);
+        anyhow::ensure!(
+            previous_position.is_none_or(|prior| prior < position),
+            "out-of-order or duplicate settlement log position"
+        );
+        previous_position = Some(position);
         anyhow::ensure!(
             !log.removed && (from..=to).contains(&height) && log.address() == *chain.address(),
             "invalid settlement log in certified scan"
@@ -383,6 +420,7 @@ pub async fn check_certified_execution_scan(
     } else {
         executed(from - 1).await?
     };
+    let mut executions_at_height = BTreeMap::new();
     for log in logs
         .iter()
         .filter(|log| log.topic0() == Some(&IExecutor::BlockExecution::SIGNATURE_HASH))
@@ -393,11 +431,23 @@ pub async fn check_certified_execution_scan(
             event.batchNumber == U256::from(count),
             "missing or reordered execution event for batch {count}"
         );
+        let height = log.block_number.expect("already checked");
+        executions_at_height
+            .entry(height)
+            .or_insert((count, count))
+            .1 = count;
     }
     anyhow::ensure!(
         count == executed(to).await?,
         "execution logs disagree with the certified batch count at block {to}"
     );
+    for (height, (first, last)) in executions_at_height {
+        let (before, after) = execution_counts_at(chain, height, expected[&height]).await?;
+        anyhow::ensure!(
+            before == first - 1 && after == last,
+            "execution events do not match their reported block {height}"
+        );
+    }
     Ok(())
 }
 

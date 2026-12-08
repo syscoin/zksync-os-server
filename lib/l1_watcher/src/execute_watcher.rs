@@ -256,13 +256,22 @@ impl<Finality: WriteFinality> ProcessL1Event for L1FinalizedExecuteWatcher<Final
             .block_number
             .expect("indexed execute log without height");
         let diamond = ZkChain::new(log.address(), provider.clone());
-        if provider.requires_finalized_tag()
-            || ProtocolSemanticVersion::try_from(
-                diamond.get_raw_protocol_version(height.into()).await?,
+        let strict = provider.requires_finalized_tag();
+        let block_id = if strict {
+            alloy::eips::BlockId::hash_canonical(
+                log.block_hash.expect("indexed log without block hash"),
             )
-            .map_err(|e| L1WatcherError::Other(e.into()))?
-                >= ProtocolSemanticVersion::new(0, 33, 0)
-        {
+        } else {
+            height.into()
+        };
+        let version =
+            ProtocolSemanticVersion::try_from(diamond.get_raw_protocol_version(block_id).await?)
+                .map_err(|e| L1WatcherError::Other(e.into()))?;
+        if strict && version < ProtocolSemanticVersion::new(0, 30, 0) {
+            // Historical v29 contracts did not report an executed L2 block range.
+            return Ok(());
+        }
+        if strict || version >= ProtocolSemanticVersion::new(0, 33, 0) {
             // The durable watcher reconstructs each canonical commit once in forward order,
             // including when many executions arrive together after a long proving backlog.
             let batch = loop {

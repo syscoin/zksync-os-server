@@ -234,11 +234,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         &diamond_proxy_l1,
         config.l1_watcher_config.require_finalized_tag
             || config.batcher_config.direct_poda_rehearsal.is_some()
-            || config
-                .general_config
-                .rocks_db_path
-                .join(CERTIFIED_BATCH_DB)
-                .try_exists()
+            || has_certified_history(&config.general_config.rocks_db_path)
                 .expect("cannot check certified batch history"),
     )
     .await
@@ -1125,6 +1121,11 @@ fn open_batch_history(root: &Path, provider: &NodeProvider) -> ExecutedBatchStor
     ExecutedBatchStorage::new(&root.join(directory))
 }
 
+fn has_certified_history(root: &Path) -> std::io::Result<bool> {
+    Ok(root.join(CERTIFIED_BATCH_DB).try_exists()?
+        || root.join("batch-certified-v1").try_exists()?)
+}
+
 async fn validate_persisted_direct_frontier(
     diamond: &ZkChain<NodeProvider>,
     batches: &impl ReadBatch,
@@ -1157,17 +1158,14 @@ async fn validate_persisted_direct_frontier(
         .execute_sl_block_hash
         .context("certified execution hash missing")?;
     anyhow::ensure!(
-        height <= head.number
-            && diamond
-                .provider()
-                .get_block_by_number(height.into())
-                .await?
-                .is_some_and(|block| block.header.hash == hash)
-            && diamond
-                .get_total_batches_executed(BlockId::hash_canonical(hash))
-                .await?
-                >= number,
-        "persisted batch {number} has a noncanonical execution anchor at height {height}"
+        height <= head.number,
+        "persisted execution is ahead of the certified head"
+    );
+    let (before, after) =
+        zksync_os_l1_watcher::util::execution_counts_at(diamond, height, hash).await?;
+    anyhow::ensure!(
+        before < number && number <= after,
+        "persisted batch {number} did not execute at its recorded height {height}"
     );
     Ok(())
 }
@@ -1829,6 +1827,7 @@ async fn commit_proof_execute_block_numbers(
         .await?
         {
             Some(batch) => batch.last_block_number(),
+            None if chain.provider().requires_finalized_tag() => 0,
             None => committed_batch_provider
                 .get(batch)
                 .context("last finalized executed batch is missing")?
