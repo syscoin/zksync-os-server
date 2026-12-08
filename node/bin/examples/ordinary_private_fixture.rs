@@ -1,5 +1,7 @@
 #[path = "private_fixtures/frame_pig.rs"]
 mod frame_pig;
+#[path = "private_fixtures/registered_frames.rs"]
+mod registered_frames;
 #[path = "private_fixtures/registration_genesis.rs"]
 mod registration_genesis;
 
@@ -236,6 +238,7 @@ async fn apply(
     ctx: BlockContext,
     existing: Option<Sealed<ReplayRecord>>,
     pig: Option<&mut frame_pig::Capture>,
+    new_preimages: &[(B256, Vec<u8>)],
 ) -> Result<
     Option<(
         State,
@@ -244,6 +247,22 @@ async fn apply(
     )>,
 > {
     let (reporter, _) = ComponentStateReporter::new("private_local_fixture");
+    let expect_sl_chain_id_tx_after_upgrade = txs.windows(2).any(|pair| {
+        matches!(pair[0].envelope(), zksync_os_types::ZkEnvelope::Upgrade(_))
+            && matches!(
+                pair[1].as_system_tx_type(),
+                Some(zksync_os_types::SystemTxType::SetSLChainId(_, _))
+            )
+    });
+    let parent_timestamp = storage
+        .replay
+        .get_context(
+            ctx.block_number
+                .checked_sub(1)
+                .context("missing parent height")?,
+        )
+        .context("missing parent context")?
+        .timestamp;
     let cmd = PreparedBlockCommand {
         block_context: ctx,
         seal_policy: SealPolicy::UntilExhausted {
@@ -260,9 +279,12 @@ async fn apply(
         metrics_label: "private_fixture",
         protocol_version: ProtocolSemanticVersion::new(0, 33, 2),
         expected_block_output_hash: existing.as_ref().map(|r| r.block_output_hash),
-        previous_block_timestamp: ctx.timestamp.saturating_sub(1),
-        force_preimages: vec![],
-        expect_sl_chain_id_tx_after_upgrade: false,
+        previous_block_timestamp: parent_timestamp,
+        force_preimages: existing
+            .as_ref()
+            .map(|r| r.force_preimages.clone())
+            .unwrap_or_else(|| new_preimages.to_vec()),
+        expect_sl_chain_id_tx_after_upgrade,
         starting_cursors: BlockStartCursors::default(),
         interop_roots_per_block: 0,
         strict_subpool_cleanup: false,
@@ -359,15 +381,22 @@ async fn main() -> Result<()> {
     let arg = args.next();
     let reference_fees = arg.as_deref() == Some("--frame-fixture");
     let settlement_fixture = arg.as_deref() == Some("--frame-fixture-direct");
-    let general_frames =
-        reference_fees || settlement_fixture || arg.as_deref() == Some("--frame-fixture-priced");
+    let registered_fixture = arg.as_deref() == Some("--frame-fixture-registered");
+    let general_frames = reference_fees
+        || registered_fixture
+        || settlement_fixture
+        || arg.as_deref() == Some("--frame-fixture-priced");
     let initial_context = context(general_frames, reference_fees);
-    let (state, spends) = if general_frames {
+    let mut registration = None;
+    let (mut state, spends) = if general_frames {
         let path = args
             .next()
             .context("specify the compiled node fixture JSON")?;
-        let (mut state, spends) =
-            canonical_genesis(Path::new(&path), reference_fees, settlement_fixture)?;
+        let (mut state, spends) = canonical_genesis(
+            Path::new(&path),
+            reference_fees,
+            settlement_fixture || registered_fixture,
+        )?;
         if settlement_fixture {
             frame_pig::initialize_settlement_context(&mut state)?;
         }
@@ -386,7 +415,23 @@ async fn main() -> Result<()> {
         );
         (genesis(sender, Address::from(claim.recipient)), vec![])
     };
-    let export_dir = if settlement_fixture && let Some(flag) = args.next() {
+    if registered_fixture {
+        let genesis_path = args
+            .next()
+            .context("specify the verified registration genesis")?;
+        let pointer = args
+            .next()
+            .context("specify the real NEVM registration pointer")?;
+        let actual = registered_frames::load(Path::new(&genesis_path), Path::new(&pointer)).await?;
+        state = State {
+            values: actual.genesis.storage_logs.iter().copied().collect(),
+            preimages: actual.genesis.preimages.iter().cloned().collect(),
+        };
+        registration = Some(actual);
+    }
+    let export_dir = if (settlement_fixture || registered_fixture)
+        && let Some(flag) = args.next()
+    {
         ensure!(flag == "--export-pig", "unexpected fixture argument");
         Some(std::path::PathBuf::from(
             args.next()
@@ -421,12 +466,29 @@ async fn main() -> Result<()> {
         "operator genesis does not match datadir"
     );
     let mut header = zksync_os_genesis::genesis_header().into_inner();
-    header.state_root = expected;
-    header.gas_limit = initial_context.gas_limit;
-    header.timestamp = initial_context.timestamp;
-    header.base_fee_per_gas = Some(initial_context.eip1559_basefee.to());
+    if !registered_fixture {
+        header.state_root = expected;
+        header.gas_limit = initial_context.gas_limit;
+        header.timestamp = initial_context.timestamp;
+        header.base_fee_per_gas = Some(initial_context.eip1559_basefee.to());
+    }
     let header = Sealed::new(header);
     let hash = header.hash();
+    if let Some(registration) = &registration {
+        let (root, leaves) = tree
+            .root_info(0)?
+            .context("missing registered genesis tree")?;
+        let previous = zksync_os_server::batcher::util::load_genesis_stored_batch_info(
+            &registration.genesis,
+            root,
+            leaves,
+        )
+        .await?;
+        ensure!(
+            previous.hash() == registration.previous_batch_hash,
+            "loaded batch zero differs from the canonical registration"
+        );
+    }
     let repo = RepositoryInMemory::new(Sealed::new_unchecked(
         Block {
             header: header.into_inner(),
@@ -435,16 +497,20 @@ async fn main() -> Result<()> {
         hash,
     ));
     let replay = BlockReplayStorage::new_without_genesis(&root.join("wal"), 31337);
+    let genesis_context = registration
+        .as_ref()
+        .map(|r| r.genesis.context)
+        .unwrap_or(initial_context);
     if let Some(saved) = replay.get_context(0) {
         ensure!(
-            saved.native_price == initial_context.native_price
-                && saved.pubdata_price == initial_context.pubdata_price
-                && saved.coinbase == initial_context.coinbase,
+            saved.native_price == genesis_context.native_price
+                && saved.pubdata_price == genesis_context.pubdata_price
+                && saved.coinbase == genesis_context.coinbase,
             "fixture fee context differs from stored genesis"
         );
     } else {
         let r = ReplayRecord {
-            block_context: initial_context,
+            block_context: genesis_context,
             transactions: vec![],
             previous_block_timestamp: 0,
             node_version: "0.1.0".parse()?,
@@ -479,10 +545,10 @@ async fn main() -> Result<()> {
         replay.latest_record() <= max_blocks,
         "fixture history limit exceeded"
     );
-    let spend_count = spends.len() as u64;
+    let spend_count = spends.len() as u64 + u64::from(registered_fixture);
     let mut capture = export_dir
         .as_ref()
-        .map(|_| frame_pig::Capture::new(&entries, expected, spends))
+        .map(|_| frame_pig::Capture::new(&entries, expected, spends, registration.as_ref()))
         .transpose()?;
     if capture.is_some() {
         ensure!(
@@ -505,6 +571,7 @@ async fn main() -> Result<()> {
             r.block_context,
             Some(Sealed::new_unchecked(r, h)),
             capture.as_mut(),
+            &[],
         )
         .await?
         .context("missing canonical block on replay")?
@@ -512,6 +579,35 @@ async fn main() -> Result<()> {
     }
     if let (Some(capture), Some(dir)) = (capture, export_dir) {
         return capture.export(&storage, hash, &dir);
+    }
+    if let Some(registration) = &registration {
+        if replay.latest_record() == 0 {
+            let mut first = initial_context;
+            first.block_number = 1;
+            first.timestamp = registration.timestamp;
+            first.block_hashes = first.block_hashes.push(hash);
+            state = apply(
+                &storage,
+                &state,
+                registration.transactions.clone(),
+                first,
+                None,
+                None,
+                &registration.preimages,
+            )
+            .await?
+            .context("registered upgrade rejected")?
+            .0;
+        }
+        let first = replay
+            .get_replay_record_by_key(1, None)
+            .context("registered first block missing")?;
+        ensure!(
+            first.transactions == registration.transactions
+                && first.force_preimages == registration.preimages
+                && first.block_context.timestamp == registration.timestamp,
+            "first sealed block differs from registration"
+        );
     }
     let pool = l2::in_memory(
         ZkProviderFactory::new(storage.clone(), repo, 31337),
@@ -530,7 +626,9 @@ async fn main() -> Result<()> {
         zksync_os_rpc::ordinary_private_fixture_rpc(config, storage.clone(), pool.clone())?;
     let http = ServerBuilder::default().build(listen).await?;
     println!("PRIVATE_FIXTURE {} {expected}", http.local_addr()?);
-    if general_frames {
+    if registered_fixture {
+        println!("PRIVATE_REGISTERED_GENESIS {hash} {expected}");
+    } else if general_frames {
         println!(
             "PALI_FRAME_PROFILE {}",
             serde_json::json!({
@@ -552,13 +650,19 @@ async fn main() -> Result<()> {
         }
         let mut ctx = initial_context;
         ctx.block_number = height;
-        ctx.timestamp = height;
-        ctx.block_hashes = replay.get_context(height - 1).unwrap().block_hashes;
+        let previous = replay
+            .get_context(height - 1)
+            .context("missing previous private block")?;
+        ctx.timestamp = previous
+            .timestamp
+            .checked_add(1)
+            .context("private timestamp overflow")?;
+        ctx.block_hashes = previous.block_hashes;
         ctx.block_hashes.0.rotate_left(1);
         ctx.block_hashes.0[255] = U256::from_be_bytes(replay.canonical_hash(height - 1).unwrap().0);
         let hash = *tx.hash();
         let Some((new_state, header, diffs)) =
-            apply(&storage, &state, vec![tx], ctx, None, None).await?
+            apply(&storage, &state, vec![tx], ctx, None, None, &[]).await?
         else {
             zksync_os_mempool::TransactionPool::remove_transactions(&pool, vec![hash]);
             continue;

@@ -1,4 +1,4 @@
-use super::{State, Storage};
+use super::{State, Storage, registered_frames::Registered};
 use alloy::eips::Encodable2718;
 use alloy::primitives::{B256, Bytes, address, ruint::aliases::B160};
 use anyhow::{Context, Result, ensure};
@@ -71,6 +71,8 @@ pub(super) fn initialize_settlement_context(state: &mut State) -> Result<()> {
 pub(super) struct Capture {
     tree: MerkleTree<RocksDBWrapper>,
     spends: Vec<ExpectedSpend>,
+    service: Vec<zksync_os_types::ZkTransaction>,
+    registration: Option<serde_json::Value>,
     blocks: Vec<(ReplayRecord, BlockMerkleTreeData, B256)>,
     _scratch: TempDir,
 }
@@ -79,6 +81,7 @@ impl Capture {
         entries: &[TreeEntry],
         genesis_root: B256,
         spends: Vec<ExpectedSpend>,
+        registration: Option<&Registered>,
     ) -> Result<Self> {
         let scratch = tempfile::tempdir()?;
         let mut tree = MerkleTree::<RocksDBWrapper>::new(RocksDBWrapper::new(scratch.path())?)?;
@@ -89,6 +92,10 @@ impl Capture {
         Ok(Self {
             tree,
             spends,
+            service: registration
+                .map(|r| r.transactions.clone())
+                .unwrap_or_default(),
+            registration: registration.map(|r| r.evidence.clone()),
             blocks: vec![],
             _scratch: scratch,
         })
@@ -99,20 +106,30 @@ impl Capture {
         record: &ReplayRecord,
     ) -> Result<BlockOutput> {
         let index = self.blocks.len();
-        let expected = self
-            .spends
-            .get(index)
-            .context("unexpected private batch length")?;
-        ensure!(
-            record.transactions.len() == 1 && record.transactions[0].hash() == &expected.id,
-            "PIG requires the accepted signed priced transaction at position {index}"
-        );
-        // VERIFY calldata is excluded from the frame transaction ID. Bind the exact signed preimage too.
-        let raw = record.transactions[0].envelope().encoded_2718();
-        ensure!(
-            raw.as_slice() == expected.raw.as_ref(),
-            "unexpected priced witness bytes"
-        );
+        if index == 0 && !self.service.is_empty() {
+            ensure!(
+                record.transactions == self.service,
+                "first block differs from registered GenesisUpgrade and settlement update"
+            );
+        } else {
+            let position = index - usize::from(!self.service.is_empty());
+            let expected = self
+                .spends
+                .get(position)
+                .context("unexpected private batch length")?;
+            ensure!(
+                record.transactions.len() == 1 && record.transactions[0].hash() == &expected.id,
+                "unexpected signed transaction ID in block {}",
+                index + 1
+            );
+            // VERIFY calldata is excluded from frame transaction IDs.
+            ensure!(
+                record.transactions[0].envelope().encoded_2718().as_slice()
+                    == expected.raw.as_ref(),
+                "unexpected signed witness in block {}",
+                index + 1
+            );
+        }
         let block = apply_private_replay(
             &self.tree,
             AppliedBlock {
@@ -129,9 +146,9 @@ impl Capture {
             dest.is_absolute() && !dest.try_exists()?,
             "specify a new absolute output directory"
         );
-        let height = self.spends.len() as u64;
+        let height = self.spends.len() as u64 + u64::from(!self.service.is_empty());
         ensure!(
-            height > 0 && self.blocks.len() == self.spends.len(),
+            height > 0 && self.blocks.len() as u64 == height,
             "expected both accepted private blocks"
         );
         let blocks: Vec<_> = self
@@ -158,6 +175,10 @@ impl Capture {
                 && run.number_of_layer2_txs == height
                 && !run.prover_input.is_empty(),
             "native batch omitted a private spend"
+        );
+        ensure!(
+            batch.upgrade_tx_hash == self.service.first().map(|tx| *tx.hash()),
+            "guest upgrade digest differs from registration"
         );
         let (last, final_tree, last_hash) = self.blocks.last().context("missing final block")?;
         let history = last
@@ -193,7 +214,7 @@ impl Capture {
         let mut hash = Sha256::new();
         std::io::copy(&mut File::open(witness)?, &mut hash)?;
         let statement = serde_json::json!({
-            "scope": "offline-private-batch", "guest_source": locked_guest_revision()?,
+            "scope": if self.registration.is_some() {"registered-private-batch"} else {"offline-private-batch"}, "registration":self.registration, "guest_source": locked_guest_revision()?,
             "genesis_block": genesis, "blocks": self.blocks.iter().map(|x| x.2).collect::<Vec<_>>(), "transaction_ids": self.spends.iter().map(|s| s.id).collect::<Vec<_>>(),
             "previous": previous, "batch": batch, "chain_config_hash": chain_config,
             "batch_output_hash": batch.v32_batch_output_hash(), "public_input": public_input,
