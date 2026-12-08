@@ -20,7 +20,7 @@ for _ in {1..100}; do
   sleep 0.1
 done
 [[ -S "$ipc" ]] || { cat "$scratch/anvil.log" >&2; exit 1; }
-args=("$1" "$2" "$ipc" "${SOLC:-solc}")
+args=("$1" "$2" "$ipc" "${SOLC:-solc}" --chain-id "${EELS_CHAIN_ID:-31337}")
 if [[ $# == 3 ]]; then
   args+=(--export-node-fixture "$3")
 fi
