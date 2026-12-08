@@ -47,11 +47,12 @@ def node(binary, datadir, fixture, log, *, priced=False):
             while time.monotonic() < deadline:
                 if child.poll() is not None:
                     raise RuntimeError(f"fixture exited {child.returncode}: {log.read_text()[-1600:]}")
-                for line in log.read_text().splitlines():
-                    if line.startswith("PRIVATE_FIXTURE 127.0.0.1:"):
-                        address = line.split()[1]
-                        yield "http://" + address
-                        return
+                lines = log.read_text().splitlines()
+                address = next((line.split()[1] for line in lines if line.startswith("PRIVATE_FIXTURE 127.0.0.1:")), None)
+                profile = next((line.removeprefix("PALI_FRAME_PROFILE ") for line in lines if line.startswith("PALI_FRAME_PROFILE ")), None)
+                if address and profile:
+                    yield "http://" + address, json.loads(profile)
+                    return
                 time.sleep(0.1)
             raise TimeoutError("private fixture did not become ready")
         finally:
@@ -71,11 +72,13 @@ def word(number):
     return "0x" + int(number, 16).to_bytes(32, "big").hex()
 
 
-def check_genesis(url, fixture):
+def check_genesis(url, fixture, descriptor):
     check(rpc(url, "eth_chainId"), "0x7a69", "chain ID")
     genesis = rpc(url, "eth_getBlockByNumber", "0x0", False)
     check(rpc(url, "eth_getBlockByHash", genesis["hash"], False)["number"], "0x0", "genesis by hash")
     check(rpc(url, "eth_getRawTransactionByHash", "0x" + "ff" * 32), None, "unknown raw transaction")
+    check(descriptor, {"schema": "private-native-frame-v1", "chainId": "0x7a69",
+                       "genesisBlockHash": genesis["hash"]}, "operator genesis block descriptor")
     block = pinned(genesis["hash"])
     check(rpc(url, "eth_getStorageAt", BOOTLOADER, MARKER_SLOT, block), CANONICAL_MARKER, "frame marker")
     for account, data in fixture["alloc"].items():
@@ -160,10 +163,10 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
         balance = new_balance
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        with node(binary, root / "data", source, root / "node.log", priced=priced) as url:
-            check_genesis(url, fixture)
+        with node(binary, root / "data", source, root / "node.log", priced=priced) as (url, descriptor):
+            check_genesis(url, fixture, descriptor)
             if preflight_only:
-                return
+                return descriptor
             for entry, paid_gas in transactions:
                 check(rpc(url, "eth_sendRawTransaction", entry["raw"]), entry["id"], "submitted transaction ID")
                 check_included(url, fixture["sender"], entry, paid_gas, gas_price)
@@ -175,15 +178,15 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
                 else:
                     raise ValueError("previously included frame was accepted again")
                 check(rpc(url, "eth_blockNumber"), before, "unchanged head after duplicate")
-        with node(binary, root / "data", source, root / "restored.log", priced=priced) as url:
-            check_genesis(url, fixture)
+        with node(binary, root / "data", source, root / "restored.log", priced=priced) as (url, descriptor):
+            check_genesis(url, fixture, descriptor)
             for entry, paid_gas in transactions:
                 check_included(url, fixture["sender"], entry, paid_gas, gas_price)
         print("PASS restart and replay", flush=True)
         if priced:
-            return
-        with node(binary, root / "priced", source, root / "priced.log", priced=True) as url:
-            check_genesis(url, fixture)
+            return descriptor
+        with node(binary, root / "priced", source, root / "priced.log", priced=True) as (url, descriptor):
+            check_genesis(url, fixture, descriptor)
             first = fixture["transactions"][0]
             try:
                 rpc(url, "eth_sendRawTransaction", first["raw"])
@@ -196,6 +199,7 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
             check(rpc(url, "eth_getTransactionReceipt", first["id"]), None, "priced rejection has no receipt")
             check(rpc(url, "eth_getTransactionCount", fixture["sender"], "latest"), "0x0", "priced rejection nonce")
             print("PASS priced native work requires sufficient signed fees", flush=True)
+        return descriptor
 
 
 def main():
@@ -204,14 +208,25 @@ def main():
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--priced-fixture", type=Path)
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--descriptor-dir", type=Path, help="write the locally computed Pali profiles here")
     args = parser.parse_args()
     if not args.preflight_only and args.priced_fixture is None:
         parser.error("--priced-fixture is required for complete qualification")
     binary = args.binary.resolve()
-    qualify_pair(binary, args.fixture.resolve(), FIXTURE_SHA256, 2, priced=False, preflight_only=args.preflight_only)
+    profiles = {"reference": qualify_pair(binary, args.fixture.resolve(), FIXTURE_SHA256, 2,
+                                          priced=False, preflight_only=args.preflight_only)}
     if args.priced_fixture is not None:
-        qualify_pair(binary, args.priced_fixture.resolve(), PRICED_SHA256, 5001, priced=True,
-                     preflight_only=args.preflight_only)
+        profiles["priced"] = qualify_pair(binary, args.priced_fixture.resolve(), PRICED_SHA256, 5001,
+                                          priced=True, preflight_only=args.preflight_only)
+    if args.descriptor_dir:
+        args.descriptor_dir.mkdir(parents=True, exist_ok=True)
+        for name, profile in profiles.items():
+            path = args.descriptor_dir / f"pali-{name}-profile.json"
+            if path.exists():
+                check(json.loads(path.read_text()), profile, "existing local descriptor")
+            else:
+                with path.open("x") as output:
+                    output.write(json.dumps(profile, indent=2) + "\n")
 
 
 if __name__ == "__main__":

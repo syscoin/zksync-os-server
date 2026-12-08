@@ -463,6 +463,14 @@ async fn main() -> Result<()> {
         zksync_os_rpc::ordinary_private_fixture_rpc(config, storage.clone(), pool.clone())?;
     let http = ServerBuilder::default().build(listen).await?;
     println!("PRIVATE_FIXTURE {} {expected}", http.local_addr()?);
+    if general_frames {
+        println!(
+            "PALI_FRAME_PROFILE {}",
+            serde_json::json!({
+                "schema": "private-native-frame-v1", "chainId": "0x7a69", "genesisBlockHash": hash
+            })
+        );
+    }
     let _server = http.start(module);
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(seal_ms)).await;
