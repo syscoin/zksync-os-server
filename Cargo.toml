@@ -385,6 +385,12 @@ zksync_os_alloy_ext = { version = "=0.23.0", path = "lib/alloy_ext" }
 zksync_os_server = { version = "=0.23.0", path = "node/bin" }
 
 [patch.crates-io]
+# SYSCOIN: Alloy and REVM expose 0.13 curve types. Keep those public signer
+# types together while using the fixed 0.7 bigint arithmetic underneath.
+elliptic-curve = { git = "https://github.com/syscoin/rustcrypto-traits", rev = "b088b0f54727acfa57bd681df110e06402e288b6" }
+k256 = { git = "https://github.com/syscoin/rustcrypto-elliptic-curves", rev = "d4faa83d9e14fbc121a4b2aebebe632917a0c2a8" }
+primeorder = { git = "https://github.com/syscoin/rustcrypto-elliptic-curves", rev = "d4faa83d9e14fbc121a4b2aebebe632917a0c2a8" }
+p256 = { git = "https://github.com/syscoin/rustcrypto-elliptic-curves", rev = "c2bc063f6e0ebc648c561a1e053424e26b59fc7e" }
 # Historical Airbender simulators and addr2line 0.22 depend on two older object
 # readers. Forward their read-only APIs to the maintained zstd implementation.
 legacy-object-35 = { package = "object", path = "compat/object-035" }
