@@ -1,5 +1,5 @@
 use alloy::eips::BlockId;
-use alloy::primitives::U256;
+use alloy::primitives::{B256, U256};
 use anyhow::Context as _;
 use backon::{ConstantBuilder, Retryable};
 use std::time::Duration;
@@ -17,6 +17,7 @@ struct RevertPlan {
     /// Revert all committed batches above this number on the settlement layer.
     last_l1_batch_to_keep: u64,
     l1_reverter_sk: SignerConfig,
+    expected_commit: Option<B256>,
 }
 
 /// Derives `last_l1_batch_to_keep` from `from_block_number` by scanning committed-only batches on L1.
@@ -101,6 +102,7 @@ async fn perform_l1_revert(
     l1_state: &L1State,
     chain_id: u64,
     l1_provider: &NodeProvider,
+    max_blocks: u64,
 ) -> anyhow::Result<()> {
     let mut l1_provider = l1_provider.clone();
 
@@ -130,6 +132,15 @@ async fn perform_l1_revert(
         "performing startup L1 revert"
     );
 
+    if let Some(expected) = plan.expected_commit {
+        let batch = plan.last_l1_batch_to_keep + 1;
+        let (_, actual) =
+            fetch_live_committed_batch(&l1_state.diamond_proxy_l1, batch, max_blocks).await?;
+        anyhow::ensure!(
+            actual == expected,
+            "batch {batch} commit changed during revert preflight"
+        );
+    }
     let revert_tx = validator_timelock
         .revertBatchesSharedBridge(
             *l1_state.diamond_proxy_l1.address(),
@@ -246,6 +257,7 @@ async fn plan_l1_revert(
 
             Ok(Some(RevertPlan {
                 last_l1_batch_to_keep,
+                expected_commit: None,
                 l1_reverter_sk: l1_reverter_sk.clone(),
             }))
         }
@@ -300,6 +312,7 @@ async fn plan_l1_revert(
 
             Ok(Some(RevertPlan {
                 last_l1_batch_to_keep: from_batch_number - 1,
+                expected_commit: Some(*from_batch_commit_tx_hash),
                 l1_reverter_sk: l1_reverter_sk.clone(),
             }))
         }
@@ -331,9 +344,15 @@ pub async fn revert_l1_on_startup(
     {
         None => Ok(false),
         Some(plan) => {
-            perform_l1_revert(&plan, l1_state, chain_id, l1_provider)
-                .await
-                .context("failed to perform startup L1 revert")?;
+            perform_l1_revert(
+                &plan,
+                l1_state,
+                chain_id,
+                l1_provider,
+                config.l1_watcher_config.max_blocks_to_process,
+            )
+            .await
+            .context("failed to perform startup L1 revert")?;
             Ok(true)
         }
     }
