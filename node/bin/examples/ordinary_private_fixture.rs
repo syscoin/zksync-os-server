@@ -1,5 +1,7 @@
 #[path = "private_fixtures/frame_pig.rs"]
 mod frame_pig;
+#[path = "private_fixtures/registration_genesis.rs"]
+mod registration_genesis;
 
 use alloy::{
     consensus::{Block, BlockBody, Sealed},
@@ -153,8 +155,13 @@ fn genesis(sender: Address, contract: Address) -> State {
     state
 }
 /// Compiled by account PR 423 and executed against the pinned Bogota implementation.
-fn canonical_genesis(path: &Path, reference_fees: bool) -> Result<State> {
-    use alloy::primitives::{Bytes, b256, keccak256, ruint::aliases::B160};
+fn canonical_genesis(
+    path: &Path,
+    reference_fees: bool,
+    direct: bool,
+) -> Result<(State, Vec<frame_pig::ExpectedSpend>)> {
+    use alloy::primitives::{Bytes, b256, ruint::aliases::B160};
+    use sha2::{Digest, Sha256};
     use zk_ee_0_5_6::common_structs::derive_flat_storage_key;
     use zk_os_api_0_5_6::frame_profile::{CANONICAL_MARKER, marker_key};
 
@@ -163,6 +170,7 @@ fn canonical_genesis(path: &Path, reference_fees: bool) -> Result<State> {
         #[serde(rename = "chainId")]
         chain_id: u64,
         alloc: BTreeMap<Address, Account>,
+        transactions: Vec<frame_pig::ExpectedSpend>,
     }
     #[derive(serde::Deserialize)]
     struct Account {
@@ -173,13 +181,16 @@ fn canonical_genesis(path: &Path, reference_fees: bool) -> Result<State> {
         storage: BTreeMap<B256, U256>,
     }
     let bytes = std::fs::read(path)?;
-    let digest = keccak256(&bytes);
+    let digest = B256::from_slice(&Sha256::digest(&bytes));
+    let reference = matches!(digest,
+        value if value == b256!("98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef")
+              || value == b256!("b2cc63b0b21cf636bdc6aa4b42684a31372caa57f1385316d5f17d4ab5ec4fe8"));
+    let priced = matches!(digest,
+        value if value == b256!("087d97da2daa6ae6d94373ca1d2c2b56cf41acbc4c16ceccb86e6f0f53e5d903")
+              || value == b256!("e548260418c564f6756b88465d1dd4f8b25501ba40caf78332506c1b791477f7"));
     ensure!(
-        digest == b256!("3a9c954d0d9bf3939b7ad54fafcd26e62cdb957438c87741b52623dfe006ca09")
-            || (!reference_fees
-                && digest
-                    == b256!("9664d5a3a95c86ef95b408d79681843ddedfe8414c9a4ac73e7cb7a17106a1b5")),
-        "unrecognized compiled frame fixture"
+        (reference && !direct) || (priced && !reference_fees),
+        "unrecognized frame fixture for the fee profile"
     );
     let fixture: Fixture = serde_json::from_slice(&bytes)?;
     ensure!(fixture.chain_id == 31337, "unexpected chain id");
@@ -215,7 +226,7 @@ fn canonical_genesis(path: &Path, reference_fees: bool) -> Result<State> {
         B256::from(marker_key().as_u8_array()),
         B256::from(CANONICAL_MARKER),
     );
-    Ok(state)
+    Ok((state, fixture.transactions))
 }
 
 async fn apply(
@@ -311,6 +322,18 @@ const MAX_FIXTURE_BLOCKS: u64 = 256;
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let dir = args.next().context("specify private fixture datadir")?;
+    if dir == "--prepare-release-genesis" {
+        let base = args.next().context("specify the fork's v33.2 genesis")?;
+        let overlay = args.next().context("specify the pinned priced frames")?;
+        let output = args.next().context("specify the destination")?;
+        ensure!(args.next().is_none(), "unexpected arguments");
+        return registration_genesis::prepare(
+            Path::new(&base),
+            Path::new(&overlay),
+            Path::new(&output),
+        )
+        .await;
+    }
     let listen: std::net::SocketAddr = args.next().context("specify loopback address")?.parse()?;
     ensure!(listen.ip().is_loopback(), "loopback required");
     let max_blocks = std::env::var("ORDINARY_PRIVATE_FIXTURE_MAX_BLOCKS")
@@ -339,15 +362,16 @@ async fn main() -> Result<()> {
     let general_frames =
         reference_fees || settlement_fixture || arg.as_deref() == Some("--frame-fixture-priced");
     let initial_context = context(general_frames, reference_fees);
-    let state = if general_frames {
+    let (state, spends) = if general_frames {
         let path = args
             .next()
             .context("specify the compiled node fixture JSON")?;
-        let mut state = canonical_genesis(Path::new(&path), reference_fees)?;
+        let (mut state, spends) =
+            canonical_genesis(Path::new(&path), reference_fees, settlement_fixture)?;
         if settlement_fixture {
             frame_pig::initialize_settlement_context(&mut state)?;
         }
-        state
+        (state, spends)
     } else {
         let raw = alloy::hex::decode(include_str!("private_fixtures/birth.hex").trim())?;
         let (claim, _) =
@@ -360,7 +384,7 @@ async fn main() -> Result<()> {
             sender != Address::ZERO && sender != Address::from(claim.recipient),
             "invalid fixture funding address"
         );
-        genesis(sender, Address::from(claim.recipient))
+        (genesis(sender, Address::from(claim.recipient)), vec![])
     };
     let export_dir = if settlement_fixture && let Some(flag) = args.next() {
         ensure!(flag == "--export-pig", "unexpected fixture argument");
@@ -455,14 +479,15 @@ async fn main() -> Result<()> {
         replay.latest_record() <= max_blocks,
         "fixture history limit exceeded"
     );
+    let spend_count = spends.len() as u64;
     let mut capture = export_dir
         .as_ref()
-        .map(|_| frame_pig::Capture::new(&entries, expected))
+        .map(|_| frame_pig::Capture::new(&entries, expected, spends))
         .transpose()?;
     if capture.is_some() {
         ensure!(
-            replay.latest_record() == 2,
-            "expected two already sealed priced blocks"
+            replay.latest_record() == spend_count,
+            "expected the complete sealed priced history"
         );
     }
     let mut state = state;

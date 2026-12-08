@@ -11,6 +11,8 @@ from pathlib import Path
 
 FIXTURE_SHA256 = "98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef"
 PRICED_SHA256 = "087d97da2daa6ae6d94373ca1d2c2b56cf41acbc4c16ceccb86e6f0f53e5d903"
+VALUE_SHA256 = "b2cc63b0b21cf636bdc6aa4b42684a31372caa57f1385316d5f17d4ab5ec4fe8"
+PRICED_VALUE_SHA256 = "e548260418c564f6756b88465d1dd4f8b25501ba40caf78332506c1b791477f7"
 BOOTLOADER = "0x0000000000000000000000000000000000008001"
 MARKER_SLOT = "0x0678b576bbd3b9af1682ceb1adf154bbfad21b773c6a087fc156df41ec0645fc"
 CANONICAL_MARKER = "0x9ce093d8469aca33737fb3f9d194c4e982319de91dc4f86237560fa12fd25662"
@@ -126,8 +128,13 @@ def check_included(url, sender, expected, paid_gas, gas_price):
     check(receipt["payer"].lower(), expected["payer"], "payer")
     check([{"status": fr["status"], **fr["gasUsed"]} for fr in receipt["frameReceipts"]],
           expected["frameReceipts"], "frame status and gas")
-    check([fr["logs"] for fr in receipt["frameReceipts"]], [[] for _ in expected["frameReceipts"]], "frame logs")
-    check(receipt["logs"], [], "flattened logs")
+    def events(logs):
+        return [{k: (log[k].lower() if k == "address" else log[k]) for k in ("address", "topics", "data")} for log in logs]
+    transferred = expected.get("transferLogs", [])
+    check([events(fr["logs"]) for fr in receipt["frameReceipts"]],
+          [[] for _ in expected["frameReceipts"][:-1]] + [transferred], "ordered per-frame transfer logs")
+    check(events(receipt["logs"]), transferred, "flattened transfer logs")
+    check([int(log["logIndex"], 16) for log in receipt["logs"]], list(range(len(transferred))), "block log indices")
     check(receipt["status"], "0x1" if all(fr["status"] == "0x1" for fr in expected["frameReceipts"]) else "0x0",
           "summary status")
     header = rpc(url, "eth_getBlockByHash", receipt["blockHash"], True)
@@ -143,6 +150,8 @@ def check_included(url, sender, expected, paid_gas, gas_price):
     check(rpc(url, "eth_getCode", sender, block), expected["accountCode"], "installed proxy")
     check(rpc(url, "eth_getTransactionCount", sender, block), expected["nonce"], "canonical nonce")
     check(rpc(url, "eth_getBalance", sender, block), expected["balance"], "charged balance")
+    for account, balance in expected.get("recipientBalances", {}).items():
+        check(rpc(url, "eth_getBalance", account, block), balance, f"funded recipient {account}")
     for slot, value in expected["storage"].items():
         check(rpc(url, "eth_getStorageAt", sender, slot, block), word(value), f"slot {slot}")
     check(rpc(url, "eth_call", {"to": sender, "data": "0x91ee7961"}, block),
@@ -154,12 +163,16 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
     contents = source.read_bytes()
     check(hashlib.sha256(contents).hexdigest(), digest, "compiled reference fixture")
     fixture = json.loads(contents)
-    # Both signed fixtures have zero net value transfer, so the account delta independently proves the fee.
+    # EELS records every recipient balance, including the nested and reverted transfers.
     balance = int(fixture["alloc"][fixture["sender"]]["balance"], 16)
     transactions = []
+    recipients = {}
     for entry in fixture["transactions"]:
+        next_recipients = {a: int(v, 16) for a, v in entry.get("recipientBalances", {}).items()}
+        value_sent = sum(next_recipients.values()) - sum(recipients.values())
+        recipients = next_recipients
         new_balance = int(entry["balance"], 16)
-        paid_gas, remainder = divmod(balance - new_balance, gas_price)
+        paid_gas, remainder = divmod(balance - new_balance - value_sent, gas_price)
         check(remainder, 0, "reference fee")
         transactions.append((entry, hex(paid_gas)))
         balance = new_balance
@@ -188,7 +201,7 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
                 direct_slot = "0x000000000000000000000000000000000000800b"
                 genesis = descriptor["genesisBlockHash"]
                 check(rpc(url, "eth_getStorageAt", direct_slot, "0x0", pinned(genesis)), word("0x7a6a"), "direct settlement chain")
-                block_hashes = [rpc(url, "eth_getBlockByNumber", hex(i), False)["hash"] for i in (1, 2)]
+                block_hashes = [rpc(url, "eth_getBlockByNumber", hex(i), False)["hash"] for i in range(1, len(transactions) + 1)]
         print("PASS restart and replay", flush=True)
         if pig_out is not None:
             subprocess.run([binary, root / "data", "127.0.0.1:0", "--frame-fixture-direct", source, "--export-pig", pig_out], check=True)
@@ -228,6 +241,8 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--priced-fixture", type=Path)
+    parser.add_argument("--value-fixture", type=Path)
+    parser.add_argument("--priced-value-fixture", type=Path)
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--pig-out", type=Path, help="qualify a separate settlement-bound priced genesis and export its offline native PIG")
     parser.add_argument("--descriptor-dir", type=Path, help="write the locally computed Pali profiles here")
@@ -242,8 +257,15 @@ def main():
     if args.priced_fixture is not None:
         profiles["priced"] = qualify_pair(binary, args.priced_fixture.resolve(), PRICED_SHA256, 5001,
                                           priced=True, preflight_only=args.preflight_only)
+    if args.value_fixture:
+        profiles["value"] = qualify_pair(binary, args.value_fixture.resolve(), VALUE_SHA256, 2,
+                                         priced=False, preflight_only=args.preflight_only)
+    if args.priced_value_fixture:
+        profiles["priced-value"] = qualify_pair(binary, args.priced_value_fixture.resolve(), PRICED_VALUE_SHA256, 5001,
+                                                priced=True, preflight_only=args.preflight_only)
     if args.pig_out:
-        profiles["direct"] = qualify_pair(binary, args.priced_fixture.resolve(), PRICED_SHA256, 5001,
+        source, digest = ((args.priced_value_fixture, PRICED_VALUE_SHA256) if args.priced_value_fixture else (args.priced_fixture, PRICED_SHA256))
+        profiles["direct"] = qualify_pair(binary, source.resolve(), digest, 5001,
                                           priced=True, pig_out=args.pig_out.resolve())
     if args.descriptor_dir:
         args.descriptor_dir.mkdir(parents=True, exist_ok=True)

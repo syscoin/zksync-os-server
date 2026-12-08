@@ -1,6 +1,6 @@
 use super::{State, Storage};
 use alloy::eips::Encodable2718;
-use alloy::primitives::{B256, address, b256, ruint::aliases::B160};
+use alloy::primitives::{B256, Bytes, address, ruint::aliases::B160};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -21,15 +21,12 @@ use zksync_os_types::BlockOutput;
 
 const CHAIN: u64 = 31337;
 const PRIVATE_SETTLEMENT: u64 = 31338;
-const PAID_IDS: [B256; 2] = [
-    b256!("7ce659982222fd40ea244f9ef4b7f95c3f2e99a1b8bee7702c10cf9e53e3a5f7"),
-    b256!("8360b39590277803ce1da961a71642ed21b720cb436330314f1e408d1c878631"),
-];
+#[derive(serde::Deserialize)]
+pub(super) struct ExpectedSpend {
+    id: B256,
+    raw: Bytes,
+}
 
-const PAID_RAW_SHA256: [B256; 2] = [
-    b256!("4042b8d4ffd00b26c53c29d4a5b2e29de2120044d8b361a0e67ae930312f9992"),
-    b256!("1e41feb46748bf82d7ace33aa69e68862f94d91c783b98fd9c32152502adf37e"),
-];
 fn locked_guest_revision() -> Result<&'static str> {
     let mut sources = include_str!("../../../../Cargo.lock")
         .lines()
@@ -73,11 +70,16 @@ pub(super) fn initialize_settlement_context(state: &mut State) -> Result<()> {
 
 pub(super) struct Capture {
     tree: MerkleTree<RocksDBWrapper>,
+    spends: Vec<ExpectedSpend>,
     blocks: Vec<(ReplayRecord, BlockMerkleTreeData, B256)>,
     _scratch: TempDir,
 }
 impl Capture {
-    pub(super) fn new(entries: &[TreeEntry], genesis_root: B256) -> Result<Self> {
+    pub(super) fn new(
+        entries: &[TreeEntry],
+        genesis_root: B256,
+        spends: Vec<ExpectedSpend>,
+    ) -> Result<Self> {
         let scratch = tempfile::tempdir()?;
         let mut tree = MerkleTree::<RocksDBWrapper>::new(RocksDBWrapper::new(scratch.path())?)?;
         ensure!(
@@ -86,6 +88,7 @@ impl Capture {
         );
         Ok(Self {
             tree,
+            spends,
             blocks: vec![],
             _scratch: scratch,
         })
@@ -96,17 +99,18 @@ impl Capture {
         record: &ReplayRecord,
     ) -> Result<BlockOutput> {
         let index = self.blocks.len();
-        let expected = PAID_IDS
+        let expected = self
+            .spends
             .get(index)
             .context("unexpected private batch length")?;
         ensure!(
-            record.transactions.len() == 1 && record.transactions[0].hash() == expected,
+            record.transactions.len() == 1 && record.transactions[0].hash() == &expected.id,
             "PIG requires the accepted signed priced transaction at position {index}"
         );
         // VERIFY calldata is excluded from the frame transaction ID. Bind the exact signed preimage too.
         let raw = record.transactions[0].envelope().encoded_2718();
         ensure!(
-            B256::from_slice(&Sha256::digest(raw)) == PAID_RAW_SHA256[index],
+            raw.as_slice() == expected.raw.as_ref(),
             "unexpected priced witness bytes"
         );
         let block = apply_private_replay(
@@ -125,8 +129,9 @@ impl Capture {
             dest.is_absolute() && !dest.try_exists()?,
             "specify a new absolute output directory"
         );
+        let height = self.spends.len() as u64;
         ensure!(
-            self.blocks.len() == 2,
+            height > 0 && self.blocks.len() == self.spends.len(),
             "expected both accepted private blocks"
         );
         let blocks: Vec<_> = self
@@ -143,18 +148,18 @@ impl Capture {
         let (batch, publication) = run.seal_syscoin_poda_batch(
             &previous,
             1,
-            1..=2,
+            1..=height,
             &self.blocks[0].0.protocol_version,
             CHAIN,
             PRIVATE_SETTLEMENT,
         )?;
         ensure!(
             run.number_of_layer1_txs == 0
-                && run.number_of_layer2_txs == 2
+                && run.number_of_layer2_txs == height
                 && !run.prover_input.is_empty(),
             "native batch omitted a private spend"
         );
-        let (last, final_tree, last_hash) = &self.blocks[1];
+        let (last, final_tree, last_hash) = self.blocks.last().context("missing final block")?;
         let history = last
             .block_context
             .block_hashes
@@ -167,7 +172,7 @@ impl Capture {
             chain_state_commitment(
                 final_tree.output.root_hash,
                 final_tree.output.leaf_count,
-                2,
+                height,
                 history,
                 last.block_context.timestamp
             ) == run.new_state_commitment,
@@ -189,7 +194,7 @@ impl Capture {
         std::io::copy(&mut File::open(witness)?, &mut hash)?;
         let statement = serde_json::json!({
             "scope": "offline-private-batch", "guest_source": locked_guest_revision()?,
-            "genesis_block": genesis, "blocks": self.blocks.iter().map(|x| x.2).collect::<Vec<_>>(), "transaction_ids": PAID_IDS,
+            "genesis_block": genesis, "blocks": self.blocks.iter().map(|x| x.2).collect::<Vec<_>>(), "transaction_ids": self.spends.iter().map(|s| s.id).collect::<Vec<_>>(),
             "previous": previous, "batch": batch, "chain_config_hash": chain_config,
             "batch_output_hash": batch.v32_batch_output_hash(), "public_input": public_input,
             "worker_json_sha256": B256::from_slice(&hash.finalize()), "input_words": run.prover_input.len()
