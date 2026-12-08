@@ -12,7 +12,7 @@ use zksync_os_types::{
     L1UpgradeEnvelope, ProtocolSemanticVersion, SystemTxEnvelope, ZkTransaction,
 };
 
-alloy::sol! { #[sol(rpc)] interface Diamond { function getChainId() external view returns (uint256); } }
+alloy::sol! { #[sol(rpc)] interface Diamond { function getChainId() external view returns (uint256); function getL2SystemContractsUpgradeTxHash() external view returns (bytes32); } }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,6 +118,16 @@ pub(super) async fn load(genesis_file: &Path, pointer: &Path) -> Result<Register
     );
     let upgrade = L1UpgradeEnvelope::try_from(event._l2Transaction)?;
     let upgrade_hash = *upgrade.hash();
+    ensure!(
+        Diamond::new(p.diamond, &rpc)
+            .getL2SystemContractsUpgradeTxHash()
+            .block(at)
+            .call()
+            .await?
+            == upgrade_hash,
+        "registration event differs from the upgrade committed in the diamond"
+    );
+
     let preimages = event
         ._factoryDeps
         .into_iter()
