@@ -11,7 +11,9 @@ work=$(mktemp -d)
 "$EELS_PYTHON" contracts/test/eels/run.py --emit-template "$SOLC" > "$work/template.hex"
 hash=$(cast keccak "$(cat "$work/template.hex")")
 node "$PALI/scripts/shrincs-dev/eip8141-native-account-fixture.mjs" "$work/template.hex" "$hash" --proxy > "$work/frames.json"
-contracts/test/eels/run.sh "$work/frames.json" "$PALI/scripts/shrincs-dev/private-signer.wasm"
+contracts/test/eels/run.sh "$work/frames.json" "$PALI/scripts/shrincs-dev/private-signer.wasm" "$work/native-node-fixture.json"
 ```
 
 The fixture uses an execution price of 250,000 gas for native verification. The EELS run charges 818,338 gas for deployment and guardian installation and 400,460 gas for the following reverted action. Both transactions leave the signed successor installed. The node’s public mempool limits, zkSYS guest execution and settlement require separate qualification. Run `contracts/test-frame-account.sh` for the guardian voting and recovery tests.
+
+The optional final argument exports the compiled genesis allocation, signed transactions, frame receipts, and expected account state. Hosted CI publishes the same JSON in the `native-frame-node-fixture` artifact after checking its SHA-256. Each expected block contains one transaction. Its header gas accounts for the two gas dimensions while receipt gas tracks the amount charged.
