@@ -167,7 +167,7 @@ def check_included(url, sender, expected, paid_gas, gas_price):
     print(f"PASS canonical {expected['id']} at {header['hash']}", flush=True)
 
 
-def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=False, pig_out=None, registration=None):
+def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=False, pig_out=None, registration=None, worker=None):
     contents = source.read_bytes()
     check(hashlib.sha256(contents).hexdigest(), digest, "compiled reference fixture")
     fixture = json.loads(contents)
@@ -215,7 +215,7 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
         print("PASS restart and replay", flush=True)
         if pig_out is not None:
             options = ["--frame-fixture-direct", source] if registration is None else ["--frame-fixture-registered", source, *registration]
-            subprocess.run([binary, root / "data", "127.0.0.1:0", *options, "--export-pig", pig_out], check=True)
+            subprocess.run([binary, root / "data", "127.0.0.1:0", *options, "--export-pig", pig_out, *(["--worker-deployment", *worker] if worker else [])], check=True)
             statement = json.loads((pig_out / "statement.json").read_bytes())
             check(statement["blocks"], block_hashes, "PIG canonical block hashes")
             check(statement["genesis_block"], genesis, "PIG canonical genesis")
@@ -228,6 +228,15 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
                 chunk = (pig_out / "poda" / (identifier + ".bin")).read_bytes()
                 check(hashlib.blake2s(chunk).hexdigest(), identifier, "authenticated PoDA bytes")
             check(statement["worker_json_sha256"], "0x" + hashlib.sha256((pig_out / "prover-input.json").read_bytes()).hexdigest(), "worker input digest")
+            if worker:
+                manifests = list((pig_out / "jobs").glob("*/manifest.json"))
+                check(len(manifests), 1, "one normal registered worker job")
+                manifest = json.loads(manifests[0].read_bytes())
+                check(manifest["schema"], 1, "worker manifest schema")
+                for name in ("public_input", "worker_json_sha256", "previous", "batch"):
+                    check(manifest[name], statement[name], f"worker {name}")
+                check(manifest["diamond"], statement["registration"]["diamond"], "registered worker diamond")
+                check("0x" + hashlib.sha256(manifests[0].with_name("prover-input.json").read_bytes()).hexdigest(), manifest["worker_json_sha256"], "published worker witness")
         if priced:
             return descriptor
         with node(binary, root / "priced", source, root / "priced.log", priced=True) as (url, descriptor):
@@ -256,9 +265,12 @@ def main():
     parser.add_argument("--priced-value-fixture", type=Path)
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--registration", nargs=2, type=Path, metavar=("GENESIS", "POINTER"), help="qualify the funded batch against an actual private NEVM registration")
+    parser.add_argument("--worker-deployment", nargs=2, type=Path, metavar=("PINS", "GUEST"), help="bind a registered job to the operator-verified private verifier release and app.bin")
     parser.add_argument("--pig-out", type=Path, help="qualify a separate settlement-bound priced genesis and export its offline native PIG")
     parser.add_argument("--descriptor-dir", type=Path, help="write the locally computed Pali profiles here")
     args = parser.parse_args()
+    if args.worker_deployment and not args.registration:
+        parser.error("--worker-deployment requires --registration")
     if args.registration and (not args.pig_out or not args.priced_value_fixture):
         parser.error("--registration requires --pig-out and the funded priced fixture")
     if args.pig_out and (args.preflight_only or args.pig_out.exists()):
@@ -280,7 +292,8 @@ def main():
     if args.pig_out:
         source, digest = ((args.priced_value_fixture, PRICED_VALUE_SHA256) if args.priced_value_fixture else (args.priced_fixture, PRICED_SHA256))
         profile = qualify_pair(binary, source.resolve(), digest, 5001, priced=True, pig_out=args.pig_out.resolve(),
-                               registration=[p.resolve() for p in args.registration] if args.registration else None)
+                               registration=[p.resolve() for p in args.registration] if args.registration else None,
+                               worker=[p.resolve() for p in args.worker_deployment] if args.worker_deployment else None)
         if args.registration is None:
             profiles["direct"] = profile
     if args.descriptor_dir:

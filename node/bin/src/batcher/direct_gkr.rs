@@ -64,7 +64,7 @@ fn file_digest(path: &Path) -> anyhow::Result<B256> {
 }
 
 /// Workers see the manifest and witness together. A retry may reuse only the same job.
-pub(super) fn export_job(
+pub fn export_job(
     config: &crate::config::DirectGkrWorkerConfig,
     core_genesis: B256,
     diamond: Address,

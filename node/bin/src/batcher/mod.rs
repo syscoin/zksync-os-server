@@ -26,7 +26,7 @@ use zksync_os_types::PubdataMode;
 pub mod batch_builder;
 mod batch_deadline_policy;
 mod direct_gkr;
-pub use direct_gkr::write_worker_input;
+pub use direct_gkr::{export_job, write_worker_input};
 mod direct_poda;
 mod seal_criteria;
 pub mod util;

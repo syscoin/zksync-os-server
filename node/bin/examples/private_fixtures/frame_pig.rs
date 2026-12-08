@@ -1,4 +1,7 @@
-use super::{State, Storage, registered_frames::Registered};
+use super::{
+    State, Storage,
+    registered_frames::{Registered, VerifiedWorker},
+};
 use alloy::eips::Encodable2718;
 use alloy::primitives::{B256, Bytes, address, ruint::aliases::B160};
 use anyhow::{Context, Result, ensure};
@@ -141,7 +144,13 @@ impl Capture {
             .push((block.record, block.tree, block.output.header.hash()));
         Ok(block.output)
     }
-    pub(super) fn export(self, storage: &Storage, genesis: B256, dest: &Path) -> Result<()> {
+    pub(super) fn export(
+        self,
+        storage: &Storage,
+        genesis: B256,
+        dest: &Path,
+        worker: Option<VerifiedWorker>,
+    ) -> Result<()> {
         ensure!(
             dest.is_absolute() && !dest.try_exists()?,
             "specify a new absolute output directory"
@@ -225,6 +234,20 @@ impl Capture {
         for chunk in publication.chunks() {
             let identifier = alloy::hex::encode(blake2::Blake2s256::digest(chunk));
             fs::write(poda.join(format!("{identifier}.bin")), chunk)?;
+        }
+        if let Some(mut worker) = worker {
+            let jobs = staging.path().join("jobs");
+            fs::create_dir(&jobs)?;
+            worker.config.job_directory = jobs.canonicalize()?;
+            zksync_os_server::batcher::export_job(
+                &worker.config,
+                worker.core_genesis,
+                worker.diamond,
+                &previous,
+                &batch,
+                public_input,
+                &run.prover_input,
+            )?;
         }
         let data = staging.path().join("statement.json");
         serde_json::to_writer_pretty(File::create_new(&data)?, &statement)?;

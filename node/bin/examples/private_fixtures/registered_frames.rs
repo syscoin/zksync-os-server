@@ -1,5 +1,5 @@
 use alloy::eips::BlockId;
-use alloy::primitives::{Address, B256, U256, b256};
+use alloy::primitives::{Address, B256, U256, b256, keccak256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::sol_types::SolEvent;
 use anyhow::{Context, Result, ensure};
@@ -8,11 +8,23 @@ use serde::Deserialize;
 use std::{fs, path::Path};
 use zksync_os_contract_interface::{IL1GenesisUpgrade::GenesisUpgrade, ZkChain};
 use zksync_os_genesis::{FileGenesisInputSource, GenesisState, build_genesis};
+use zksync_os_server::config::DirectGkrWorkerConfig;
 use zksync_os_types::{
     L1UpgradeEnvelope, ProtocolSemanticVersion, SystemTxEnvelope, ZkTransaction,
 };
 
-alloy::sol! { #[sol(rpc)] interface Diamond { function getChainId() external view returns (uint256); function getL2SystemContractsUpgradeTxHash() external view returns (bytes32); } }
+alloy::sol! {
+    #[sol(rpc)]
+    interface Diamond {
+        function getChainId() external view returns (uint256);
+        function getL2SystemContractsUpgradeTxHash() external view returns (bytes32);
+        function getVerifier() external view returns (address);
+    }
+    #[sol(rpc)]
+    interface Adapter {
+        function verificationKeyHash() external view returns (bytes32);
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,7 +37,22 @@ struct Pointer {
     registration_transaction: B256,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerPins {
+    core_genesis: B256,
+    guest_sha256: B256,
+    adapter: Address,
+    adapter_code_hash: B256,
+    verification_key_hash: B256,
+}
+pub(super) struct VerifiedWorker {
+    pub(super) core_genesis: B256,
+    pub(super) diamond: Address,
+    pub(super) config: DirectGkrWorkerConfig,
+}
 pub(super) struct Registered {
+    pointer: Pointer,
     pub(super) genesis: GenesisState,
     pub(super) timestamp: u64,
     pub(super) transactions: Vec<ZkTransaction>,
@@ -148,6 +175,7 @@ pub(super) async fn load(genesis_file: &Path, pointer: &Path) -> Result<Register
     );
     let evidence = serde_json::json!({"nevm_genesis":p.nevm_genesis, "diamond":p.diamond, "registration_block_number":p.registration_block_number, "registration_block_hash":header.hash, "registration_transaction":p.registration_transaction, "registered_batch0_hash":previous_batch_hash, "upgrade_transaction":upgrade_hash});
     Ok(Registered {
+        pointer: p,
         genesis,
         timestamp: header
             .timestamp
@@ -158,4 +186,68 @@ pub(super) async fn load(genesis_file: &Path, pointer: &Path) -> Result<Register
         previous_batch_hash,
         evidence,
     })
+}
+
+impl Registered {
+    pub(super) async fn verify_worker(
+        &self,
+        pins_path: &Path,
+        image: &Path,
+    ) -> Result<VerifiedWorker> {
+        let pins: WorkerPins = serde_json::from_slice(&fs::read(pins_path)?)?;
+        ensure!(
+            pins.core_genesis
+                == b256!("28a2c2d251f46fac05ade79085cbcb2ae4ec67ea24f1f1c7b40a348c00521194"),
+            "unexpected private Core genesis"
+        );
+        ensure!(
+            self.pointer.nevm_genesis
+                == b256!("c72aa9132cd9a3790b22c29d0427d8815b952b79b0bc6cc5b1b63907907a354e"),
+            "unexpected private NEVM genesis"
+        );
+        ensure!(
+            pins.guest_sha256
+                == b256!("cbae84f5e989a000f9c8bd0242a1aae0c3b490f0b3e0fe7d9e1a5ef29fb18a52")
+                && pins.guest_sha256 == B256::from_slice(&sha2::Sha256::digest(fs::read(image)?)),
+            "guest image differs from the private release"
+        );
+        let p = &self.pointer;
+        let rpc = ProviderBuilder::new()
+            .connect_http(format!("http://127.0.0.1:{}", p.rpc_port).parse()?);
+        let at = BlockId::hash_canonical(p.registration_block_hash);
+        ensure!(
+            Diamond::new(p.diamond, &rpc)
+                .getVerifier()
+                .block(at)
+                .call()
+                .await?
+                == pins.adapter,
+            "diamond verifier differs from release"
+        );
+        let code = rpc.get_code_at(pins.adapter).block_id(at).await?;
+        ensure!(
+            !code.is_empty() && keccak256(code) == pins.adapter_code_hash,
+            "adapter runtime differs from release"
+        );
+        ensure!(
+            Adapter::new(pins.adapter, &rpc)
+                .verificationKeyHash()
+                .block(at)
+                .call()
+                .await?
+                == pins.verification_key_hash,
+            "adapter verifier identity differs from release"
+        );
+        Ok(VerifiedWorker {
+            core_genesis: pins.core_genesis,
+            diamond: p.diamond,
+            config: DirectGkrWorkerConfig {
+                job_directory: Default::default(),
+                guest_sha256: pins.guest_sha256,
+                adapter: pins.adapter,
+                adapter_code_hash: pins.adapter_code_hash,
+                verification_key_hash: pins.verification_key_hash,
+            },
+        })
+    }
 }

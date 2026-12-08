@@ -440,6 +440,24 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let worker = if let Some(flag) = args.next() {
+        ensure!(
+            flag == "--worker-deployment" && export_dir.is_some(),
+            "worker qualification requires private batch export"
+        );
+        let registered = registration
+            .as_ref()
+            .context("worker export requires a genuine edge registration")?;
+        let pins = args.next().context("specify the deployment pins")?;
+        let image = args.next().context("specify the checked guest app.bin")?;
+        Some(
+            registered
+                .verify_worker(Path::new(&pins), Path::new(&image))
+                .await?,
+        )
+    } else {
+        None
+    };
     ensure!(args.next().is_none(), "unexpected fixture arguments");
     if export_dir.is_some() {
         ensure!(
@@ -607,7 +625,7 @@ async fn main() -> Result<()> {
         );
     }
     if let (Some(capture), Some(dir)) = (capture, export_dir) {
-        return capture.export(&storage, hash, &dir);
+        return capture.export(&storage, hash, &dir, worker);
     }
     let pool = l2::in_memory(
         ZkProviderFactory::new(storage.clone(), repo, 31337),
