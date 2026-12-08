@@ -207,7 +207,10 @@ fn check_output(
 }
 
 impl Verifier {
-    async fn certified(&self, batch: &PersistedBatch) -> anyhow::Result<ProtocolSemanticVersion> {
+    async fn certified(
+        &self,
+        batch: &PersistedBatch,
+    ) -> anyhow::Result<(ProtocolSemanticVersion, u64, B256)> {
         let head = self.diamond.provider().required_finalized_header().await;
         let height = batch
             .execute_sl_block_number
@@ -228,11 +231,12 @@ impl Verifier {
             before < batch.number() && batch.number() <= after,
             "batch not executed at certified anchor"
         );
-        Ok(ProtocolSemanticVersion::try_from(
+        let version = ProtocolSemanticVersion::try_from(
             self.diamond
                 .get_raw_protocol_version(BlockId::hash_canonical(hash))
                 .await?,
-        )?)
+        )?;
+        Ok((version, height, hash))
     }
 
     fn publish(&self, batch: u64, block: u64) {
@@ -248,8 +252,11 @@ impl Verifier {
             return Ok(None);
         };
         ensure!(
-            saved.genesis == genesis,
-            "local replay checkpoint belongs to a different genesis"
+            saved.genesis == genesis
+                && saved.chain_id == self.local.chain_id
+                && saved.sl_chain_id == self.local.sl_chain_id
+                && saved.diamond == *self.diamond.address(),
+            "local replay checkpoint belongs to a different deployment"
         );
         let batch = self
             .batches
@@ -258,7 +265,9 @@ impl Verifier {
         ensure!(
             batch.number() == saved.batch
                 && batch.last_block_number() == saved.block
-                && batch.hash() == saved.stored,
+                && batch.hash() == saved.stored
+                && batch.execute_sl_block_number == Some(saved.execute_sl_block_number)
+                && batch.execute_sl_block_hash == Some(saved.execute_sl_block_hash),
             "checkpoint differs from batch index"
         );
         self.certified(&batch).await?;
@@ -298,7 +307,8 @@ impl Verifier {
             return Ok(None);
         }
         ensure!(batch.number() == next, "incorrect certified batch number");
-        let protocol = self.certified(&batch).await?;
+        let (protocol, execute_sl_block_number, execute_sl_block_hash) =
+            self.certified(&batch).await?;
         let local = self.local.clone();
         let previous = previous.clone();
         let candidate = batch.clone();
@@ -328,6 +338,11 @@ impl Verifier {
         })
         .await??;
         let saved = LocalReplayCheckpoint {
+            chain_id: self.local.chain_id,
+            sl_chain_id: self.local.sl_chain_id,
+            diamond: *self.diamond.address(),
+            execute_sl_block_number,
+            execute_sl_block_hash,
             genesis,
             batch: next,
             block: batch.last_block_number(),
@@ -478,6 +493,11 @@ mod tests {
             for (batch, block) in [(1, 10), (2, 20)] {
                 batches
                     .save_local_replay(&LocalReplayCheckpoint {
+                        chain_id: 5757,
+                        sl_chain_id: 57,
+                        diamond: alloy::primitives::Address::repeat_byte(3),
+                        execute_sl_block_number: 50,
+                        execute_sl_block_hash: B256::repeat_byte(4),
                         genesis: B256::repeat_byte(1),
                         batch,
                         block,
