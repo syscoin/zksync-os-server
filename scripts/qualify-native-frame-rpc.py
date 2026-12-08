@@ -93,6 +93,15 @@ def check_genesis(url, fixture):
     print(f"PASS private genesis, bytecode, marker, nonce and guardian eth_call at {genesis['hash']}", flush=True)
 
 
+def zk_singleton_root(leaf):
+    # zkOS commits transaction IDs and receipt hashes in a depth-32 BLAKE2s binary tree.
+    empty = bytes(32)
+    for _ in range(32):
+        leaf = hashlib.blake2s(leaf + empty).digest()
+        empty = hashlib.blake2s(empty + empty).digest()
+    return "0x" + leaf.hex()
+
+
 def check_included(url, sender, expected, paid_gas):
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
@@ -115,8 +124,10 @@ def check_included(url, sender, expected, paid_gas):
     check(receipt["status"], "0x1" if all(fr["status"] == "0x1" for fr in expected["frameReceipts"]) else "0x0",
           "summary status")
     header = rpc(url, "eth_getBlockByHash", receipt["blockHash"], True)
-    for key in ("receiptsRoot", "transactionsRoot"):
-        check(header[key], expected[key], key)
+    receipt_leaf = hashlib.blake2s(bytes.fromhex(expected["receipt"][2:])).digest()
+    check(header["receiptsRoot"], zk_singleton_root(receipt_leaf), "zkOS commitment to the EELS receipt")
+    check(header["transactionsRoot"], zk_singleton_root(bytes.fromhex(expected["id"][2:])),
+          "zkOS commitment to the EELS transaction ID")
     check(header["gasUsed"], expected["headerGasUsed"], "two-dimensional header gas")
     check([tx["hash"] for tx in header["transactions"]], [expected["id"]], "block transaction hashes")
     check(rpc(url, "eth_getTransactionByHash", expected["id"])["hash"], expected["id"], "historical lookup")
