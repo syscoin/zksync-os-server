@@ -498,8 +498,12 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         let batch_verification_policy_config: BatchVerificationPolicyConfig =
             config.batch_verification_config.clone().into();
         let (network_service, bound_network_ports) = if node_role.is_main() {
-            let (_, accepted_verifier_signers) =
+            let (threshold, accepted_verifier_signers) =
                 effective_verification_policy(&batch_verification_policy_config, &l1_state);
+            if batch_verification_policy_config.server_enabled {
+                validate_batch_verification_quorum(threshold, &accepted_verifier_signers)
+                    .expect("invalid effective batch verification policy");
+            }
             NetworkService::new(
                 config.network_config.clone().into(),
                 runtime.clone(),
@@ -1255,9 +1259,8 @@ async fn run_main_node_pipeline(
         config.prover_api_config.max_assigned_batch_range,
     );
 
-    let prover_api_port = if config.prover_api_config.enabled {
-        let prover_listener = prebound_prover_api_listener
-            .expect("prover API is enabled but prover API listener was not prebound");
+    // Direct v33 proves against the finalized GKR receipt and has no HTTP job queue.
+    let prover_api_port = if let Some(prover_listener) = prebound_prover_api_listener {
         let port = prover_listener
             .local_addr()
             .expect("prover server local_addr")
@@ -1469,22 +1472,22 @@ async fn run_en_pipeline(
         .pipe(TreeManager {
             tree: tree.clone(),
             runtime: runtime.clone(),
-        })
-        .pipe_if(
-            config.batch_verification_config.client_enabled,
-            BatchVerificationResponder::new(
-                chain_id,
-                node_state_on_startup.l1_state.diamond_proxy_address(),
-                config.batch_verification_config.signing_key.clone(),
-                finality.clone(),
-                node_state_on_startup.l1_state.clone(),
-                state.clone(),
-                tree.clone(),
-                verify_batch_rx,
-                outgoing_verify_results,
-            ),
-            NoOpSink::new(),
-        );
+        });
+    let pipeline = if config.batch_verification_config.client_enabled {
+        pipeline.pipe(BatchVerificationResponder::new(
+            chain_id,
+            node_state_on_startup.l1_state.diamond_proxy_address(),
+            config.batch_verification_config.signing_key.clone(),
+            finality.clone(),
+            node_state_on_startup.l1_state.clone(),
+            state.clone(),
+            tree.clone(),
+            verify_batch_rx,
+            outgoing_verify_results,
+        ))
+    } else {
+        pipeline.pipe(NoOpSink::new())
+    };
 
     let components = pipeline.components();
     pipeline.spawn();
@@ -1553,6 +1556,18 @@ fn init_and_report_internal_config_manager(
 /// taking the max(server.threshold, l1.threshold).
 ///
 /// In practice, it means that the server operator expectation and the L1 state are mismatched.
+fn validate_batch_verification_quorum(threshold: u64, signers: &[Address]) -> anyhow::Result<()> {
+    let unique = signers
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    anyhow::ensure!(
+        threshold > 0 && threshold <= unique.len() as u64 && !unique.contains(&Address::ZERO),
+        "batch verification requires enough distinct nonzero signer addresses for the threshold"
+    );
+    Ok(())
+}
+
 fn check_batch_verification_mismatch(
     server_config: &config::BatchVerificationConfig,
     l1_config: &BatchVerificationSL,
@@ -1892,6 +1907,14 @@ mod tests {
     use zksync_os_contract_interface::l1_discovery::{
         BatchVerificationSL, BatchVerificationSLConfig,
     };
+
+    #[test]
+    fn enabled_verification_threshold_must_be_reachable() {
+        let signer = address!("0000000000000000000000000000000000000001");
+        assert!(super::validate_batch_verification_quorum(1, &[]).is_err());
+        assert!(super::validate_batch_verification_quorum(2, &[signer, signer]).is_err());
+        assert!(super::validate_batch_verification_quorum(1, &[signer]).is_ok());
+    }
 
     #[test]
     fn test_batch_verification_is_disabled_on_server() {
