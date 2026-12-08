@@ -338,7 +338,7 @@ impl Verifier {
         Ok(Some(batch))
     }
 
-    pub async fn run(self, mut previous: StoredBatchInfo) {
+    pub async fn start(self, runtime: &reth_tasks::Runtime, mut previous: StoredBatchInfo) {
         let genesis = previous.hash();
         let mut block = 0;
         match self.restore(genesis).await {
@@ -351,7 +351,16 @@ impl Verifier {
                 tracing::warn!(%error, "revalidating external node finality from genesis")
             }
         }
+        // SYSCOIN: Restore the last checked prefix before RPC can expose a transient
+        // genesis tag on a normal restart. Missing history can catch up in the background.
         self.publish(previous.batch_number, block);
+        runtime.spawn_critical_task(
+            "external node local finalized replay",
+            self.run(previous, block, genesis),
+        );
+    }
+
+    async fn run(self, mut previous: StoredBatchInfo, mut block: u64, genesis: B256) {
         loop {
             match self.advance(&previous, block, genesis).await {
                 Ok(Some(batch)) => {
