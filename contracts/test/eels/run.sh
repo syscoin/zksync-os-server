@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# != 2 ]]; then
-  echo "Usage: EELS_PYTHON=/path/to/eels/.venv/bin/python SOLC=/path/to/solc $0 WALLET_FIXTURE_JSON SHRINCS_WASM" >&2
+if [[ $# != 2 && $# != 3 ]]; then
+  echo "Usage: EELS_PYTHON=/path/to/eels/.venv/bin/python SOLC=/path/to/solc $0 WALLET_FIXTURE_JSON SHRINCS_WASM [NODE_FIXTURE_OUTPUT]" >&2
   exit 2
 fi
 dir=$(cd "$(dirname "$0")" && pwd)
@@ -20,4 +20,8 @@ for _ in {1..100}; do
   sleep 0.1
 done
 [[ -S "$ipc" ]] || { cat "$scratch/anvil.log" >&2; exit 1; }
-"${EELS_PYTHON:?Set EELS_PYTHON to the pinned Bogota virtual environment}" "$dir/run.py" "$1" "$2" "$ipc" "${SOLC:-solc}"
+args=("$1" "$2" "$ipc" "${SOLC:-solc}")
+if [[ $# == 3 ]]; then
+  args+=(--export-node-fixture "$3")
+fi
+"${EELS_PYTHON:?Set EELS_PYTHON to the pinned Bogota virtual environment}" "$dir/run.py" "${args[@]}"

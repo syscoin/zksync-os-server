@@ -80,7 +80,12 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == '--emit-template':
         print('0x' + account_artifacts(sys.argv[2])[3].hex())
         return
-    fixture_path, wasm_path, rpc_ipc, solc = sys.argv[1:]
+    args = sys.argv[1:]
+    fixture_output = None
+    if len(args) == 6 and args[4] == "--export-node-fixture":
+        fixture_output = Path(args[5])
+        args = args[:4]
+    fixture_path, wasm_path, rpc_ipc, solc = args
     fixture = json.loads(Path(fixture_path).read_text())
     root = Path(__file__).resolve().parents[2]
     factory, impl_addr, impl_code, template = account_artifacts(solc)
@@ -108,6 +113,15 @@ def main():
     accounts[sender] = Account(Uint(0), U256(10**18), EMPTY_CODE_HASH)
     guardian_slot = keccak256(guardian.rjust(32, b"\x00") + bytes(32))
     state = PreState(accounts, {keccak256(code): code for code in codes.values()}, {(module, guardian_slot): U256(1)})
+    def as_hex(value):
+        return "0x" + value.hex()
+
+    alloc = {}
+    for addr, account in accounts.items():
+        storage = {as_hex(key): hex(value) for (owner, key), value in state.storage.items() if owner == addr}
+        alloc[as_hex(addr)] = {"balance": hex(account.balance), "nonce": hex(account.nonce),
+                               "code": as_hex(state.get_code(account.code_hash)), "storage": storage}
+    expected = []
     env = BlockEnvironment(
         chain_id=U64(31337), state=BlockState(pre_state=state), block_gas_limit=Uint(60_000_000),
         block_hashes=[], coinbase=address("ab" * 20), number=Uint(1), base_fee_per_gas=Uint(1),
@@ -154,9 +168,32 @@ def main():
         assert get_code(view, current.code_hash) == expected_code
         used = int(output.cumulative_gas_used) - before
         assert balance - int(current.balance) == 2 * used
+        if fixture_output is not None:
+            # The node fixture seals one transaction per block. All other receipt fields
+            # come directly from the committed EELS receipt.
+            single = b"\x06" + rlp.encode((Uint(used), receipt.payer, frames))
+            def root_of_only_entry(value):
+                # Compact leaf path for the trie key RLP(0), with value encoded as a byte string.
+                return as_hex(keccak256(rlp.encode((b"\x20\x80", value))))
+            expected.append({
+                "raw": entry["raw"], "id": as_hex(get_transaction_hash(raw)),
+                "receiptsRoot": root_of_only_entry(single), "transactionsRoot": root_of_only_entry(raw),
+                "receipt": as_hex(single), "payer": as_hex(receipt.payer),
+                "frameReceipts": [{"status": hex(fr.status), "execution": hex(fr.gas_used.execution),
+                                  "state": hex(fr.gas_used.state)} for fr in frames],
+                "nonce": hex(current.nonce), "balance": hex(current.balance),
+                "storage": {hex(slot_id): hex(slot(slot_id)) for slot_id in (0, 1, 3, 4)},
+                "accountCode": as_hex(expected_code),
+            })
         balance = int(current.balance)
         print(json.dumps({"tx": entry["txID"], "paidGas": used, "nonce": int(current.nonce),
                           "rotation": i + 1, "receipt": "0x" + encoded.hex()}))
+
+    if fixture_output is not None:
+        fixture_output.write_text(json.dumps({
+            "chainId": 31337, "sender": as_hex(sender), "alloc": alloc,
+            "transactions": expected,
+        }, indent=2) + "\n")
 
 
 if __name__ == "__main__":
