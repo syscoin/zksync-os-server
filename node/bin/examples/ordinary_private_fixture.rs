@@ -1,3 +1,10 @@
+#[path = "private_fixtures/frame_pig.rs"]
+mod frame_pig;
+#[path = "private_fixtures/registered_frames.rs"]
+mod registered_frames;
+#[path = "private_fixtures/registration_genesis.rs"]
+mod registration_genesis;
+
 use alloy::{
     consensus::{Block, BlockBody, Sealed},
     primitives::{Address, B256, U256},
@@ -150,8 +157,13 @@ fn genesis(sender: Address, contract: Address) -> State {
     state
 }
 /// Compiled by account PR 423 and executed against the pinned Bogota implementation.
-fn canonical_genesis(path: &Path, reference_fees: bool) -> Result<State> {
-    use alloy::primitives::{Bytes, b256, keccak256, ruint::aliases::B160};
+fn canonical_genesis(
+    path: &Path,
+    reference_fees: bool,
+    direct: bool,
+) -> Result<(State, Vec<frame_pig::ExpectedSpend>)> {
+    use alloy::primitives::{Bytes, b256, ruint::aliases::B160};
+    use sha2::{Digest, Sha256};
     use zk_ee_0_5_6::common_structs::derive_flat_storage_key;
     use zk_os_api_0_5_6::frame_profile::{CANONICAL_MARKER, marker_key};
 
@@ -160,6 +172,7 @@ fn canonical_genesis(path: &Path, reference_fees: bool) -> Result<State> {
         #[serde(rename = "chainId")]
         chain_id: u64,
         alloc: BTreeMap<Address, Account>,
+        transactions: Vec<frame_pig::ExpectedSpend>,
     }
     #[derive(serde::Deserialize)]
     struct Account {
@@ -170,13 +183,16 @@ fn canonical_genesis(path: &Path, reference_fees: bool) -> Result<State> {
         storage: BTreeMap<B256, U256>,
     }
     let bytes = std::fs::read(path)?;
-    let digest = keccak256(&bytes);
+    let digest = B256::from_slice(&Sha256::digest(&bytes));
+    let reference = matches!(digest,
+        value if value == b256!("98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef")
+              || value == b256!("b2cc63b0b21cf636bdc6aa4b42684a31372caa57f1385316d5f17d4ab5ec4fe8"));
+    let priced = matches!(digest,
+        value if value == b256!("087d97da2daa6ae6d94373ca1d2c2b56cf41acbc4c16ceccb86e6f0f53e5d903")
+              || value == b256!("e548260418c564f6756b88465d1dd4f8b25501ba40caf78332506c1b791477f7"));
     ensure!(
-        digest == b256!("3a9c954d0d9bf3939b7ad54fafcd26e62cdb957438c87741b52623dfe006ca09")
-            || (!reference_fees
-                && digest
-                    == b256!("9664d5a3a95c86ef95b408d79681843ddedfe8414c9a4ac73e7cb7a17106a1b5")),
-        "unrecognized compiled frame fixture"
+        (reference && !direct) || (priced && !reference_fees),
+        "unrecognized frame fixture for the fee profile"
     );
     let fixture: Fixture = serde_json::from_slice(&bytes)?;
     ensure!(fixture.chain_id == 31337, "unexpected chain id");
@@ -212,7 +228,7 @@ fn canonical_genesis(path: &Path, reference_fees: bool) -> Result<State> {
         B256::from(marker_key().as_u8_array()),
         B256::from(CANONICAL_MARKER),
     );
-    Ok(state)
+    Ok((state, fixture.transactions))
 }
 
 async fn apply(
@@ -221,6 +237,8 @@ async fn apply(
     txs: Vec<ZkTransaction>,
     ctx: BlockContext,
     existing: Option<Sealed<ReplayRecord>>,
+    pig: Option<&mut frame_pig::Capture>,
+    new_preimages: &[(B256, Vec<u8>)],
 ) -> Result<
     Option<(
         State,
@@ -229,6 +247,22 @@ async fn apply(
     )>,
 > {
     let (reporter, _) = ComponentStateReporter::new("private_local_fixture");
+    let expect_sl_chain_id_tx_after_upgrade = txs.windows(2).any(|pair| {
+        matches!(pair[0].envelope(), zksync_os_types::ZkEnvelope::Upgrade(_))
+            && matches!(
+                pair[1].as_system_tx_type(),
+                Some(zksync_os_types::SystemTxType::SetSLChainId(_, _))
+            )
+    });
+    let parent_timestamp = storage
+        .replay
+        .get_context(
+            ctx.block_number
+                .checked_sub(1)
+                .context("missing parent height")?,
+        )
+        .context("missing parent context")?
+        .timestamp;
     let cmd = PreparedBlockCommand {
         block_context: ctx,
         seal_policy: SealPolicy::UntilExhausted {
@@ -245,9 +279,12 @@ async fn apply(
         metrics_label: "private_fixture",
         protocol_version: ProtocolSemanticVersion::new(0, 33, 2),
         expected_block_output_hash: existing.as_ref().map(|r| r.block_output_hash),
-        previous_block_timestamp: ctx.timestamp.saturating_sub(1),
-        force_preimages: vec![],
-        expect_sl_chain_id_tx_after_upgrade: false,
+        previous_block_timestamp: parent_timestamp,
+        force_preimages: existing
+            .as_ref()
+            .map(|r| r.force_preimages.clone())
+            .unwrap_or_else(|| new_preimages.to_vec()),
+        expect_sl_chain_id_tx_after_upgrade,
         starting_cursors: BlockStartCursors::default(),
         interop_roots_per_block: 0,
         strict_subpool_cleanup: false,
@@ -263,7 +300,10 @@ async fn apply(
         );
         return Ok(None);
     }
-    let (block, _) = block.into_parts();
+    let block = match pig {
+        Some(capture) => capture.apply(block, &record)?,
+        None => block.into_parts().0,
+    };
     let hash = block.header.hash();
     let mut next = prev.clone();
     for w in &block.storage_writes {
@@ -304,6 +344,18 @@ const MAX_FIXTURE_BLOCKS: u64 = 256;
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let dir = args.next().context("specify private fixture datadir")?;
+    if dir == "--prepare-release-genesis" {
+        let base = args.next().context("specify the fork's v33.2 genesis")?;
+        let overlay = args.next().context("specify the pinned priced frames")?;
+        let output = args.next().context("specify the destination")?;
+        ensure!(args.next().is_none(), "unexpected arguments");
+        return registration_genesis::prepare(
+            Path::new(&base),
+            Path::new(&overlay),
+            Path::new(&output),
+        )
+        .await;
+    }
     let listen: std::net::SocketAddr = args.next().context("specify loopback address")?.parse()?;
     ensure!(listen.ip().is_loopback(), "loopback required");
     let max_blocks = std::env::var("ORDINARY_PRIVATE_FIXTURE_MAX_BLOCKS")
@@ -328,13 +380,27 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(root)?;
     let arg = args.next();
     let reference_fees = arg.as_deref() == Some("--frame-fixture");
-    let general_frames = reference_fees || arg.as_deref() == Some("--frame-fixture-priced");
+    let settlement_fixture = arg.as_deref() == Some("--frame-fixture-direct");
+    let registered_fixture = arg.as_deref() == Some("--frame-fixture-registered");
+    let general_frames = reference_fees
+        || registered_fixture
+        || settlement_fixture
+        || arg.as_deref() == Some("--frame-fixture-priced");
     let initial_context = context(general_frames, reference_fees);
-    let state = if general_frames {
+    let mut registration = None;
+    let (mut state, spends) = if general_frames {
         let path = args
             .next()
             .context("specify the compiled node fixture JSON")?;
-        canonical_genesis(Path::new(&path), reference_fees)?
+        let (mut state, spends) = canonical_genesis(
+            Path::new(&path),
+            reference_fees,
+            settlement_fixture || registered_fixture,
+        )?;
+        if settlement_fixture {
+            frame_pig::initialize_settlement_context(&mut state)?;
+        }
+        (state, spends)
     } else {
         let raw = alloy::hex::decode(include_str!("private_fixtures/birth.hex").trim())?;
         let (claim, _) =
@@ -347,9 +413,58 @@ async fn main() -> Result<()> {
             sender != Address::ZERO && sender != Address::from(claim.recipient),
             "invalid fixture funding address"
         );
-        genesis(sender, Address::from(claim.recipient))
+        (genesis(sender, Address::from(claim.recipient)), vec![])
+    };
+    if registered_fixture {
+        let genesis_path = args
+            .next()
+            .context("specify the verified registration genesis")?;
+        let pointer = args
+            .next()
+            .context("specify the real NEVM registration pointer")?;
+        let actual = registered_frames::load(Path::new(&genesis_path), Path::new(&pointer)).await?;
+        state = State {
+            values: actual.genesis.storage_logs.iter().copied().collect(),
+            preimages: actual.genesis.preimages.iter().cloned().collect(),
+        };
+        registration = Some(actual);
+    }
+    let export_dir = if (settlement_fixture || registered_fixture)
+        && let Some(flag) = args.next()
+    {
+        ensure!(flag == "--export-pig", "unexpected fixture argument");
+        Some(std::path::PathBuf::from(
+            args.next()
+                .context("specify the new PIG export directory")?,
+        ))
+    } else {
+        None
+    };
+    let worker = if let Some(flag) = args.next() {
+        ensure!(
+            flag == "--worker-deployment" && export_dir.is_some(),
+            "worker qualification requires private batch export"
+        );
+        let registered = registration
+            .as_ref()
+            .context("worker export requires a genuine edge registration")?;
+        let pins = args.next().context("specify the deployment pins")?;
+        let image = args.next().context("specify the checked guest app.bin")?;
+        Some(
+            registered
+                .verify_worker(Path::new(&pins), Path::new(&image))
+                .await?,
+        )
+    } else {
+        None
     };
     ensure!(args.next().is_none(), "unexpected fixture arguments");
+    if export_dir.is_some() {
+        ensure!(
+            root.join("wal").is_dir() && root.join("genesis-tree").is_dir(),
+            "offline export requires an existing qualified node datadir"
+        );
+    }
     let entries: Vec<_> = state
         .values
         .iter()
@@ -369,12 +484,29 @@ async fn main() -> Result<()> {
         "operator genesis does not match datadir"
     );
     let mut header = zksync_os_genesis::genesis_header().into_inner();
-    header.state_root = expected;
-    header.gas_limit = initial_context.gas_limit;
-    header.timestamp = initial_context.timestamp;
-    header.base_fee_per_gas = Some(initial_context.eip1559_basefee.to());
+    if !registered_fixture {
+        header.state_root = expected;
+        header.gas_limit = initial_context.gas_limit;
+        header.timestamp = initial_context.timestamp;
+        header.base_fee_per_gas = Some(initial_context.eip1559_basefee.to());
+    }
     let header = Sealed::new(header);
     let hash = header.hash();
+    if let Some(registration) = &registration {
+        let (root, leaves) = tree
+            .root_info(0)?
+            .context("missing registered genesis tree")?;
+        let previous = zksync_os_server::batcher::util::load_genesis_stored_batch_info(
+            &registration.genesis,
+            root,
+            leaves,
+        )
+        .await?;
+        ensure!(
+            previous.hash() == registration.previous_batch_hash,
+            "loaded batch zero differs from the canonical registration"
+        );
+    }
     let repo = RepositoryInMemory::new(Sealed::new_unchecked(
         Block {
             header: header.into_inner(),
@@ -383,16 +515,20 @@ async fn main() -> Result<()> {
         hash,
     ));
     let replay = BlockReplayStorage::new_without_genesis(&root.join("wal"), 31337);
+    let genesis_context = registration
+        .as_ref()
+        .map(|r| r.genesis.context)
+        .unwrap_or(initial_context);
     if let Some(saved) = replay.get_context(0) {
         ensure!(
-            saved.native_price == initial_context.native_price
-                && saved.pubdata_price == initial_context.pubdata_price
-                && saved.coinbase == initial_context.coinbase,
+            saved.native_price == genesis_context.native_price
+                && saved.pubdata_price == genesis_context.pubdata_price
+                && saved.coinbase == genesis_context.coinbase,
             "fixture fee context differs from stored genesis"
         );
     } else {
         let r = ReplayRecord {
-            block_context: initial_context,
+            block_context: genesis_context,
             transactions: vec![],
             previous_block_timestamp: 0,
             node_version: "0.1.0".parse()?,
@@ -427,6 +563,17 @@ async fn main() -> Result<()> {
         replay.latest_record() <= max_blocks,
         "fixture history limit exceeded"
     );
+    let spend_count = spends.len() as u64 + u64::from(registered_fixture);
+    let mut capture = export_dir
+        .as_ref()
+        .map(|_| frame_pig::Capture::new(&entries, expected, spends, registration.as_ref()))
+        .transpose()?;
+    if capture.is_some() {
+        ensure!(
+            replay.latest_record() == spend_count,
+            "expected the complete sealed priced history"
+        );
+    }
     let mut state = state;
     for height in 1..=replay.latest_record() {
         let r = replay
@@ -441,10 +588,44 @@ async fn main() -> Result<()> {
             r.transactions.clone(),
             r.block_context,
             Some(Sealed::new_unchecked(r, h)),
+            capture.as_mut(),
+            &[],
         )
         .await?
         .context("missing canonical block on replay")?
         .0;
+    }
+    if let Some(registration) = &registration {
+        if replay.latest_record() == 0 {
+            let mut first = initial_context;
+            first.block_number = 1;
+            first.timestamp = registration.timestamp;
+            first.block_hashes = first.block_hashes.push(hash);
+            state = apply(
+                &storage,
+                &state,
+                registration.transactions.clone(),
+                first,
+                None,
+                None,
+                &registration.preimages,
+            )
+            .await?
+            .context("registered upgrade rejected")?
+            .0;
+        }
+        let first = replay
+            .get_replay_record_by_key(1, None)
+            .context("registered first block missing")?;
+        ensure!(
+            first.transactions == registration.transactions
+                && first.force_preimages == registration.preimages
+                && first.block_context.timestamp == registration.timestamp,
+            "first sealed block differs from registration"
+        );
+    }
+    if let (Some(capture), Some(dir)) = (capture, export_dir) {
+        return capture.export(&storage, hash, &dir, worker);
     }
     let pool = l2::in_memory(
         ZkProviderFactory::new(storage.clone(), repo, 31337),
@@ -463,7 +644,9 @@ async fn main() -> Result<()> {
         zksync_os_rpc::ordinary_private_fixture_rpc(config, storage.clone(), pool.clone())?;
     let http = ServerBuilder::default().build(listen).await?;
     println!("PRIVATE_FIXTURE {} {expected}", http.local_addr()?);
-    if general_frames {
+    if registered_fixture {
+        println!("PRIVATE_REGISTERED_GENESIS {hash} {expected}");
+    } else if general_frames {
         println!(
             "PALI_FRAME_PROFILE {}",
             serde_json::json!({
@@ -485,12 +668,19 @@ async fn main() -> Result<()> {
         }
         let mut ctx = initial_context;
         ctx.block_number = height;
-        ctx.timestamp = height;
-        ctx.block_hashes = replay.get_context(height - 1).unwrap().block_hashes;
+        let previous = replay
+            .get_context(height - 1)
+            .context("missing previous private block")?;
+        ctx.timestamp = previous
+            .timestamp
+            .checked_add(1)
+            .context("private timestamp overflow")?;
+        ctx.block_hashes = previous.block_hashes;
         ctx.block_hashes.0.rotate_left(1);
         ctx.block_hashes.0[255] = U256::from_be_bytes(replay.canonical_hash(height - 1).unwrap().0);
         let hash = *tx.hash();
-        let Some((new_state, header, diffs)) = apply(&storage, &state, vec![tx], ctx, None).await?
+        let Some((new_state, header, diffs)) =
+            apply(&storage, &state, vec![tx], ctx, None, None, &[]).await?
         else {
             zksync_os_mempool::TransactionPool::remove_transactions(&pool, vec![hash]);
             continue;

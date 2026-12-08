@@ -291,6 +291,17 @@ impl TreeManager {
     }
 }
 
+/// Replays an accepted block into a scratch tree with the normal tree manager's proofs.
+pub fn apply_private_replay(
+    tree: &MerkleTree<RocksDBWrapper>,
+    block: AppliedBlock,
+) -> anyhow::Result<TreeBlock> {
+    let mut patched = MerkleTree::new(Patched::new(tree.db().clone()))?;
+    let output = TreeManager::update_tree(&mut patched, block)?;
+    patched.flush()?;
+    Ok(output)
+}
+
 const LATENCIES_FAST: Buckets = Buckets::exponential(0.0000001..=1.0, 2.0);
 const BLOCK_RANGE_SIZE: Buckets = Buckets::exponential(1.0..=1000.0, 2.0);
 

@@ -58,17 +58,7 @@ pub(crate) fn generate_batch_run<ReadState: ReadStateHistory>(
 
     let state_views = blocks
         .iter()
-        .map(|block| {
-            let state_version = block
-                .replay_record
-                .block_context
-                .block_number
-                .checked_sub(1)
-                .context("batch prover input requires a parent state version")?;
-            read_state
-                .state_view_at(state_version)
-                .map_err(anyhow::Error::from)
-        })
+        .map(|block| crate::parent_view(read_state, block.replay_record.block_context.block_number, &block.replay_record.force_preimages))
         .collect::<anyhow::Result<Vec<_>>>()?;
     // Serve tree queries from each block's batch update proof (zero I/O), falling back to
     // Merkle proof queries against the tree DB only for data the proof doesn't cover.

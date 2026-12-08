@@ -13,6 +13,24 @@ use zksync_os_storage_api::{ReadStateHistory, ReplayRecord};
 use zksync_os_types::{ProtocolSemanticVersion, ProvingVersion, PubdataMode};
 
 pub mod tree;
+
+fn parent_view(
+    history: &impl ReadStateHistory,
+    height: u64,
+    preimages: &[(B256, Vec<u8>)],
+) -> anyhow::Result<impl zksync_os_storage_api::ViewState> {
+    use anyhow::Context;
+    let parent = height
+        .checked_sub(1)
+        .context("batch prover input requires a parent state version")?;
+    // The sequencer supplies upgrade bytecodes before execution. A historical state
+    // backend need not already contain preimages first published in the current block.
+    let view = history.state_view_at(parent)?;
+    Ok(zksync_os_storage_api::OverriddenStateView::with_preimages(
+        view, preimages,
+    ))
+}
+
 // Each OS revision owns its storage, metadata and proof types. Compile the same replay adapter
 // against each revision so historical replay and the new guest keep their own type identity.
 mod v32 {
@@ -271,6 +289,48 @@ pub fn generate_syscoin_poda_batch_run<ReadState: ReadStateHistory>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_preimages_are_scoped_to_the_block_that_supplied_them() {
+        use zksync_os_interface::traits::{PreimageSource, ReadStorage};
+        use zksync_os_storage_api::{ReadStateHistory, StateResult, ViewState};
+
+        #[derive(Clone, Debug)]
+        struct Parent(u64);
+        impl ReadStorage for Parent {
+            fn read(&mut self, _: B256) -> Option<B256> {
+                Some(B256::left_padding_from(&self.0.to_be_bytes()))
+            }
+        }
+        impl PreimageSource for Parent {
+            fn get_preimage(&mut self, key: B256) -> Option<Vec<u8>> {
+                (key == B256::ZERO).then_some(vec![0])
+            }
+        }
+        impl ReadStateHistory for Parent {
+            fn state_view_at(&self, block: u64) -> StateResult<impl ViewState> {
+                Ok(Parent(block))
+            }
+            fn block_range_available(&self) -> std::ops::RangeInclusive<u64> {
+                0..=2
+            }
+        }
+
+        let key = B256::repeat_byte(1);
+        let mut upgrade = super::parent_view(&Parent(0), 2, &[(key, vec![7])]).unwrap();
+        assert_eq!(upgrade.get_preimage(key), Some(vec![7]));
+        assert_eq!(upgrade.get_preimage(B256::ZERO), Some(vec![0]));
+        assert_eq!(
+            upgrade.read(key),
+            Some(B256::left_padding_from(&1u64.to_be_bytes()))
+        );
+        assert_eq!(
+            super::parent_view(&Parent(0), 1, &[])
+                .unwrap()
+                .get_preimage(key),
+            None
+        );
+    }
 
     #[test]
     fn canonical_commit_data_preserves_native_batch_output() {

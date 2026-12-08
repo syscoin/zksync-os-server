@@ -11,6 +11,8 @@ from pathlib import Path
 
 FIXTURE_SHA256 = "98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef"
 PRICED_SHA256 = "087d97da2daa6ae6d94373ca1d2c2b56cf41acbc4c16ceccb86e6f0f53e5d903"
+VALUE_SHA256 = "b2cc63b0b21cf636bdc6aa4b42684a31372caa57f1385316d5f17d4ab5ec4fe8"
+PRICED_VALUE_SHA256 = "e548260418c564f6756b88465d1dd4f8b25501ba40caf78332506c1b791477f7"
 BOOTLOADER = "0x0000000000000000000000000000000000008001"
 MARKER_SLOT = "0x0678b576bbd3b9af1682ceb1adf154bbfad21b773c6a087fc156df41ec0645fc"
 CANONICAL_MARKER = "0x9ce093d8469aca33737fb3f9d194c4e982319de91dc4f86237560fa12fd25662"
@@ -37,10 +39,13 @@ def rpc(url, method, *params):
 
 
 @contextmanager
-def node(binary, datadir, fixture, log, *, priced=False):
+def node(binary, datadir, fixture, log, *, priced=False, direct=False, registration=None):
     with log.open("wb") as output:
         profile = "--frame-fixture-priced" if priced else "--frame-fixture"
-        child = subprocess.Popen([binary, datadir, "127.0.0.1:0", profile, fixture],
+        if direct:
+            profile = "--frame-fixture-direct"
+        options = [profile, fixture] if registration is None else ["--frame-fixture-registered", fixture, *registration]
+        child = subprocess.Popen([binary, datadir, "127.0.0.1:0", *options],
                                  stdout=output, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 60
@@ -50,7 +55,14 @@ def node(binary, datadir, fixture, log, *, priced=False):
                 lines = log.read_text().splitlines()
                 address = next((line.split()[1] for line in lines if line.startswith("PRIVATE_FIXTURE 127.0.0.1:")), None)
                 profile = next((line.removeprefix("PALI_FRAME_PROFILE ") for line in lines if line.startswith("PALI_FRAME_PROFILE ")), None)
-                if address and profile:
+                if address and registration:
+                    configured = next((line.split() for line in lines if line.startswith("PRIVATE_REGISTERED_GENESIS ")), None)
+                    if configured:
+                        identity = json.loads(registration[0].with_name("genesis-identity.json").read_bytes())
+                        check(configured[1:], [identity["genesis_block_hash"], identity["tree_root"]], "registered genesis header and tree")
+                        yield "http://" + address, {"schema":"registered-genesis", "chainId":"0x7a69", "genesisBlockHash": configured[1]}
+                        return
+                if address and profile and registration is None:
                     yield "http://" + address, json.loads(profile)
                     return
                 time.sleep(0.1)
@@ -72,12 +84,12 @@ def word(number):
     return "0x" + int(number, 16).to_bytes(32, "big").hex()
 
 
-def check_genesis(url, fixture, descriptor):
+def check_genesis(url, fixture, descriptor, *, registered=False):
     check(rpc(url, "eth_chainId"), "0x7a69", "chain ID")
     genesis = rpc(url, "eth_getBlockByNumber", "0x0", False)
     check(rpc(url, "eth_getBlockByHash", genesis["hash"], False)["number"], "0x0", "genesis by hash")
     check(rpc(url, "eth_getRawTransactionByHash", "0x" + "ff" * 32), None, "unknown raw transaction")
-    check(descriptor, {"schema": "private-native-frame-v1", "chainId": "0x7a69",
+    check(descriptor, {"schema": "registered-genesis" if registered else "private-native-frame-v1", "chainId": "0x7a69",
                        "genesisBlockHash": genesis["hash"]}, "operator genesis block descriptor")
     block = pinned(genesis["hash"])
     check(rpc(url, "eth_getStorageAt", BOOTLOADER, MARKER_SLOT, block), CANONICAL_MARKER, "frame marker")
@@ -124,8 +136,13 @@ def check_included(url, sender, expected, paid_gas, gas_price):
     check(receipt["payer"].lower(), expected["payer"], "payer")
     check([{"status": fr["status"], **fr["gasUsed"]} for fr in receipt["frameReceipts"]],
           expected["frameReceipts"], "frame status and gas")
-    check([fr["logs"] for fr in receipt["frameReceipts"]], [[] for _ in expected["frameReceipts"]], "frame logs")
-    check(receipt["logs"], [], "flattened logs")
+    def events(logs):
+        return [{k: (log[k].lower() if k == "address" else log[k]) for k in ("address", "topics", "data")} for log in logs]
+    transferred = expected.get("transferLogs", [])
+    check([events(fr["logs"]) for fr in receipt["frameReceipts"]],
+          [[] for _ in expected["frameReceipts"][:-1]] + [transferred], "ordered per-frame transfer logs")
+    check(events(receipt["logs"]), transferred, "flattened transfer logs")
+    check([int(log["logIndex"], 16) for log in receipt["logs"]], list(range(len(transferred))), "block log indices")
     check(receipt["status"], "0x1" if all(fr["status"] == "0x1" for fr in expected["frameReceipts"]) else "0x0",
           "summary status")
     header = rpc(url, "eth_getBlockByHash", receipt["blockHash"], True)
@@ -141,6 +158,8 @@ def check_included(url, sender, expected, paid_gas, gas_price):
     check(rpc(url, "eth_getCode", sender, block), expected["accountCode"], "installed proxy")
     check(rpc(url, "eth_getTransactionCount", sender, block), expected["nonce"], "canonical nonce")
     check(rpc(url, "eth_getBalance", sender, block), expected["balance"], "charged balance")
+    for account, balance in expected.get("recipientBalances", {}).items():
+        check(rpc(url, "eth_getBalance", account, block), balance, f"funded recipient {account}")
     for slot, value in expected["storage"].items():
         check(rpc(url, "eth_getStorageAt", sender, slot, block), word(value), f"slot {slot}")
     check(rpc(url, "eth_call", {"to": sender, "data": "0x91ee7961"}, block),
@@ -148,23 +167,27 @@ def check_included(url, sender, expected, paid_gas, gas_price):
     print(f"PASS canonical {expected['id']} at {header['hash']}", flush=True)
 
 
-def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=False):
+def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=False, pig_out=None, registration=None, worker=None):
     contents = source.read_bytes()
     check(hashlib.sha256(contents).hexdigest(), digest, "compiled reference fixture")
     fixture = json.loads(contents)
-    # Both signed fixtures have zero net value transfer, so the account delta independently proves the fee.
+    # EELS records every recipient balance, including the nested and reverted transfers.
     balance = int(fixture["alloc"][fixture["sender"]]["balance"], 16)
     transactions = []
+    recipients = {}
     for entry in fixture["transactions"]:
+        next_recipients = {a: int(v, 16) for a, v in entry.get("recipientBalances", {}).items()}
+        value_sent = sum(next_recipients.values()) - sum(recipients.values())
+        recipients = next_recipients
         new_balance = int(entry["balance"], 16)
-        paid_gas, remainder = divmod(balance - new_balance, gas_price)
+        paid_gas, remainder = divmod(balance - new_balance - value_sent, gas_price)
         check(remainder, 0, "reference fee")
         transactions.append((entry, hex(paid_gas)))
         balance = new_balance
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        with node(binary, root / "data", source, root / "node.log", priced=priced) as (url, descriptor):
-            check_genesis(url, fixture, descriptor)
+        with node(binary, root / "data", source, root / "node.log", priced=priced, direct=pig_out is not None, registration=registration) as (url, descriptor):
+            check_genesis(url, fixture, descriptor, registered=bool(registration))
             if preflight_only:
                 return descriptor
             for entry, paid_gas in transactions:
@@ -178,15 +201,46 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
                 else:
                     raise ValueError("previously included frame was accepted again")
                 check(rpc(url, "eth_blockNumber"), before, "unchanged head after duplicate")
-        with node(binary, root / "data", source, root / "restored.log", priced=priced) as (url, descriptor):
-            check_genesis(url, fixture, descriptor)
+        with node(binary, root / "data", source, root / "restored.log", priced=priced, direct=pig_out is not None, registration=registration) as (url, descriptor):
+            check_genesis(url, fixture, descriptor, registered=bool(registration))
             for entry, paid_gas in transactions:
                 check_included(url, fixture["sender"], entry, paid_gas, gas_price)
+            if pig_out is not None:
+                direct_slot = "0x000000000000000000000000000000000000800b"
+                genesis = descriptor["genesisBlockHash"]
+                first = rpc(url, "eth_getBlockByNumber", "0x1", False)
+                check(rpc(url, "eth_getStorageAt", direct_slot, "0x0", pinned(genesis)), word("0x0" if registration else "0x7a6a"), "genesis settlement domain")
+                check(rpc(url, "eth_getStorageAt", direct_slot, "0x0", pinned(first["hash"])), word("0x7a6a"), "first block settlement domain")
+                block_hashes = [rpc(url, "eth_getBlockByNumber", hex(i), False)["hash"] for i in range(1, len(transactions) + 1 + int(bool(registration)))]
         print("PASS restart and replay", flush=True)
+        if pig_out is not None:
+            options = ["--frame-fixture-direct", source] if registration is None else ["--frame-fixture-registered", source, *registration]
+            subprocess.run([binary, root / "data", "127.0.0.1:0", *options, "--export-pig", pig_out, *(["--worker-deployment", *worker] if worker else [])], check=True)
+            statement = json.loads((pig_out / "statement.json").read_bytes())
+            check(statement["blocks"], block_hashes, "PIG canonical block hashes")
+            check(statement["genesis_block"], genesis, "PIG canonical genesis")
+            check(statement["transaction_ids"], [tx["id"] for tx, _ in transactions], "PIG transaction identity")
+            chunk_ids = bytes(statement["batch"]["operator_da_input"])
+            check(len(chunk_ids) % 32, 0, "PoDA id length")
+            check(bool(chunk_ids), True, "nonempty PoDA")
+            for i in range(0, len(chunk_ids), 32):
+                identifier = chunk_ids[i:i+32].hex()
+                chunk = (pig_out / "poda" / (identifier + ".bin")).read_bytes()
+                check(hashlib.blake2s(chunk).hexdigest(), identifier, "authenticated PoDA bytes")
+            check(statement["worker_json_sha256"], "0x" + hashlib.sha256((pig_out / "prover-input.json").read_bytes()).hexdigest(), "worker input digest")
+            if worker:
+                manifests = list((pig_out / "jobs").glob("*/manifest.json"))
+                check(len(manifests), 1, "one normal registered worker job")
+                manifest = json.loads(manifests[0].read_bytes())
+                check(manifest["schema"], 1, "worker manifest schema")
+                for name in ("public_input", "worker_json_sha256", "previous", "batch"):
+                    check(manifest[name], statement[name], f"worker {name}")
+                check(manifest["diamond"], statement["registration"]["diamond"], "registered worker diamond")
+                check("0x" + hashlib.sha256(manifests[0].with_name("prover-input.json").read_bytes()).hexdigest(), manifest["worker_json_sha256"], "published worker witness")
         if priced:
             return descriptor
         with node(binary, root / "priced", source, root / "priced.log", priced=True) as (url, descriptor):
-            check_genesis(url, fixture, descriptor)
+            check_genesis(url, fixture, descriptor, registered=bool(registration))
             first = fixture["transactions"][0]
             try:
                 rpc(url, "eth_sendRawTransaction", first["raw"])
@@ -207,9 +261,20 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--priced-fixture", type=Path)
+    parser.add_argument("--value-fixture", type=Path)
+    parser.add_argument("--priced-value-fixture", type=Path)
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--registration", nargs=2, type=Path, metavar=("GENESIS", "POINTER"), help="qualify the funded batch against an actual private NEVM registration")
+    parser.add_argument("--worker-deployment", nargs=2, type=Path, metavar=("PINS", "GUEST"), help="bind a registered job to the operator-verified private verifier release and app.bin")
+    parser.add_argument("--pig-out", type=Path, help="qualify a separate settlement-bound priced genesis and export its offline native PIG")
     parser.add_argument("--descriptor-dir", type=Path, help="write the locally computed Pali profiles here")
     args = parser.parse_args()
+    if args.worker_deployment and not args.registration:
+        parser.error("--worker-deployment requires --registration")
+    if args.registration and (not args.pig_out or not args.priced_value_fixture):
+        parser.error("--registration requires --pig-out and the funded priced fixture")
+    if args.pig_out and (args.preflight_only or args.pig_out.exists()):
+        parser.error("--pig-out requires complete qualification and a new output directory")
     if not args.preflight_only and args.priced_fixture is None:
         parser.error("--priced-fixture is required for complete qualification")
     binary = args.binary.resolve()
@@ -218,6 +283,19 @@ def main():
     if args.priced_fixture is not None:
         profiles["priced"] = qualify_pair(binary, args.priced_fixture.resolve(), PRICED_SHA256, 5001,
                                           priced=True, preflight_only=args.preflight_only)
+    if args.value_fixture:
+        profiles["value"] = qualify_pair(binary, args.value_fixture.resolve(), VALUE_SHA256, 2,
+                                         priced=False, preflight_only=args.preflight_only)
+    if args.priced_value_fixture:
+        profiles["priced-value"] = qualify_pair(binary, args.priced_value_fixture.resolve(), PRICED_VALUE_SHA256, 5001,
+                                                priced=True, preflight_only=args.preflight_only)
+    if args.pig_out:
+        source, digest = ((args.priced_value_fixture, PRICED_VALUE_SHA256) if args.priced_value_fixture else (args.priced_fixture, PRICED_SHA256))
+        profile = qualify_pair(binary, source.resolve(), digest, 5001, priced=True, pig_out=args.pig_out.resolve(),
+                               registration=[p.resolve() for p in args.registration] if args.registration else None,
+                               worker=[p.resolve() for p in args.worker_deployment] if args.worker_deployment else None)
+        if args.registration is None:
+            profiles["direct"] = profile
     if args.descriptor_dir:
         args.descriptor_dir.mkdir(parents=True, exist_ok=True)
         for name, profile in profiles.items():
