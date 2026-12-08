@@ -577,9 +577,6 @@ async fn main() -> Result<()> {
         .context("missing canonical block on replay")?
         .0;
     }
-    if let (Some(capture), Some(dir)) = (capture, export_dir) {
-        return capture.export(&storage, hash, &dir);
-    }
     if let Some(registration) = &registration {
         if replay.latest_record() == 0 {
             let mut first = initial_context;
@@ -608,6 +605,9 @@ async fn main() -> Result<()> {
                 && first.block_context.timestamp == registration.timestamp,
             "first sealed block differs from registration"
         );
+    }
+    if let (Some(capture), Some(dir)) = (capture, export_dir) {
+        return capture.export(&storage, hash, &dir);
     }
     let pool = l2::in_memory(
         ZkProviderFactory::new(storage.clone(), repo, 31337),
