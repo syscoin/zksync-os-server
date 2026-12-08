@@ -122,11 +122,13 @@ zksync_os_interface = { version = "0.1.3" }
 # Historical versions of zksync-os that are kept to be able to replay old blocks and simulate calls on them. Only
 # forward system dependencies are expected to be in this section.
 
-zk_os_forward_system_0_0_28 = { package = "forward_system", git = "https://github.com/matter-labs/zksync-os", tag = "v0.0.29-interface-v0.1.3-2026-02-10", features = [
+# SYSCOIN: These release forks adapt host scalar arithmetic independently.
+# V6 and V7 still fetch their original proving executables in lib/multivm/build.rs.
+zk_os_forward_system_0_0_28 = { package = "forward_system", git = "https://github.com/syscoin/zksync-os", rev = "d0e7a0fbd10517527b7d76eee1be2f7de4ef8345", features = [
     "evm-compatibility",
     "no_print",
 ] }
-zk_os_forward_system_0_1_2 = { package = "forward_system", git = "https://github.com/matter-labs/zksync-os", tag = "v0.1.2-interface-v0.1.3-2026-02-10", features = [
+zk_os_forward_system_0_1_2 = { package = "forward_system", git = "https://github.com/syscoin/zksync-os", rev = "9fdfdae5c98066119a4eaf0f138ee7e780724f3b", features = [
     "production",
     "no_print",
     # We had an issue in this version - it's compilable only with the testing feature.
@@ -134,12 +136,12 @@ zk_os_forward_system_0_1_2 = { package = "forward_system", git = "https://github
     "testing",
 ], default-features = false }
 # zksync-os 0.2.x proving lane (protocol v30.1/v30.2, proving version V6).
-zk_os_forward_system_0_2_10 = { package = "forward_system", git = "https://github.com/matter-labs/zksync-os", tag = "v0.2.10-interface-v0.1.3-2026-02-10", features = [
+zk_os_forward_system_0_2_10 = { package = "forward_system", git = "https://github.com/syscoin/zksync-os", rev = "eee951a44b8e252408bbe8ed277853b367dca987", features = [
     "production",
     "no_print",
 ], default-features = false }
-zk_ee_0_2_10 = { package = "zk_ee", git = "https://github.com/matter-labs/zksync-os", tag = "v0.2.10-interface-v0.1.3-2026-02-10" }
-zk_os_basic_system_0_2_10 = { package = "basic_system", git = "https://github.com/matter-labs/zksync-os", tag = "v0.2.10-interface-v0.1.3-2026-02-10" }
+zk_ee_0_2_10 = { package = "zk_ee", git = "https://github.com/syscoin/zksync-os", rev = "eee951a44b8e252408bbe8ed277853b367dca987" }
+zk_os_basic_system_0_2_10 = { package = "basic_system", git = "https://github.com/syscoin/zksync-os", rev = "eee951a44b8e252408bbe8ed277853b367dca987" }
 
 # Previous version of zksync-os that can still be used to prove and submit batches. Also includes airbender dependencies
 # that are necessary to verify said proofs on the server end.
@@ -150,12 +152,12 @@ zk_os_basic_system_0_2_10 = { package = "basic_system", git = "https://github.co
 # v0.3.1 is also still the currently-running protocol version, so these resolve to the same
 # source as the unsuffixed entries below; the separate names mark the proving-lane code that
 # gets deleted when V7 proving support is dropped.
-zk_ee_prev = { package = "zk_ee", git = "https://github.com/matter-labs/zksync-os", tag = "v0.3.2-interface-v0.1.3" }
-zk_os_forward_system_prev = { package = "forward_system", git = "https://github.com/matter-labs/zksync-os", tag = "v0.3.2-interface-v0.1.3", features = [
+zk_ee_prev = { package = "zk_ee", git = "https://github.com/syscoin/zksync-os", rev = "16d629a03f05591875d5990f07375ecd58ed62d7" }
+zk_os_forward_system_prev = { package = "forward_system", git = "https://github.com/syscoin/zksync-os", rev = "16d629a03f05591875d5990f07375ecd58ed62d7", features = [
     "production",
     "no_print",
 ], default-features = false }
-zk_os_basic_system_prev = { package = "basic_system", git = "https://github.com/matter-labs/zksync-os", tag = "v0.3.2-interface-v0.1.3" }
+zk_os_basic_system_prev = { package = "basic_system", git = "https://github.com/syscoin/zksync-os", rev = "16d629a03f05591875d5990f07375ecd58ed62d7" }
 # airbender v0.5.2 rebuilt for nightly-2026-02-10: a compat tag, not a release (airbender
 # v0.6.0 removed `risc_v_simulator`, so no upstream release carries this fix). Same tag spec as
 # the v0.3.1 zksync-os lane's internal airbender deps so cargo unifies the sources.
@@ -202,14 +204,14 @@ verifier_common = { git = "https://github.com/matter-labs/zksync-airbender", tag
 
 # zksync-os version backing the server-wide types and pre-v32 execution. Same source as the
 # `_prev` proving lane above; these unsuffixed names outlive V7 proving support.
-zk_os_forward_system = { package = "forward_system", git = "https://github.com/matter-labs/zksync-os", tag = "v0.3.2-interface-v0.1.3", features = [
+zk_os_forward_system = { package = "forward_system", git = "https://github.com/syscoin/zksync-os", rev = "16d629a03f05591875d5990f07375ecd58ed62d7", features = [
     "production",
     "no_print",
 ], default-features = false }
-zk_ee = { git = "https://github.com/matter-labs/zksync-os", tag = "v0.3.2-interface-v0.1.3" }
-zk_os_basic_system = { package = "basic_system", git = "https://github.com/matter-labs/zksync-os", tag = "v0.3.2-interface-v0.1.3" }
-zk_os_api = { package = "zksync_os_api", git = "https://github.com/matter-labs/zksync-os", tag = "v0.3.2-interface-v0.1.3" }
-zk_os_evm_interpreter = { package = "evm_interpreter", git = "https://github.com/matter-labs/zksync-os", tag = "v0.3.2-interface-v0.1.3" }
+zk_ee = { git = "https://github.com/syscoin/zksync-os", rev = "16d629a03f05591875d5990f07375ecd58ed62d7" }
+zk_os_basic_system = { package = "basic_system", git = "https://github.com/syscoin/zksync-os", rev = "16d629a03f05591875d5990f07375ecd58ed62d7" }
+zk_os_api = { package = "zksync_os_api", git = "https://github.com/syscoin/zksync-os", rev = "16d629a03f05591875d5990f07375ecd58ed62d7" }
+zk_os_evm_interpreter = { package = "evm_interpreter", git = "https://github.com/syscoin/zksync-os", rev = "16d629a03f05591875d5990f07375ecd58ed62d7" }
 
 # Other dependencies.
 
@@ -383,6 +385,10 @@ zksync_os_tx_validators = { version = "=0.23.0", path = "lib/tx_validators" }
 zksync_os_alloy_ext = { version = "=0.23.0", path = "lib/alloy_ext" }
 
 zksync_os_server = { version = "=0.23.0", path = "node/bin" }
+
+# SYSCOIN: The v0.4 OS uses the upstream platform's older scalar implementation.
+[patch."https://github.com/matter-labs/airbender-platform"]
+airbender-crypto = { git = "https://github.com/syscoin/airbender-platform", rev = "73b33d99ea74dbd08160b15af71e0ea2f105ad43" }
 
 [patch.crates-io]
 # SYSCOIN: Alloy and REVM expose 0.13 curve types. Keep those public signer
