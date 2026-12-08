@@ -334,6 +334,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated, reason = "SYSCOIN: Exercise existing X25519 archive keys.")]
     fn age_encrypted_archive_encrypts_replay_record_for_recipient() {
         let identity = age::x25519::Identity::generate();
         let recipient = identity.to_public();
