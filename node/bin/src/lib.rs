@@ -151,6 +151,16 @@ fn private_replay_profile(
     }
 }
 
+async fn private_genesis_anchor(provider: &impl Provider) -> anyhow::Result<BlockId> {
+    // Some private development providers do not implement the finalized tag. Reject
+    // this qualification explicitly instead of retrying indefinitely or using latest.
+    let block = provider
+        .get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized)
+        .await?
+        .context("private replay requires an available finalized settlement header")?;
+    Ok(BlockId::hash_canonical(block.header.hash))
+}
+
 fn check_private_replay_registration(
     profile: zksync_os_network::version::ReplayProfile,
     genesis_config: &config::GenesisConfig,
@@ -573,9 +583,11 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
             {
                 // A restored EN can obtain genesis JSON from its main node. Bind the tree
                 // to registered batch zero even if the settlement frontier is already later.
-                let finalized = chain.provider().required_finalized_header().await;
+                let anchor = private_genesis_anchor(chain.provider())
+                    .await
+                    .expect("cannot anchor private replay registration");
                 let registered = chain
-                    .stored_batch_hash(0, BlockId::hash_canonical(finalized.hash))
+                    .stored_batch_hash(0, anchor)
                     .await
                     .expect("cannot read registered genesis at the certified settlement head");
                 check_private_replay_registration(
@@ -2200,13 +2212,37 @@ mod tests {
 
 #[cfg(test)]
 mod replay_profile_tests {
-    use super::{check_private_replay_registration, private_replay_profile};
+    use super::{
+        check_private_replay_registration, private_genesis_anchor, private_replay_profile,
+    };
     use crate::config::GenesisConfig;
     use alloy::primitives::B256;
     use zk_os_api_0_5_6::frame_profile::{CANONICAL_MARKER, LEGACY_MARKER, marker_key};
     use zksync_os_merkle_tree::{MerkleTree, PatchSet};
     use zksync_os_merkle_tree_api::TreeEntry;
     use zksync_os_network::version::ReplayProfile;
+
+    #[tokio::test]
+    async fn missing_finalized_registration_anchor_fails_immediately() {
+        use alloy::providers::ProviderBuilder;
+        use alloy::rpc::types::Block;
+        use alloy::transports::mock::Asserter;
+        let responses = Asserter::new();
+        responses.push_success(&Option::<Block>::None);
+        let provider = ProviderBuilder::new().connect_mocked_client(responses);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            private_genesis_anchor(&provider),
+        )
+        .await
+        .expect("missing finalized tag must not stall startup");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("finalized settlement header")
+        );
+    }
 
     #[test]
     fn canonical_peer_requires_an_independent_registered_genesis() {
