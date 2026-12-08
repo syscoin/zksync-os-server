@@ -900,7 +900,7 @@ pub fn build_api_receipt(
         .as_receipt_with_bloom_mut()
         .and_then(|r| r.receipt.frames.as_mut())
     {
-        frames.frame_fee_paid = meta.frame_fee_paid;
+        frames.frame_fee_paid = meta.frame_fee_paid();
     }
     ZkTransactionReceipt {
         inner,

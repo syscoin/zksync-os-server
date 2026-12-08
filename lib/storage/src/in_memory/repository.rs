@@ -465,7 +465,7 @@ fn transaction_to_api_data(
         number_of_logs_before_this_tx,
         gas_used: tx_output.gas_used,
         contract_address: tx_output.contract_address,
-        frame_fee_paid: None,
+        frame_fee_bytes: None,
     };
     meta.set_frame_fee(&tx, block_output.header.base_fee_per_gas);
 
