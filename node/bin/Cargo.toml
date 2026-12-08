@@ -26,6 +26,8 @@ jemalloc = [
 gcp = ["zksync_os_replay_archive/gcp"]
 
 [dependencies]
+zksync_os_merkle_tree_api.workspace = true
+zk_os_api_0_5_6 = { workspace = true, features = ["dev-frame-block"] }
 zksync_os_crypto = { workspace = true, features = ["local-signer"] }
 zksync_os_provider.workspace = true
 zksync_os_l1_sender.workspace = true
@@ -133,7 +135,5 @@ tikv-jemallocator = { workspace = true, optional = true }
 [dev-dependencies]
 zk_ee_0_5_6.workspace = true
 zk_os_forward_system_0_5_6 = { workspace = true, features = ["dev-frame-vm"] }
-zk_os_api_0_5_6 = { workspace = true, features = ["dev-frame-block"] }
 zk_os_basic_system_0_5_6.workspace = true
-zksync_os_merkle_tree_api.workspace = true
 semver.workspace = true
