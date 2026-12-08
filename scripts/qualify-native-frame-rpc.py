@@ -1,0 +1,154 @@
+"""Qualify the private zkOS RPC fixture against the executed EELS/Pali reference."""
+import argparse
+import hashlib
+import json
+import subprocess
+import tempfile
+import time
+import urllib.request
+from contextlib import contextmanager
+from pathlib import Path
+
+FIXTURE_SHA256 = "98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef"
+BOOTLOADER = "0x0000000000000000000000000000000000008001"
+MARKER_SLOT = "0x0678b576bbd3b9af1682ceb1adf154bbfad21b773c6a087fc156df41ec0645fc"
+CANONICAL_MARKER = "0x9ce093d8469aca33737fb3f9d194c4e982319de91dc4f86237560fa12fd25662"
+RECOVERY = "0xaaaa000000000000000000000000000000000088"
+
+
+def check(value, expected, name):
+    if value != expected:
+        raise ValueError(f"{name} differs: expected {expected!r}, got {value!r}")
+
+
+class RpcError(Exception):
+    pass
+
+
+def rpc(url, method, *params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)}).encode()
+    req = urllib.request.Request(url, body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as response:
+        result = json.load(response)
+    if "error" in result:
+        raise RpcError(f"{method}: {result['error']!r}")
+    return result["result"]
+
+
+@contextmanager
+def node(binary, datadir, fixture, log):
+    with log.open("wb") as output:
+        child = subprocess.Popen([binary, datadir, "127.0.0.1:0", "--frame-fixture", fixture],
+                                 stdout=output, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if child.poll() is not None:
+                    raise RuntimeError(f"fixture exited {child.returncode}: {log.read_text()[-1600:]}")
+                for line in log.read_text().splitlines():
+                    if line.startswith("PRIVATE_FIXTURE 127.0.0.1:"):
+                        address = line.split()[1]
+                        yield "http://" + address
+                        return
+                time.sleep(0.1)
+            raise TimeoutError("private fixture did not become ready")
+        finally:
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+def pinned(block_hash):
+    return {"blockHash": block_hash, "requireCanonical": True}
+
+
+def word(number):
+    return "0x" + int(number, 16).to_bytes(32, "big").hex()
+
+
+def check_genesis(url, fixture):
+    check(rpc(url, "eth_chainId"), "0x7a69", "chain ID")
+    genesis = rpc(url, "eth_getBlockByNumber", "0x0", False)
+    block = pinned(genesis["hash"])
+    check(rpc(url, "eth_getStorageAt", BOOTLOADER, MARKER_SLOT, block), CANONICAL_MARKER, "frame marker")
+    for account, data in fixture["alloc"].items():
+        check(rpc(url, "eth_getCode", account, block), data["code"], f"code at {account}")
+    sender = fixture["sender"]
+    check(rpc(url, "eth_getTransactionCount", sender, block), "0x0", "initial nonce")
+    check(rpc(url, "eth_getBalance", sender, block), fixture["alloc"][sender]["balance"], "initial balance")
+    check(rpc(url, "eth_call", {"to": RECOVERY, "data": "0x5dab2420"}, block),
+          word(sender), "guardian account()")
+    try:
+        rpc(url, "eth_getTransactionCount", sender, pinned("0x" + "ff" * 32))
+    except RpcError:
+        pass
+    else:
+        raise ValueError("a nonexistent block hash returned a nonce")
+    print(f"PASS private genesis, bytecode, marker, nonce and guardian eth_call at {genesis['hash']}", flush=True)
+
+
+def check_included(url, sender, expected):
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        receipt = rpc(url, "eth_getTransactionReceipt", expected["id"])
+        if receipt is not None:
+            break
+        time.sleep(0.15)
+    else:
+        raise TimeoutError(f"receipt missing for {expected['id']}")
+    check(receipt["transactionHash"], expected["id"], "receipt identification")
+    check(receipt["type"], "0x6", "receipt type")
+    check(receipt["payer"].lower(), expected["payer"], "payer")
+    check([{"status": fr["status"], **fr["gasUsed"]} for fr in receipt["frameReceipts"]],
+          expected["frameReceipts"], "frame status and gas")
+    check(receipt["status"], "0x1" if all(fr["status"] == "0x1" for fr in expected["frameReceipts"]) else "0x0",
+          "summary status")
+    header = rpc(url, "eth_getBlockByHash", receipt["blockHash"], True)
+    for key in ("receiptsRoot", "transactionsRoot"):
+        check(header[key], expected[key], key)
+    check(header["gasUsed"], expected["headerGasUsed"], "two-dimensional header gas")
+    check([tx["hash"] for tx in header["transactions"]], [expected["id"]], "block transaction hashes")
+    check(rpc(url, "eth_getTransactionByHash", expected["id"])["hash"], expected["id"], "historical lookup")
+    check(rpc(url, "eth_getRawTransactionByHash", expected["id"]), expected["raw"], "raw transaction")
+    block = pinned(header["hash"])
+    check(rpc(url, "eth_getCode", sender, block), expected["accountCode"], "installed proxy")
+    check(rpc(url, "eth_getTransactionCount", sender, block), expected["nonce"], "canonical nonce")
+    check(rpc(url, "eth_getBalance", sender, block), expected["balance"], "charged balance")
+    for slot, value in expected["storage"].items():
+        check(rpc(url, "eth_getStorageAt", sender, slot, block), word(value), f"slot {slot}")
+    check(rpc(url, "eth_call", {"to": sender, "data": "0x91ee7961"}, block),
+          word(expected["storage"]["0x0"]), "ownerCommitment()")
+    print(f"PASS canonical {expected['id']} at {header['hash']}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("--preflight-only", action="store_true")
+    args = parser.parse_args()
+    binary, source = args.binary.resolve(), args.fixture.resolve()
+    contents = source.read_bytes()
+    check(hashlib.sha256(contents).hexdigest(), FIXTURE_SHA256, "compiled reference fixture")
+    fixture = json.loads(contents)
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        with node(binary, root / "data", source, root / "node.log") as url:
+            check_genesis(url, fixture)
+            if args.preflight_only:
+                return
+            for entry in fixture["transactions"]:
+                check(rpc(url, "eth_sendRawTransaction", entry["raw"]), entry["id"], "submitted transaction ID")
+                check_included(url, fixture["sender"], entry)
+        with node(binary, root / "data", source, root / "restored.log") as url:
+            check_genesis(url, fixture)
+            for entry in fixture["transactions"]:
+                check_included(url, fixture["sender"], entry)
+        print("PASS restart and replay", flush=True)
+
+
+if __name__ == "__main__":
+    main()
