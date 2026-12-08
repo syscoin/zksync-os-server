@@ -50,7 +50,7 @@ mod v33 {
 #[derive(Debug, Clone, Copy)]
 pub struct NativeBatchBlock<'a> {
     pub replay_record: &'a ReplayRecord,
-    pub tree_data: &'a BlockMerkleTreeData,
+    pub tree_data: Option<&'a BlockMerkleTreeData>,
 }
 
 #[derive(Debug)]

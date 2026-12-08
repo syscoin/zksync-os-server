@@ -71,10 +71,11 @@ pub(crate) fn generate_batch_run<ReadState: ReadStateHistory>(
                 .block_number
                 .checked_sub(1)
                 .context("batch prover input requires a parent tree version")?;
-            Ok(EfficientTreeAdapter::new(
-                block.tree_data.clone(),
-                VersionedMerkleTree::new(merkle_tree.clone(), tree_version),
-            ))
+            let historical = VersionedMerkleTree::new(merkle_tree.clone(), tree_version);
+            Ok(match block.tree_data {
+                Some(proof) => EfficientTreeAdapter::new(proof.clone(), historical),
+                None => EfficientTreeAdapter::from_history(historical),
+            })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let batch_state = HistoricalBatchState::new(state_views, trees);
