@@ -1,11 +1,12 @@
 use alloy::primitives::B256;
-use alloy::signers::k256::ecdsa::SigningKey;
 use serde::Deserialize;
 use serde_json::Value;
 use smart_config::ErrorWithOrigin;
 use smart_config::de::{DeserializeContext, DeserializeParam};
 use smart_config::metadata::{BasicTypes, ParamMetadata};
+use smart_config::value::{ExposeSecret, SecretString};
 use zksync_os_network::SecretKey;
+use zksync_os_operator_signer::HostSigningKey;
 use zksync_os_operator_signer::SignerConfig;
 
 /// Custom deserializer for [`SignerConfig`].
@@ -32,11 +33,12 @@ impl DeserializeParam<SignerConfig> for SignerConfigDeserializer {
         match value {
             Value::String(s) => {
                 // Backward-compatible: plain hex string = local private key
-                let b256: B256 =
-                    serde_json::from_value(Value::String(s)).map_err(ErrorWithOrigin::custom)?;
-                let sk =
-                    SigningKey::from_slice(b256.as_slice()).map_err(ErrorWithOrigin::custom)?;
-                Ok(SignerConfig::Local(sk))
+                let material = SecretString::from(s);
+                let key = material
+                    .expose_secret()
+                    .parse::<HostSigningKey>()
+                    .map_err(ErrorWithOrigin::custom)?;
+                Ok(SignerConfig::Local(key))
             }
             Value::Object(obj) => {
                 let type_str = obj.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
@@ -76,10 +78,9 @@ impl DeserializeParam<SignerConfig> for SignerConfigDeserializer {
 
     fn serialize_param(&self, param: &SignerConfig) -> Value {
         match param {
-            SignerConfig::Local(sk) => {
-                let bytes = B256::from_slice(sk.to_bytes().as_slice());
-                serde_json::to_value(bytes).expect("failed serializing to JSON")
-            }
+            SignerConfig::Local(sk) => Value::String(alloy::primitives::hex::encode_prefixed(
+                sk.to_bytes().as_slice(),
+            )),
             SignerConfig::GcpKms { resource_name, .. } => {
                 serde_json::json!({"type": "gcp_kms", "resource": resource_name})
             }

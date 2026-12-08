@@ -1,13 +1,11 @@
 use alloy::network::EthereumWallet;
 use alloy::primitives::Address;
 use alloy::signers::Signer;
-use alloy::signers::k256::ecdsa::SigningKey;
-use alloy::signers::local::PrivateKeySigner;
-use alloy::signers::utils::secret_key_to_address;
 use azure::AzureKmsSigner;
 use gcp::GcpKmsSigner;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
+pub use zksync_os_crypto::host_signer::HostSigningKey;
 
 mod azure;
 mod gcp;
@@ -21,7 +19,7 @@ mod gcp;
 #[derive(Debug)]
 pub enum SignerConfig {
     /// Use a local private key for signing.
-    Local(SigningKey),
+    Local(HostSigningKey),
     /// Use a Google Cloud KMS key for signing.
     GcpKms {
         /// Full resource name of the KMS key version, e.g.
@@ -116,7 +114,7 @@ impl SignerConfig {
     /// return the cached address.
     pub async fn address(&self) -> anyhow::Result<Address> {
         match self {
-            Self::Local(sk) => Ok(secret_key_to_address(sk)),
+            Self::Local(sk) => Ok(sk.address()),
             Self::GcpKms { .. } => {
                 let signer = self.get_gcp_signer().await?;
                 Ok(signer.address())
@@ -137,7 +135,7 @@ impl SignerConfig {
     ) -> anyhow::Result<Address> {
         match self {
             Self::Local(sk) => {
-                let signer = PrivateKeySigner::from_signing_key(sk.clone());
+                let signer = sk.clone().into_signer();
                 let address = signer.address();
                 wallet.register_signer(signer);
                 Ok(address)
@@ -157,5 +155,48 @@ impl SignerConfig {
                 Ok(address)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod local_signer_tests {
+    use super::*;
+    use alloy::consensus::TxEip1559;
+    use alloy::consensus::transaction::SignerRecoverable;
+    use alloy::network::eip2718::Encodable2718;
+    use alloy::network::{Ethereum, NetworkWallet};
+    use alloy::signers::local::PrivateKeySigner;
+
+    #[tokio::test]
+    async fn configured_operator_signs_the_same_ethereum_transaction() {
+        let material = [0x44; 32];
+        let config = SignerConfig::Local(HostSigningKey::from_slice(&material).unwrap());
+        let mut wallet = EthereumWallet::default();
+        let signer = config.register_with_wallet(&mut wallet).await.unwrap();
+        assert_eq!(signer, config.address().await.unwrap());
+
+        let original = EthereumWallet::new(PrivateKeySigner::from_slice(&material).unwrap());
+        let request = TxEip1559 {
+            chain_id: 31338,
+            gas_limit: 21_000,
+            max_fee_per_gas: 100,
+            max_priority_fee_per_gas: 1,
+            nonce: 3,
+            to: Address::repeat_byte(7).into(),
+            ..Default::default()
+        };
+        let signed = NetworkWallet::<Ethereum>::sign_transaction_from(
+            &wallet,
+            signer,
+            request.clone().into(),
+        )
+        .await
+        .unwrap();
+        let historical =
+            NetworkWallet::<Ethereum>::sign_transaction_from(&original, signer, request.into())
+                .await
+                .unwrap();
+        assert_eq!(signed.recover_signer().unwrap(), signer);
+        assert_eq!(signed.encoded_2718(), historical.encoded_2718());
     }
 }

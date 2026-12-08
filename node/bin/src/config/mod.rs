@@ -1933,7 +1933,7 @@ pub struct BatchVerificationConfig {
     #[config(secret, default_t = "".into())]
     #[config_validate(custom(
         |root: &Config, key: &SecretString| !root.batch_verification_config.client_enabled ||
-            key.expose_secret().parse::<alloy::signers::local::PrivateKeySigner>().is_ok(),
+            key.expose_secret().parse::<zksync_os_operator_signer::HostSigningKey>().is_ok(),
         "requires an explicit signing key when batch verification signing is enabled"
     ))]
     pub signing_key: SecretString,
@@ -2453,12 +2453,34 @@ impl From<FeeConfig> for zksync_os_sequencer::execution::FeeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy::signers::k256::ecdsa::SigningKey;
     use smart_config::{ConfigRepository, ConfigSchema, DescribeConfig, Environment};
     use std::net::Ipv4Addr;
+    use zksync_os_operator_signer::HostSigningKey;
 
     const TEST_SECRET_KEY: &str =
         "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+    #[test]
+    fn historical_l1_operator_key_reloads_with_the_same_address_and_hex() {
+        use smart_config::de::DeserializeParam;
+        let schema = ConfigSchema::new(&L1SenderConfig::DESCRIPTION, "l1_sender");
+        let expected = alloy::signers::local::PrivateKeySigner::from_slice(&[0x11; 32])
+            .unwrap()
+            .address();
+        for key in [TEST_SECRET_KEY, &TEST_SECRET_KEY[2..]] {
+            let repo = ConfigRepository::new(&schema).with(Environment::from_iter(
+                "",
+                [("L1_SENDER_OPERATOR_COMMIT_PK", key)],
+            ));
+            let config = repo.single::<L1SenderConfig>().unwrap().parse().unwrap();
+            let signer = config.operator_commit_sk.unwrap();
+            assert!(matches!(&signer, SignerConfig::Local(local) if local.address() == expected));
+            assert_eq!(
+                SignerConfigDeserializer.serialize_param(&signer),
+                serde_json::json!(TEST_SECRET_KEY)
+            );
+        }
+    }
 
     fn loopback_interface() -> &'static str {
         ["lo", "lo0"]
@@ -2649,7 +2671,7 @@ mod tests {
     }
 
     fn local_signer(byte: u8) -> SignerConfig {
-        SignerConfig::Local(SigningKey::from_slice(&[byte; 32]).unwrap())
+        SignerConfig::Local(HostSigningKey::from_slice(&[byte; 32]).unwrap())
     }
 
     fn base_config(node_role: NodeRole) -> Config {

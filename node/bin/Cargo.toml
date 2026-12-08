@@ -26,6 +26,7 @@ jemalloc = [
 gcp = ["zksync_os_replay_archive/gcp"]
 
 [dependencies]
+zksync_os_crypto = { workspace = true, features = ["local-signer"] }
 zksync_os_provider.workspace = true
 zksync_os_l1_sender.workspace = true
 zksync_os_l1_watcher.workspace = true

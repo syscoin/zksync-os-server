@@ -317,6 +317,10 @@ mod tests {
         }
         let decoded: Wrapper = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.txs, wrapper.txs);
+        assert_eq!(
+            decoded.txs[1].storage_bytes(),
+            live_legacy_raw_tx().as_ref()
+        );
     }
 
     #[test]

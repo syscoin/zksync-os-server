@@ -10,6 +10,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+zksync_os_crypto = { workspace = true, features = ["local-signer"] }
 alloy = { workspace = true, default-features = false, features = [
     "signer-local",
     "k256",

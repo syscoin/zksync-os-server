@@ -4629,6 +4629,7 @@ checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
 dependencies = [
  "cpubits",
  "ctutils",
+ "getrandom 0.4.2",
  "hybrid-array",
  "num-traits",
  "rand_core 0.10.1",
@@ -4653,6 +4654,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77727bb15fa921304124b128af125e7e3b968275d1b108b379190264f4423710"
 dependencies = [
+ "getrandom 0.4.2",
  "hybrid-array",
  "rand_core 0.10.1",
 ]
@@ -17464,6 +17466,7 @@ dependencies = [
  "zksync_os_batch_types",
  "zksync_os_batcher_metrics",
  "zksync_os_contract_interface",
+ "zksync_os_crypto",
  "zksync_os_genesis",
  "zksync_os_interface",
  "zksync_os_merkle_tree",
@@ -17524,6 +17527,7 @@ version = "0.23.0"
 dependencies = [
  "alloy",
  "blake2",
+ "k256 0.14.0",
  "sha2 0.10.9",
 ]
 
@@ -17901,6 +17905,7 @@ dependencies = [
  "tracing",
  "vise",
  "zksync_os_consensus_types",
+ "zksync_os_crypto",
  "zksync_os_interface",
  "zksync_os_metadata",
  "zksync_os_reth_compat",
@@ -17956,6 +17961,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "zksync_os_crypto",
 ]
 
 [[package]]
@@ -18357,6 +18363,7 @@ dependencies = [
  "zksync_os_batcher_metrics",
  "zksync_os_config_validation_macros",
  "zksync_os_contract_interface",
+ "zksync_os_crypto",
  "zksync_os_external_price_api",
  "zksync_os_gas_adjuster",
  "zksync_os_genesis",
