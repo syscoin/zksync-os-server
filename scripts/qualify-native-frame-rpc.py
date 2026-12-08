@@ -200,6 +200,9 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
                         raise
                 else:
                     raise ValueError("canonical listener exposed the legacy private payment API")
+            if preflight_only:
+                return descriptor
+            if rpc_contracts:
                 # Existing public signed legacy vector from zksync_os_types.
                 legacy = "0xf9015482078b8505d21dba0083022ef1947a250d5630b4cf539739df2c5dacb4c659f2488d880c46549a521b13d8b8e47ff36ab50000000000000000000000000000000000000000000066ab5a608bd00a23f2fe000000000000000000000000000000000000000000000000000000000000008000000000000000000000000048c04ed5691981c42154c6167398f95e8f38a7ff00000000000000000000000000000000000000000000000000000000632ceac70000000000000000000000000000000000000000000000000000000000000002000000000000000000000000c02aaa39b223fe8d0a0e5c4f27ead9083c756cc20000000000000000000000006c6ee5e31d828de241282b9606c8e98ea48526e225a0c9077369501641a92ef7399ff81c21639ed4fd8fc69cb793cfa1dbfab342e10aa0615facb2f1bcf3274a354cfe384a38d0cc008a11c2dd23a69111bc6930ba27a8"
                 for method in ("eth_sendRawTransaction", "eth_sendRawTransactionSync"):
@@ -210,10 +213,13 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
                             raise
                     else:
                         raise ValueError(f"{method} queued an unsupported legacy transaction")
-            if preflight_only:
-                return descriptor
-            for entry, paid_gas in transactions:
-                check(rpc(url, "eth_sendRawTransaction", entry["raw"]), entry["id"], "submitted transaction ID")
+            for index, (entry, paid_gas) in enumerate(transactions):
+                if rpc_contracts and index == 0:
+                    receipt = rpc(url, "eth_sendRawTransactionSync", entry["raw"], "0x4e20")
+                    check(receipt["transactionHash"], entry["id"], "synchronous transaction identification")
+                    check(receipt, rpc(url, "eth_getTransactionReceipt", entry["id"]), "synchronous canonical receipt")
+                else:
+                    check(rpc(url, "eth_sendRawTransaction", entry["raw"]), entry["id"], "submitted transaction ID")
                 check_included(url, fixture["sender"], entry, paid_gas, gas_price)
                 before = rpc(url, "eth_blockNumber")
                 try:
@@ -318,7 +324,7 @@ def main():
     if args.pig_out or args.ordinary_rpc:
         source, digest = ((args.priced_value_fixture, PRICED_VALUE_SHA256) if args.priced_value_fixture else (args.priced_fixture, PRICED_SHA256))
         profile = qualify_pair(binary, source.resolve(), digest, 5001, priced=True, pig_out=args.pig_out.resolve() if args.pig_out else None,
-                               rpc_contracts=args.ordinary_rpc, registration=[p.resolve() for p in args.registration] if args.registration else None,
+                               preflight_only=args.preflight_only, rpc_contracts=args.ordinary_rpc, registration=[p.resolve() for p in args.registration] if args.registration else None,
                                worker=[p.resolve() for p in args.worker_deployment] if args.worker_deployment else None)
         if args.registration is None:
             profiles["direct"] = profile
