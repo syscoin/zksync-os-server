@@ -21,6 +21,22 @@ pub struct TxMeta {
     pub number_of_logs_before_this_tx: u64,
     pub gas_used: u64,
     pub contract_address: Option<Address>,
+    /// Final frame charge, which can leave a remainder when divided by gas used.
+    pub frame_fee_paid: Option<U256>,
+}
+
+impl TxMeta {
+    pub fn set_frame_fee(&mut self, tx: &ZkTransaction, base_fee: Option<u64>) {
+        let ZkEnvelope::L2(zksync_os_types::L2Envelope::Frame(frame)) = tx.inner.inner() else {
+            return;
+        };
+        if let Some(paid) = base_fee.and_then(|base| frame.charged_fee(base, self.gas_used)) {
+            self.frame_fee_paid = Some(paid);
+            if let Some(average) = paid.checked_div(U256::from(self.gas_used)) {
+                self.effective_gas_price = average.saturating_to();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -270,5 +286,43 @@ impl AnyBlockContext for BlockContext {
     fn is_gateway(&self) -> bool {
         // This node never runs a Gateway chain; the VM interface still requires the flag.
         false
+    }
+}
+
+#[cfg(test)]
+mod fee_metadata_tests {
+    use super::*;
+    use alloy::rlp::{Decodable, Encodable};
+
+    #[test]
+    fn exact_fee_is_an_optional_trailing_field_in_historical_metadata() {
+        let mut meta = TxMeta {
+            block_hash: B256::ZERO,
+            block_number: 1,
+            block_timestamp: 2,
+            tx_index_in_block: 0,
+            effective_gas_price: 2,
+            number_of_logs_before_this_tx: 0,
+            gas_used: 3,
+            contract_address: None,
+            frame_fee_paid: None,
+        };
+        #[derive(RlpEncodable)]
+        struct Prior(B256, u64, u64, u64, u128, u64, u64);
+        let old = alloy::rlp::encode(Prior(B256::ZERO, 1, 2, 0, 2, 0, 3));
+        let mut bytes = vec![];
+        meta.encode(&mut bytes);
+        assert_eq!(bytes, old);
+        assert_eq!(
+            TxMeta::decode(&mut old.as_slice()).unwrap().frame_fee_paid,
+            None
+        );
+        for fee in [U256::ZERO, U256::from(7)] {
+            meta.frame_fee_paid = Some(fee);
+            let encoded = alloy::rlp::encode(&meta);
+            let decoded = TxMeta::decode(&mut encoded.as_slice()).unwrap();
+            assert_eq!(decoded.contract_address, None);
+            assert_eq!(decoded.frame_fee_paid, Some(fee));
+        }
     }
 }

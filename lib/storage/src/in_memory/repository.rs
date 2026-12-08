@@ -453,7 +453,7 @@ fn transaction_to_api_data(
             },
         )
     });
-    let meta = TxMeta {
+    let mut meta = TxMeta {
         block_hash: block_output.hash(),
         block_number: block_output.header.number,
         block_timestamp: block_output.header.timestamp,
@@ -465,7 +465,9 @@ fn transaction_to_api_data(
         number_of_logs_before_this_tx,
         gas_used: tx_output.gas_used,
         contract_address: tx_output.contract_address,
+        frame_fee_paid: None,
     };
+    meta.set_frame_fee(&tx, block_output.header.base_fee_per_gas);
 
     StoredTxData { tx, receipt, meta }
 }

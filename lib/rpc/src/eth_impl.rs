@@ -879,7 +879,7 @@ pub fn build_api_receipt(
 ) -> ZkTransactionReceipt {
     let mut log_index_in_tx = 0;
     let mut l2_to_l1_log_index_in_tx = 0;
-    let inner = receipt.map_logs(
+    let mut inner = receipt.map_logs(
         |inner_log| {
             let log = build_api_log(tx_hash, inner_log, meta.clone(), log_index_in_tx);
             log_index_in_tx += 1;
@@ -896,6 +896,12 @@ pub fn build_api_receipt(
             l2_to_l1_log
         },
     );
+    if let Some(frames) = inner
+        .as_receipt_with_bloom_mut()
+        .and_then(|r| r.receipt.frames.as_mut())
+    {
+        frames.frame_fee_paid = meta.frame_fee_paid;
+    }
     ZkTransactionReceipt {
         inner,
         transaction_hash: tx_hash,

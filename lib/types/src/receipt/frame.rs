@@ -1,5 +1,5 @@
 use alloy::eips::Encodable2718;
-use alloy::primitives::{Address, Log};
+use alloy::primitives::{Address, Log, U256};
 use alloy::rlp::{self, Decodable, Encodable};
 use alloy_rlp::{RlpDecodable, RlpEncodable};
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,9 @@ pub struct FrameOutcome<T> {
 #[serde(rename_all = "camelCase")]
 pub struct FrameReceiptData<T> {
     pub payer: Address,
+    /// Derived RPC metadata, excluded from the EIP-2718 receipt payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_fee_paid: Option<U256>,
     pub frame_receipts: Vec<FrameOutcome<T>>,
 }
 
@@ -38,6 +41,7 @@ impl<T> FrameReceiptData<T> {
     pub(super) fn map_logs<X>(self, mut f: impl FnMut(T) -> X) -> FrameReceiptData<X> {
         FrameReceiptData {
             payer: self.payer,
+            frame_fee_paid: self.frame_fee_paid,
             frame_receipts: self
                 .frame_receipts
                 .into_iter()
@@ -98,6 +102,7 @@ impl ZkReceiptEnvelope {
                 l2_to_l1_logs,
                 frames: Some(FrameReceiptData {
                     payer: receipt.payer,
+                    frame_fee_paid: None,
                     frame_receipts: receipt.frames,
                 }),
             }

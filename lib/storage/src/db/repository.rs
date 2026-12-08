@@ -428,9 +428,15 @@ impl ReadRepository for RepositoryDb {
         let Some(receipt) = self.get_transaction_receipt(hash)? else {
             return Ok(None);
         };
-        let Some(meta) = self.get_transaction_meta(hash)? else {
+        let Some(mut meta) = self.get_transaction_meta(hash)? else {
             return Ok(None);
         };
+        if meta.frame_fee_paid.is_none()
+            && receipt.as_receipt().is_some_and(|r| r.frames.is_some())
+            && let Some(block) = self.get_block_by_hash(meta.block_hash)?
+        {
+            meta.set_frame_fee(&tx, block.base_fee_per_gas);
+        }
         Ok(Some(StoredTxData { tx, receipt, meta }))
     }
 

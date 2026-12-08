@@ -165,6 +165,18 @@ impl FrameEnvelope {
             raw,
         })
     }
+    /// Only the canonical no-blob profile settles the budget against charged gas.
+    pub fn charged_fee(&self, base_fee: u64, gas_used: u64) -> Option<U256> {
+        if !self.is_general() {
+            return None;
+        }
+        let tx = FrameTransaction::decode(&self.raw).ok()?;
+        tx.validate_static()
+            .ok()?
+            .charged_fee(gas_used, U256::from(base_fee), U256::ZERO)
+            .ok()
+    }
+
     pub fn raw(&self) -> &Bytes {
         &self.raw
     }
@@ -314,6 +326,40 @@ mod tests {
     use crate::{L2Envelope, ZkEnvelope, ZksyncOsEncode};
     use alloy::consensus::transaction::SignerRecoverable;
     use zksync_os_interface::traits::EncodedTx;
+    #[test]
+    fn exact_final_fee_preserves_tight_cap_and_nonintegral_average() {
+        use alloy::rlp::{Encodable, PayloadView};
+        let original = alloy::hex::decode(
+            include_str!("../../tests/fixtures/eip8141-proxy-install.hex").trim(),
+        )
+        .unwrap();
+        let limit = FrameEnvelope::parse_general(original.clone().into())
+            .unwrap()
+            .gas_limit();
+        let cap = limit + 37;
+        let charged = limit / 2 - 100;
+        let mut fee = vec![];
+        alloy::rlp::encode_list::<_, u64>(&[cap, 4], &mut fee);
+        let PayloadView::List(mut fields) = Header::decode_raw(&mut &original[1..]).unwrap() else {
+            panic!("expected frame list")
+        };
+        fields[5] = &fee;
+        let mut raw = vec![6];
+        Header {
+            list: true,
+            payload_length: fields.iter().map(|f| f.len()).sum(),
+        }
+        .encode(&mut raw);
+        for field in fields {
+            raw.extend_from_slice(field);
+        }
+        let frame = FrameEnvelope::parse_general(raw.into()).unwrap();
+        assert_eq!(frame.effective_gas_price(Some(1)), 1);
+        assert_eq!(frame.charged_fee(1, charged), Some(U256::from(cap)));
+        assert_eq!(cap / charged, 2);
+        assert_ne!(cap % charged, 0);
+    }
+
     #[test]
     fn canonical_frame_uses_the_eels_wallet_id_across_wire_and_storage() {
         let bytes = Bytes::from(

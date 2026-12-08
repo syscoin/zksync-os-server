@@ -79,7 +79,9 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
                 .repository()
                 .get_transaction_meta(tx_hash)?
                 .ok_or(EthError::BlockNotFound(block_id))?;
-            total_fees += U256::from(meta.gas_used) * U256::from(meta.effective_gas_price);
+            total_fees += meta.frame_fee_paid.unwrap_or_else(|| {
+                U256::from(meta.gas_used) * U256::from(meta.effective_gas_price)
+            });
         }
         Ok(BlockDetails {
             block: OtsSlimBlock {
