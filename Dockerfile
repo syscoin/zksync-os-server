@@ -20,12 +20,14 @@ ENV LIBCLANG_PATH=/usr/lib/llvm-19/lib
 ENV LD_LIBRARY_PATH=${LIBCLANG_PATH}:${LD_LIBRARY_PATH}
 
 COPY --from=planner /app/recipe.json recipe.json
+# cargo-chef omits local registry patches outside the workspace from its recipe.
+COPY compat/ compat/
 # Build dependencies (this is the caching Docker layer)
 RUN cargo chef cook --bin zksync-os-server --release --features gcp --recipe-path recipe.json
 
 # Build application
 COPY . .
-RUN cargo build --release --bin zksync-os-server --features gcp
+RUN cargo build --locked --release --bin zksync-os-server --features gcp
 
 #################################
 # -------- Runtime -------------#
