@@ -1,5 +1,7 @@
 mod envelope;
+mod frame;
 pub use envelope::ZkReceiptEnvelope;
+pub use frame::{FrameGas, FrameOutcome, FrameReceiptData};
 
 use crate::log::L2ToL1Log;
 use alloy::consensus::private::alloy_rlp;
@@ -28,13 +30,15 @@ pub struct ZkReceipt<T = Log, U = L2ToL1Log> {
     pub logs: Vec<T>,
     /// L2 to L1 logs generated within this transaction.
     pub l2_to_l1_logs: Vec<U>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<FrameReceiptData<T>>,
 }
 
 impl<T, U> ZkReceipt<T, U> {
     /// Converts the receipt's log type by applying a function to each log.
     ///
     /// Returns the receipt with the new log type
-    pub fn map_logs<X, Y>(
+    pub fn map_logs<X: Clone, Y>(
         self,
         logs_f: impl FnMut(T) -> X,
         l2_to_l1_logs_f: impl FnMut(U) -> Y,
@@ -44,11 +48,25 @@ impl<T, U> ZkReceipt<T, U> {
             cumulative_gas_used,
             logs,
             l2_to_l1_logs,
+            frames,
         } = self;
+        let (logs, frames) = match frames {
+            Some(frames) => {
+                let frames = frames.map_logs(logs_f);
+                let logs = frames
+                    .frame_receipts
+                    .iter()
+                    .flat_map(|fr| fr.logs.iter().cloned())
+                    .collect();
+                (logs, Some(frames))
+            }
+            None => (logs.into_iter().map(logs_f).collect(), None),
+        };
         ZkReceipt {
             status,
             cumulative_gas_used,
-            logs: logs.into_iter().map(logs_f).collect(),
+            logs,
+            frames,
             l2_to_l1_logs: l2_to_l1_logs.into_iter().map(l2_to_l1_logs_f).collect(),
         }
     }
@@ -167,6 +185,7 @@ impl<T: Decodable, U: Decodable> ZkReceipt<T, U> {
                 cumulative_gas_used,
                 logs,
                 l2_to_l1_logs,
+                frames: None,
             },
             logs_bloom,
         })

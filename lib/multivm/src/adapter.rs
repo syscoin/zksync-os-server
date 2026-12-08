@@ -56,6 +56,36 @@ impl<T: TxSource> TxSource for AbiTxSource<T> {
     }
 }
 
+/// Keep the guest's original attempt indices across both rejected and accepted entries.
+/// A type byte identifies a frame only on the RLP path.
+pub(super) struct FrameAttempts<T> {
+    source: T,
+    next_index: usize,
+    pub(super) indices: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
+}
+
+impl<T> FrameAttempts<T> {
+    pub(super) fn new(source: T) -> Self {
+        Self {
+            source,
+            next_index: 0,
+            indices: Default::default(),
+        }
+    }
+}
+
+impl<T: TxSource> TxSource for FrameAttempts<T> {
+    fn get_next_tx(&mut self) -> NextTxResponse {
+        let response = self.source.get_next_tx();
+        if let NextTxResponse::Tx(tx) = &response {
+            if matches!(tx, EncodedTx::Rlp(bytes, _) if bytes.first() == Some(&6)) {
+                self.indices.borrow_mut().push(self.next_index);
+            }
+            self.next_index += 1;
+        }
+        response
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

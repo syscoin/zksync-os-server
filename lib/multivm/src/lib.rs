@@ -28,6 +28,7 @@ macro_rules! into_legacy_block_output {
         BlockOutput {
             header: output.header,
             tx_results: output.tx_results,
+            frame_receipts: Default::default(),
             storage_writes: output.storage_writes,
             account_diffs: output.account_diffs,
             published_preimages: output.published_preimages,
@@ -43,6 +44,7 @@ macro_rules! into_pubdata_used_block_output {
         BlockOutput {
             header: output.header,
             tx_results: output.tx_results,
+            frame_receipts: Default::default(),
             storage_writes: output.storage_writes,
             account_diffs: output.account_diffs,
             published_preimages: output.published_preimages,
@@ -61,7 +63,7 @@ pub fn run_block<
     Validator: AnyTxValidator,
 >(
     block_context: BlockContext,
-    storage: Storage,
+    mut storage: Storage,
     preimage_source: PreimgSrc,
     tx_source: TrSrc,
     tx_result_callback: TrCallback,
@@ -168,24 +170,57 @@ pub fn run_block<
                 .map(|o| into_pubdata_used_block_output!(o))
         }
         ExecutionVersion::V8 => {
+            use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
+            let chain_id = block_context.chain_id;
+            let profile = if chain_id == 31337 {
+                let key = alloy::primitives::B256::from(frame_profile::marker_key().as_u8_array());
+                frame_profile::from_marker(chain_id, storage.read(key).unwrap_or_default().0)
+            } else {
+                FrameProfile::Disabled
+            };
+            let source = adapter::FrameAttempts::new(tx_source);
+            let frame_attempts = source.indices.clone();
             let chain_config = zksync_os_native_pig::v33_chain_config(block_context.chain_id)?;
             let object = RunBlockForwardV8 {
                 fri_verifier_artifacts: None,
             };
             object
-                .run_block(
+                .run_block_with_frame_receipts(
                     chain_config,
                     block_context,
                     storage,
                     preimage_source,
-                    tx_source,
+                    source,
                     NoFriProofSidecar,
                     tx_result_callback,
                     tracer,
                     validator,
                 )
                 .map_err(|err| anyhow::anyhow!(err))
-                .map(|o| into_pubdata_used_block_output!(o))
+                .and_then(|(output, receipts)| {
+                    let mut block = into_pubdata_used_block_output!(output);
+                    let attempts = frame_attempts.borrow();
+                    let admitted = attempts
+                        .iter()
+                        .copied()
+                        .filter(|i| block.tx_results.get(*i).is_some_and(Result::is_ok));
+                    match profile {
+                        FrameProfile::Canonical => anyhow::ensure!(
+                            admitted.eq(receipts.iter().map(|(i, _)| *i)),
+                            "general frame receipt set differs from admitted frame transactions"
+                        ),
+                        FrameProfile::Legacy => anyhow::ensure!(
+                            receipts.is_empty(),
+                            "legacy guest produced a canonical frame receipt"
+                        ),
+                        FrameProfile::Disabled | FrameProfile::Unsupported => anyhow::ensure!(
+                            admitted.count() == 0 && receipts.is_empty(),
+                            "inactive frame profile admitted a frame transaction"
+                        ),
+                    }
+                    block.attach_frame_receipts(receipts)?;
+                    Ok(block)
+                })
         }
     }?;
     output.assert_pubdata_form_for_execution(execution_version);

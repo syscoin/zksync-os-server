@@ -13,7 +13,7 @@ mod log;
 pub use log::{L2_TO_L1_TREE_SIZE, L2ToL1Log};
 
 mod receipt;
-pub use receipt::{ZkReceipt, ZkReceiptEnvelope};
+pub use receipt::{FrameGas, FrameOutcome, FrameReceiptData, ZkReceipt, ZkReceiptEnvelope};
 
 mod transaction;
 pub use transaction::{

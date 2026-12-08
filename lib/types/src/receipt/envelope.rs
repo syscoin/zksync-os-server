@@ -83,7 +83,7 @@ impl<T, U> ZkReceiptEnvelope<T, U> {
     /// Converts the receipt's log type by applying a function to each log.
     ///
     /// Returns the receipt with the new log type.
-    pub fn map_logs<X, Y>(
+    pub fn map_logs<X: Clone, Y>(
         self,
         logs_f: impl FnMut(T) -> X,
         l2_to_l1_logs_f: impl FnMut(U) -> Y,
@@ -285,12 +285,21 @@ where
 impl ZkReceiptEnvelope {
     /// Get the length of the inner receipt in the 2718 encoding.
     pub fn inner_length(&self) -> usize {
-        self.as_receipt_with_bloom().unwrap().length()
+        self.frame_payload_length().map_or_else(
+            || self.as_receipt_with_bloom().unwrap().length(),
+            |n| {
+                alloy::rlp::Header {
+                    list: true,
+                    payload_length: n,
+                }
+                .length_with_payload()
+            },
+        )
     }
 
     /// Calculate the length of the rlp payload of the network encoded receipt.
     pub fn rlp_payload_length(&self) -> usize {
-        let length = self.as_receipt_with_bloom().unwrap().length();
+        let length = self.inner_length();
         match self {
             Self::Legacy(_) => length,
             _ => length + 1,
@@ -343,6 +352,10 @@ impl Encodable2718 for ZkReceiptEnvelope {
     }
 
     fn encode_2718(&self, out: &mut dyn BufMut) {
+        if let Some(len) = self.frame_payload_length() {
+            self.encode_frame(len, out);
+            return;
+        }
         match self.type_flag() {
             None => {}
             Some(ty) => out.put_u8(ty),

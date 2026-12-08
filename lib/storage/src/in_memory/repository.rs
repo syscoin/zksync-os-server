@@ -75,6 +75,7 @@ impl RepositoryInMemory {
             .map(|tx| TxHash::from(tx.hash().0))
             .collect();
 
+        let mut frame_receipts = std::mem::take(&mut block_output.frame_receipts);
         // Drop rejected transactions from the block output
         block_output.tx_results.retain(|result| result.is_ok());
 
@@ -92,6 +93,7 @@ impl RepositoryInMemory {
                 tx_index,
                 log_index,
                 cumulative_gas_used,
+                frame_receipts.remove(&tx_index),
                 tx,
             ));
             log_index += stored_tx.receipt.logs().len() as u64;
@@ -144,8 +146,14 @@ impl RepositoryInMemory {
         // Add data to repositories.
         let transaction_receipts_latency_observer =
             REPOSITORIES_METRICS.insert_block[&"transaction_receipts"].start();
-        self.transaction_receipt_repository
-            .insert(stored_txs.iter());
+        // System transactions can share a sender and nonce. Match RocksDB's block order.
+        self.transaction_receipt_repository.insert(
+            block
+                .body
+                .transactions
+                .iter()
+                .map(|hash| (hash, &stored_txs[hash])),
+        );
         let transaction_receipts_latency = transaction_receipts_latency_observer.observe();
 
         let block_receipt_latency_observer =
@@ -299,16 +307,13 @@ impl BlockReceiptRepository {
 
 /// Thread-safe in-memory repository of transaction receipts, keyed by transaction hash.
 ///
-/// Retains all inserted receipts indefinitely. Internally uses a lock-free
-/// DashMap to allow concurrent inserts and lookups.
-///
-/// todo: unbounded memory use
+/// Persisted entries are evicted after RocksDB publishes the block.
 #[derive(Clone, Debug)]
 struct TransactionReceiptRepository {
     /// Map from tx hash → (tx, receipt, meta).
     tx_data: Arc<DashMap<TxHash, Arc<StoredTxData>>>,
-    /// Map from (sender, nonce) → tx hash.
-    sender_nonce_index: Arc<DashMap<(Address, TxNonce), TxHash>>,
+    /// The inclusion height distinguishes an identical hash reinserted while pruning.
+    sender_nonce_index: Arc<DashMap<(Address, TxNonce), (BlockNumber, TxHash)>>,
 }
 
 impl TransactionReceiptRepository {
@@ -330,7 +335,8 @@ impl TransactionReceiptRepository {
             let sender = data.tx.signer();
             let nonce = data.tx.nonce();
             self.tx_data.insert(*tx_hash, data.clone());
-            self.sender_nonce_index.insert((sender, nonce), *tx_hash);
+            self.sender_nonce_index
+                .insert((sender, nonce), (data.meta.block_number, *tx_hash));
         }
     }
 
@@ -380,7 +386,7 @@ impl TransactionReceiptRepository {
     ) -> Option<TxHash> {
         self.sender_nonce_index
             .get(&(sender, nonce))
-            .map(|tx_hash| *tx_hash)
+            .map(|entry| entry.value().1)
     }
 
     /// Removes tx data for `tx_hashes`, but only entries still owned by `block_number` -
@@ -389,8 +395,15 @@ impl TransactionReceiptRepository {
     /// block still needs for persistence).
     pub fn remove_by_hashes(&self, tx_hashes: &[TxHash], block_number: BlockNumber) {
         for tx_hash in tx_hashes {
-            self.tx_data
-                .remove_if(tx_hash, |_, data| data.meta.block_number <= block_number);
+            if let Some((_, data)) = self
+                .tx_data
+                .remove_if(tx_hash, |_, data| data.meta.block_number <= block_number)
+            {
+                self.sender_nonce_index
+                    .remove_if(&(data.tx.signer(), data.tx.nonce()), |_, entry| {
+                        *entry == (data.meta.block_number, *tx_hash)
+                    });
+            }
         }
     }
 
@@ -411,31 +424,35 @@ fn transaction_to_api_data(
     index: usize,
     number_of_logs_before_this_tx: u64,
     cumulative_gas_used_before_this_tx: u64,
+    frame_receipt: Option<ZkReceiptEnvelope>,
     tx: ZkTransaction,
 ) -> StoredTxData {
     let tx_output = block_output.tx_results[index].as_ref().ok().unwrap();
 
-    let l2_to_l1_logs = tx_output
-        .l2_to_l1_logs
-        .iter()
-        .map(|l2_to_l1_log| L2ToL1Log {
-            l2_shard_id: l2_to_l1_log.log.l2_shard_id,
-            is_service: l2_to_l1_log.log.is_service,
-            tx_number_in_block: l2_to_l1_log.log.tx_number_in_block,
-            sender: l2_to_l1_log.log.sender,
-            key: l2_to_l1_log.log.key,
-            value: l2_to_l1_log.log.value,
-        })
-        .collect();
-    let receipt = ZkReceiptEnvelope::from_typed(
-        tx.tx_type(),
-        ZkReceipt {
-            status: matches!(tx_output.execution_result, ExecutionResult::Success(_)).into(),
-            cumulative_gas_used: cumulative_gas_used_before_this_tx + tx_output.gas_used,
-            logs: tx_output.logs.clone(),
-            l2_to_l1_logs,
-        },
-    );
+    let receipt = frame_receipt.unwrap_or_else(|| {
+        let l2_to_l1_logs = tx_output
+            .l2_to_l1_logs
+            .iter()
+            .map(|l2_to_l1_log| L2ToL1Log {
+                l2_shard_id: l2_to_l1_log.log.l2_shard_id,
+                is_service: l2_to_l1_log.log.is_service,
+                tx_number_in_block: l2_to_l1_log.log.tx_number_in_block,
+                sender: l2_to_l1_log.log.sender,
+                key: l2_to_l1_log.log.key,
+                value: l2_to_l1_log.log.value,
+            })
+            .collect();
+        ZkReceiptEnvelope::from_typed(
+            tx.tx_type(),
+            ZkReceipt {
+                frames: None,
+                status: matches!(tx_output.execution_result, ExecutionResult::Success(_)).into(),
+                cumulative_gas_used: cumulative_gas_used_before_this_tx + tx_output.gas_used,
+                logs: tx_output.logs.clone(),
+                l2_to_l1_logs,
+            },
+        )
+    });
     let meta = TxMeta {
         block_hash: block_output.hash(),
         block_number: block_output.header.number,
@@ -480,6 +497,7 @@ mod tests {
             }
             .seal_slow(),
             tx_results: vec![Ok(tx_output)],
+            frame_receipts: Default::default(),
             storage_writes: vec![],
             account_diffs: vec![],
             published_preimages: vec![],
@@ -521,8 +539,80 @@ mod tests {
             .get_block_and_transactions_by_number(2)
             .expect("later block lost its tx data when the earlier block was persisted");
 
+        assert_eq!(
+            repository
+                .get_transaction_hash_by_sender_nonce(tx.signer(), tx.nonce())
+                .unwrap(),
+            Some(*tx.hash())
+        );
+
         // The later block's removal does drop the tx data.
         repository.remove_block_and_transactions(2, &later.body.transactions);
         assert!(repository.get_transaction(*tx.hash()).unwrap().is_none());
+        assert_eq!(
+            repository
+                .get_transaction_hash_by_sender_nonce(tx.signer(), tx.nonce())
+                .unwrap(),
+            None
+        );
+    }
+    #[test]
+    fn sender_nonce_replacement_survives_cache_eviction_and_remains_in_rocksdb() {
+        use crate::{db::RepositoryDb, lazy::RepositoryManager};
+        let dir = tempfile::tempdir().unwrap();
+        let genesis = Sealed::new_unchecked(
+            alloy::consensus::Block::<TxHash>::default(),
+            BlockHash::ZERO,
+        );
+        let db = RepositoryDb::new_for_cache_test(dir.path(), &genesis);
+        let repository = RepositoryInMemory::new(genesis);
+        let first = ZkTransaction::from(SystemTxEnvelope::set_sl_chain_id(9, 0));
+        let replacement = ZkTransaction::from(SystemTxEnvelope::set_sl_chain_id(10, 0));
+        let (sender, nonce) = (first.signer(), first.nonce());
+        assert_eq!((replacement.signer(), replacement.nonce()), (sender, nonce));
+        assert_ne!(first.hash(), replacement.hash());
+        let earlier_in_block = ZkTransaction::from(SystemTxEnvelope::set_sl_chain_id(8, 0));
+        let (mut output, mut txs) = block_with_tx(1, &first);
+        output.tx_results.push(output.tx_results[0].clone());
+        txs.insert(0, earlier_in_block);
+        let (block1, _) = repository.populate_in_memory(output, txs);
+        assert_eq!(
+            repository
+                .get_transaction_hash_by_sender_nonce(sender, nonce)
+                .unwrap(),
+            Some(*first.hash())
+        );
+        let (output, txs) = block_with_tx(2, &replacement);
+        let (block2, _) = repository.populate_in_memory(output, txs);
+        let (_, older_txs) = repository.get_block_and_transactions_by_number(1).unwrap();
+        db.write_block(&block1, &older_txs);
+        repository.remove_block_and_transactions(1, &block1.body.transactions);
+        assert_eq!(
+            repository
+                .get_transaction_hash_by_sender_nonce(sender, nonce)
+                .unwrap(),
+            Some(*replacement.hash())
+        );
+
+        let (_, newer_txs) = repository.get_block_and_transactions_by_number(2).unwrap();
+        db.write_block(&block2, &newer_txs);
+        repository.remove_block_and_transactions(2, &block2.body.transactions);
+        assert_eq!(
+            repository
+                .get_transaction_hash_by_sender_nonce(sender, nonce)
+                .unwrap(),
+            None
+        );
+        let historical = RepositoryManager::from_db(2, db);
+        assert_eq!(
+            historical
+                .get_transaction_hash_by_sender_nonce(sender, nonce)
+                .unwrap(),
+            Some(*replacement.hash())
+        );
+        assert_eq!(
+            historical.get_transaction(*replacement.hash()).unwrap(),
+            Some(replacement)
+        );
     }
 }
