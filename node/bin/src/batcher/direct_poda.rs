@@ -110,28 +110,84 @@ impl Core {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicationAction {
+    FundOrRecover,
+    RelaySaved,
+    WaitForPublisher(B256),
+    Wait,
+    Complete,
+}
+
+fn is_core_error(error: &str, code: i64, message: &str) -> bool {
+    let payload = error.strip_prefix("RPC error: ").or_else(|| {
+        error
+            .strip_prefix("HTTP error: ")?
+            .split_once(" returned body: ")
+            .map(|(_, body)| body)
+    });
+    let Some(reply) = payload.and_then(|json| serde_json::from_str::<Value>(json).ok()) else {
+        return false;
+    };
+    let error = reply.get("error").unwrap_or(&reply);
+    error["code"].as_i64() == Some(code) && error["message"].as_str() == Some(message)
+}
+
 #[async_trait::async_trait]
 trait CorePublication {
-    async fn state(&self, id: B256) -> anyhow::Result<BlobFinalityState>;
+    async fn state(&self, id: B256) -> anyhow::Result<PublicationAction>;
     async fn submit(&self, id: B256, data: &[u8]) -> anyhow::Result<Option<B256>>;
 }
 
 #[async_trait::async_trait]
 impl CorePublication for Core {
-    async fn state(&self, id: B256) -> anyhow::Result<BlobFinalityState> {
+    async fn state(&self, id: B256) -> anyhow::Result<PublicationAction> {
         let id_hex = hex::encode(id);
         let response = match self.rpc.call("getnevmblobdata", &[json!(id_hex)]).await {
             Ok(response) => response,
             Err(error)
-                if error.to_string().contains(&format!(
-                    "Could not find blob information for versionhash {id_hex}"
-                )) =>
+                if is_core_error(
+                    &error.to_string(),
+                    -32602,
+                    &format!("Could not find blob information for versionhash {id_hex}"),
+                ) =>
             {
-                return Ok(BlobFinalityState::Missing);
+                return Ok(PublicationAction::FundOrRecover);
             }
             Err(error) => return Err(anyhow::Error::from_boxed(error)),
         };
-        receipt_state(&response, id)
+        match receipt_state(&response, id)? {
+            BlobFinalityState::Finalized => return Ok(PublicationAction::Complete),
+            BlobFinalityState::Confirmed { .. } => return Ok(PublicationAction::Wait),
+            BlobFinalityState::Unconfirmed => {}
+            _ => anyhow::bail!("unexpected Core receipt state for {id}"),
+        }
+
+        // SYSCOIN: Core retains the first writer's txid even after eviction. A
+        // different publisher can also have a live transaction for the same bytes.
+        let observed = core_hash(
+            response["txid"]
+                .as_str()
+                .context("unmined PoDA receipt lacks txid")?,
+        )?;
+        anyhow::ensure!(observed != B256::ZERO, "unmined PoDA receipt has zero txid");
+        if self.in_mempool(observed).await? {
+            return Ok(PublicationAction::Wait);
+        }
+        let bytes = match std::fs::read(self.signed_path(id)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(PublicationAction::WaitForPublisher(observed));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !bytes.is_empty() {
+            let signed = self.read_signed(id, &bytes)?;
+            if signed.txid != observed && self.in_mempool(signed.txid).await? {
+                return Ok(PublicationAction::Wait);
+            }
+        }
+        Ok(PublicationAction::RelaySaved)
     }
 
     async fn submit(&self, id: B256, data: &[u8]) -> anyhow::Result<Option<B256>> {
@@ -172,6 +228,43 @@ fn persist(path: &Path, bytes: &[u8], replace: bool) -> anyhow::Result<()> {
 }
 
 impl Core {
+    fn signed_path(&self, id: B256) -> PathBuf {
+        self.journal
+            .join(format!("{}-{}", hex::encode(self.genesis), hex::encode(id)))
+    }
+
+    fn read_signed(&self, id: B256, bytes: &[u8]) -> anyhow::Result<SignedPublication> {
+        let signed: SignedPublication = serde_json::from_slice(bytes)?;
+        anyhow::ensure!(
+            signed.genesis == self.genesis
+                && signed.wallet == self.rpc.wallet_name()
+                && signed.id == id
+                && signed.txid != B256::ZERO
+                && !hex::decode(&signed.hex)?.is_empty(),
+            "signed PoDA journal identity mismatch"
+        );
+        Ok(signed)
+    }
+
+    async fn in_mempool(&self, txid: B256) -> anyhow::Result<bool> {
+        match self
+            .rpc
+            .call("getmempoolentry", &[json!(hex::encode(txid))])
+            .await
+        {
+            Ok(entry) => {
+                anyhow::ensure!(
+                    entry["vsize"].as_u64().is_some_and(|v| v > 0),
+                    "invalid mempool entry for {txid}"
+                );
+                Ok(true)
+            }
+            Err(e) if is_core_error(&e.to_string(), -5, "Transaction not in mempool") => Ok(false),
+            Err(e) => Err(anyhow::Error::from_boxed(e))
+                .with_context(|| format!("check PoDA mempool txid {txid}")),
+        }
+    }
+
     async fn submit_journaled(&self, id: B256, data: &[u8]) -> anyhow::Result<()> {
         let lease = std::fs::File::options()
             .read(true)
@@ -231,17 +324,26 @@ impl Core {
                 && pending.id == id,
             "pending PoDA publication identity mismatch"
         );
-        if self.state(id).await? != BlobFinalityState::Missing {
+        let action = self.state(id).await?;
+        if matches!(
+            action,
+            PublicationAction::WaitForPublisher(_)
+                | PublicationAction::Wait
+                | PublicationAction::Complete
+        ) {
             return Ok(());
         }
-        let path = self
-            .journal
-            .join(format!("{}-{}", hex::encode(self.genesis), hex::encode(id)));
+        let path = self.signed_path(id);
         let signed = loop {
             let legacy = match std::fs::read(&path) {
                 Ok(bytes) if bytes.is_empty() => true,
-                Ok(bytes) => break serde_json::from_slice::<SignedPublication>(&bytes)?,
-                Err(error) if error.kind() == ErrorKind::NotFound => false,
+                Ok(bytes) => break self.read_signed(id, &bytes)?,
+                Err(error)
+                    if error.kind() == ErrorKind::NotFound
+                        && action == PublicationAction::FundOrRecover =>
+                {
+                    false
+                }
                 Err(error) => return Err(error.into()),
             };
             // SYSCOIN: An empty legacy claim cannot identify the paying wallet. Core must
@@ -270,11 +372,23 @@ impl Core {
                     .into(),
             };
             anyhow::ensure!(
-                signed.id == id && !hex::decode(&signed.hex)?.is_empty(),
+                signed.id == id
+                    && signed.txid != B256::ZERO
+                    && !hex::decode(&signed.hex)?.is_empty(),
                 "invalid prepared PoDA publication"
             );
             match persist(&path, &serde_json::to_vec(&signed)?, legacy) {
-                Ok(()) => break signed,
+                Ok(()) => {
+                    // Recover-only may return our wallet's live txid while Core reports a
+                    // different first writer. Recheck it before replaying the legacy claim.
+                    if legacy
+                        && action == PublicationAction::RelaySaved
+                        && self.in_mempool(signed.txid).await?
+                    {
+                        return Ok(());
+                    }
+                    break signed;
+                }
                 Err(error)
                     if !legacy
                         && error
@@ -286,16 +400,10 @@ impl Core {
                 Err(error) => return Err(error),
             }
         };
-        anyhow::ensure!(
-            signed.genesis == self.genesis
-                && signed.wallet == self.rpc.wallet_name()
-                && signed.id == id,
-            "signed PoDA journal identity mismatch"
-        );
         // SYSCOIN: Core checks the stored txid and the signed output against the exact
         // sidecar before relay. Every retry uses the same signed inputs and fee.
         std::fs::File::open(&self.journal)?.sync_all()?;
-        let result = self
+        let relay = self
             .rpc
             .call_wallet(
                 "syscoinrelaynevmblob",
@@ -305,8 +413,34 @@ impl Core {
                     json!(pending.data),
                 ],
             )
-            .await
-            .map_err(anyhow::Error::from_boxed)?;
+            .await;
+        let result = match relay {
+            Ok(result) => result,
+            Err(error) => {
+                // SYSCOIN: Mining can race the mempool lookup. Core wraps several relay
+                // errors alike, so only an independently mined receipt resolves the race.
+                let error = anyhow::Error::from_boxed(error);
+                let receipt = self
+                    .rpc
+                    .call("getnevmblobdata", &[json!(hex::encode(id))])
+                    .await;
+                match receipt {
+                    Ok(receipt) => match receipt_state(&receipt, id)
+                        .with_context(|| format!("after PoDA relay failed: {error}"))?
+                    {
+                        BlobFinalityState::Confirmed { .. } | BlobFinalityState::Finalized => {
+                            return Ok(());
+                        }
+                        _ => return Err(error),
+                    },
+                    Err(lookup) => {
+                        return Err(error).context(format!(
+                            "PoDA relay failed, subsequent receipt lookup: {lookup}"
+                        ));
+                    }
+                }
+            }
+        };
         anyhow::ensure!(
             core_hash(result.as_str().context("missing relayed txid")?)? == signed.txid,
             "Core relayed a different transaction"
@@ -323,21 +457,27 @@ fn receipt_state(receipt: &Value, id: B256) -> anyhow::Result<BlobFinalityState>
             .context("missing Core blob versionhash")?,
     )?;
     anyhow::ensure!(observed == id, "Core receipt identifies a different blob");
-    if receipt["chainlock"].as_bool() == Some(true) {
-        anyhow::ensure!(
-            receipt["height"].as_u64().is_some()
-                && receipt["blockhash"]
-                    .as_str()
-                    .is_some_and(|s| core_hash(s).is_ok_and(|hash| hash != B256::ZERO)),
-            "ChainLocked Core receipt lacks a mined block"
-        );
+    let locked = receipt
+        .get("chainlock")
+        .map(|v| v.as_bool().context("invalid Core chainlock flag"))
+        .transpose()?
+        .unwrap_or(false);
+    if !locked && receipt.get("blockhash").is_none() && receipt.get("height").is_none() {
+        return Ok(BlobFinalityState::Unconfirmed);
+    }
+    anyhow::ensure!(
+        receipt["height"].as_u64().is_some()
+            && receipt["blockhash"]
+                .as_str()
+                .is_some_and(|s| core_hash(s).is_ok_and(|hash| hash != B256::ZERO)),
+        "Core receipt lacks a valid mined block"
+    );
+    if locked {
         Ok(BlobFinalityState::Finalized)
-    } else if receipt["height"].as_u64().is_some() {
+    } else {
         Ok(BlobFinalityState::Confirmed {
             confirmations: None,
         })
-    } else {
-        Ok(BlobFinalityState::Unconfirmed)
     }
 }
 
@@ -347,12 +487,14 @@ pub(super) async fn publish(
     blobs: &SyscoinPodaBlobs,
 ) -> anyhow::Result<()> {
     let core = Core::connect(config).await?;
+    let mut foreign = None;
     tokio::time::timeout(
         config.finality_timeout,
-        publish_and_wait(&core, opening, blobs, config.poll_interval),
-    )
-    .await
-    .context("timed out waiting for ChainLocked Core PoDA")?
+        publish_and_wait(&core, opening, blobs, config.poll_interval, &mut foreign),
+    ).await.with_context(|| match foreign {
+        Some((id,txid)) => format!("timed out waiting for ChainLocked Core PoDA {id}: recorded txid {txid} left the mempool and no local signed claim was available"),
+        None => "timed out waiting for ChainLocked Core PoDA".to_owned(),
+    })?
 }
 
 async fn publish_and_wait(
@@ -360,6 +502,7 @@ async fn publish_and_wait(
     opening: &[u8],
     blobs: &SyscoinPodaBlobs,
     interval: Duration,
+    foreign: &mut Option<(B256, B256)>,
 ) -> anyhow::Result<()> {
     let ids = blobs
         .chunks()
@@ -373,18 +516,32 @@ async fn publish_and_wait(
                 .all(|(chunk, id)| chunk == id.as_slice()),
         "ordered PoDA IDs differ from the guest opening"
     );
+    let mut retries = vec![(tokio::time::Instant::now(), interval); ids.len()];
     loop {
         let mut all_final = true;
-        for (id, chunk) in ids.iter().zip(blobs.chunks()) {
-            match core.state(*id).await? {
-                BlobFinalityState::Finalized => continue,
-                BlobFinalityState::Missing => {
+        for ((id, chunk), (next_attempt, delay)) in ids.iter().zip(blobs.chunks()).zip(&mut retries)
+        {
+            let action = core.state(*id).await?;
+            if let PublicationAction::WaitForPublisher(txid) = action {
+                *foreign = Some((*id, txid));
+            } else if foreign.is_some_and(|(waiting, _)| waiting == *id) {
+                *foreign = None;
+            }
+            match action {
+                PublicationAction::Complete => continue,
+                PublicationAction::FundOrRecover | PublicationAction::RelaySaved
+                    if tokio::time::Instant::now() >= *next_attempt =>
+                {
                     if let Some(observed) = core.submit(*id, chunk).await? {
                         anyhow::ensure!(
                             observed == *id,
                             "Core returned a different PoDA version hash"
                         );
                     }
+                    *next_attempt = tokio::time::Instant::now() + *delay;
+                    *delay = delay
+                        .saturating_mul(2)
+                        .min(interval.max(Duration::from_secs(30)));
                 }
                 _ => {}
             }
@@ -403,14 +560,14 @@ mod tests {
     use std::{collections::VecDeque, sync::Mutex};
 
     struct FakeCore {
-        observations: Mutex<VecDeque<(B256, BlobFinalityState)>>,
+        observations: Mutex<VecDeque<(B256, PublicationAction)>>,
         submissions: Mutex<Vec<B256>>,
         wrong_response: bool,
     }
 
     #[async_trait::async_trait]
     impl CorePublication for FakeCore {
-        async fn state(&self, id: B256) -> anyhow::Result<BlobFinalityState> {
+        async fn state(&self, id: B256) -> anyhow::Result<PublicationAction> {
             let (expected, state) = self
                 .observations
                 .lock()
@@ -444,7 +601,9 @@ mod tests {
 
     #[tokio::test]
     async fn resumes_in_order_and_waits_for_both_chainlocks() {
-        use BlobFinalityState::{Finalized, Missing, Unconfirmed};
+        use PublicationAction::{
+            Complete as Finalized, FundOrRecover as Missing, Wait as Unconfirmed,
+        };
         let (blobs, [first, second], opening) = two_chunks();
         let core = FakeCore {
             observations: Mutex::new(
@@ -461,7 +620,7 @@ mod tests {
             submissions: Mutex::default(),
             wrong_response: false,
         };
-        publish_and_wait(&core, &opening, &blobs, Duration::ZERO)
+        publish_and_wait(&core, &opening, &blobs, Duration::ZERO, &mut None)
             .await
             .unwrap();
         assert_eq!(*core.submissions.lock().unwrap(), vec![second, second]);
@@ -472,18 +631,24 @@ mod tests {
     async fn rejects_reordered_opening_before_wallet_use_and_wrong_wallet_receipt() {
         let (blobs, [first, second], opening) = two_chunks();
         let core = FakeCore {
-            observations: Mutex::new([(first, BlobFinalityState::Missing)].into()),
+            observations: Mutex::new([(first, PublicationAction::FundOrRecover)].into()),
             submissions: Mutex::default(),
             wrong_response: true,
         };
         assert!(
-            publish_and_wait(&core, &[second.0, first.0].concat(), &blobs, Duration::ZERO)
-                .await
-                .is_err()
+            publish_and_wait(
+                &core,
+                &[second.0, first.0].concat(),
+                &blobs,
+                Duration::ZERO,
+                &mut None
+            )
+            .await
+            .is_err()
         );
         assert!(core.submissions.lock().unwrap().is_empty());
         assert!(
-            publish_and_wait(&core, &opening, &blobs, Duration::ZERO)
+            publish_and_wait(&core, &opening, &blobs, Duration::ZERO, &mut None)
                 .await
                 .is_err()
         );
@@ -743,6 +908,262 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn repeated_evictions_back_off_per_blob() {
+        struct Evicted(Mutex<Vec<tokio::time::Instant>>);
+        #[async_trait::async_trait]
+        impl CorePublication for Evicted {
+            async fn state(&self, _: B256) -> anyhow::Result<PublicationAction> {
+                Ok(if self.0.lock().unwrap().len() < 4 {
+                    PublicationAction::RelaySaved
+                } else {
+                    PublicationAction::Complete
+                })
+            }
+            async fn submit(&self, id: B256, _: &[u8]) -> anyhow::Result<Option<B256>> {
+                self.0.lock().unwrap().push(tokio::time::Instant::now());
+                Ok(Some(id))
+            }
+        }
+        let blobs = SyscoinPodaBlobs::from_pubdata(vec![3, 0, 7]).unwrap();
+        let opening = Blake2s256::digest(blobs.chunks().next().unwrap());
+        let interval = Duration::from_millis(3);
+        let core = Evicted(Mutex::new(Vec::new()));
+        publish_and_wait(&core, &opening, &blobs, interval, &mut None)
+            .await
+            .unwrap();
+        let sent = core.0.into_inner().unwrap();
+        for (i, pair) in sent.windows(2).enumerate() {
+            assert!(pair[1] - pair[0] >= interval * (1 << i));
+        }
+    }
+
+    struct RpcStep(&'static str, Value, Result<Value, (i64, String)>);
+
+    async fn scripted_core(
+        steps: Vec<RpcStep>,
+        dir: &Path,
+        genesis: B256,
+    ) -> (
+        DirectPodaRehearsalConfig,
+        std::sync::Arc<Mutex<VecDeque<RpcStep>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use std::sync::Arc;
+        let steps = Arc::new(Mutex::new(VecDeque::from(steps)));
+        let remaining = steps.clone();
+        let handler = move |Json(req): Json<Value>| {
+            let remaining = remaining.clone();
+            async move {
+                let RpcStep(method, params, reply) = remaining
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected Core call");
+                assert_eq!(req["method"], method);
+                assert_eq!(req["params"], params);
+                match reply {
+                    Ok(value) => (
+                        StatusCode::OK,
+                        Json(json!({"id":1,"result":value,"error":null})),
+                    ),
+                    Err((code, message)) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"id":1,"result":null,"error":{"code":code,"message":message}})),
+                    ),
+                }
+            }
+        };
+        let app = Router::new()
+            .route("/", post(handler.clone()))
+            .route("/wallet/test", post(handler));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = DirectPodaRehearsalConfig {
+            gkr_worker: None,
+            rpc_url: format!("http://{}", socket.local_addr().unwrap()),
+            rpc_user: "test".into(),
+            rpc_password: "test".into(),
+            wallet_name: "test".into(),
+            publication_journal: dir.canonicalize().unwrap(),
+            core_genesis_hash: genesis,
+            settlement_chain_id: 31337,
+            finality_timeout: Duration::from_secs(3),
+            poll_interval: Duration::from_millis(1),
+        };
+        (
+            config,
+            steps,
+            tokio::spawn(async move { axum::serve(socket, app).await.unwrap() }),
+        )
+    }
+
+    fn blob_step(id: B256, txid: B256, height: Option<u64>, locked: bool) -> RpcStep {
+        let mut receipt = json!({"versionhash":hex::encode(id),"txid":hex::encode(txid)});
+        if let Some(height) = height {
+            receipt["height"] = json!(height);
+            receipt["blockhash"] = json!(hex::encode(!txid));
+            receipt["chainlock"] = json!(locked);
+        }
+        RpcStep("getnevmblobdata", json!([hex::encode(id)]), Ok(receipt))
+    }
+
+    fn pool_step(txid: B256, live: bool) -> RpcStep {
+        RpcStep(
+            "getmempoolentry",
+            json!([hex::encode(txid)]),
+            if live {
+                Ok(json!({"vsize":100}))
+            } else {
+                Err((-5, "Transaction not in mempool".into()))
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn reconciles_stale_metadata_and_pending_journal_through_chainlock() {
+        let blobs = SyscoinPodaBlobs::from_pubdata(vec![3, 0, 42]).unwrap();
+        let chunk = blobs.chunks().next().unwrap();
+        let id = B256::from_slice(&Blake2s256::digest(chunk));
+        let genesis = B256::repeat_byte(42);
+        let signed_tx = !id;
+        let other_tx = B256::repeat_byte(21);
+        let dir = tempfile::tempdir().unwrap();
+        let pending = PendingPublication {
+            genesis,
+            wallet: "test".into(),
+            id,
+            data: hex::encode(chunk),
+        };
+        let signed = SignedPublication {
+            genesis,
+            wallet: "test".into(),
+            id,
+            txid: signed_tx,
+            hex: "abcd".into(),
+        };
+        let signed_path = dir
+            .path()
+            .join(format!("{}-{}", hex::encode(genesis), hex::encode(id)));
+        let pending_path = dir
+            .path()
+            .join(format!("{}-pending.json", hex::encode(genesis)));
+        persist(&signed_path, &serde_json::to_vec(&signed).unwrap(), false).unwrap();
+        persist(&pending_path, &serde_json::to_vec(&pending).unwrap(), false).unwrap();
+
+        let steps = vec![
+            RpcStep("getblockhash", json!([0]), Ok(json!(hex::encode(genesis)))),
+            blob_step(id, other_tx, None, false),
+            pool_step(other_tx, false),
+            pool_step(signed_tx, false),
+            blob_step(id, other_tx, None, false),
+            pool_step(other_tx, false),
+            pool_step(signed_tx, false),
+            RpcStep(
+                "syscoinrelaynevmblob",
+                json!(["abcd", hex::encode(signed_tx), hex::encode(chunk)]),
+                Ok(json!(hex::encode(signed_tx))),
+            ),
+            blob_step(id, other_tx, None, false),
+            pool_step(other_tx, false),
+            pool_step(signed_tx, true),
+            blob_step(id, signed_tx, None, false),
+            pool_step(signed_tx, true),
+            blob_step(id, signed_tx, Some(13), false),
+            blob_step(id, signed_tx, Some(13), true),
+            RpcStep("getblockhash", json!([0]), Ok(json!(hex::encode(genesis)))),
+            blob_step(id, signed_tx, None, false),
+            pool_step(signed_tx, false),
+            blob_step(id, signed_tx, None, false),
+            pool_step(signed_tx, false),
+            RpcStep(
+                "syscoinrelaynevmblob",
+                json!(["abcd", hex::encode(signed_tx), hex::encode(chunk)]),
+                Err((
+                    -25,
+                    format!("Cannot relay PoDA transaction {}: ", hex::encode(signed_tx)),
+                )),
+            ),
+            blob_step(id, signed_tx, Some(15), false),
+            blob_step(id, signed_tx, Some(15), true),
+            RpcStep("getblockhash", json!([0]), Ok(json!(hex::encode(genesis)))),
+            blob_step(id, signed_tx, None, false),
+            pool_step(signed_tx, false),
+            blob_step(id, signed_tx, None, false),
+            pool_step(signed_tx, false),
+            RpcStep(
+                "syscoinrelaynevmblob",
+                json!(["abcd", hex::encode(signed_tx), hex::encode(chunk)]),
+                Err((-25, "txn-mempool-conflict".into())),
+            ),
+            blob_step(id, signed_tx, None, false),
+        ];
+        let (config, remaining, server) = scripted_core(steps, dir.path(), genesis).await;
+        publish(&config, id.as_slice(), &blobs).await.unwrap();
+        assert!(!pending_path.exists());
+        publish(&config, id.as_slice(), &blobs).await.unwrap();
+        assert!(!pending_path.exists());
+        let error = publish(&config, id.as_slice(), &blobs).await.unwrap_err();
+        assert!(error.to_string().contains("txn-mempool-conflict"));
+        assert!(pending_path.exists());
+        assert!(remaining.lock().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(&signed_path).unwrap(),
+            serde_json::to_vec(&signed).unwrap()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn foreign_publication_waits_or_fails_explicitly_without_funding() {
+        let blobs = SyscoinPodaBlobs::from_pubdata(vec![3, 0, 21]).unwrap();
+        let id = B256::from_slice(&Blake2s256::digest(blobs.chunks().next().unwrap()));
+        let genesis = B256::repeat_byte(42);
+        let foreign = !id;
+        let genesis_step = || RpcStep("getblockhash", json!([0]), Ok(json!(hex::encode(genesis))));
+        let steps = vec![
+            genesis_step(),
+            blob_step(id, foreign, None, false),
+            pool_step(foreign, true),
+            blob_step(id, foreign, Some(11), false),
+            blob_step(id, foreign, Some(11), true),
+            genesis_step(),
+            blob_step(id, foreign, None, false),
+            pool_step(foreign, false),
+            blob_step(id, foreign, Some(12), true),
+            genesis_step(),
+            blob_step(id, foreign, None, false),
+            RpcStep(
+                "getmempoolentry",
+                json!([hex::encode(foreign)]),
+                Err((-28, "Loading mempool".into())),
+            ),
+            genesis_step(),
+            RpcStep(
+                "getnevmblobdata",
+                json!([hex::encode(id)]),
+                Err((
+                    -1,
+                    format!(
+                        "Could not find blob information for versionhash {}",
+                        hex::encode(id)
+                    ),
+                )),
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let (config, remaining, server) = scripted_core(steps, dir.path(), genesis).await;
+        publish(&config, id.as_slice(), &blobs).await.unwrap();
+        publish(&config, id.as_slice(), &blobs).await.unwrap();
+        let err = publish(&config, id.as_slice(), &blobs).await.unwrap_err();
+        assert!(format!("{err:#}").contains("Loading mempool"));
+        let err = publish(&config, id.as_slice(), &blobs).await.unwrap_err();
+        assert!(err.to_string().contains("Could not find blob"));
+        assert!(remaining.lock().unwrap().is_empty());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        server.abort();
+    }
+
     #[test]
     fn private_nevm_fixture_is_mined_but_has_no_chainlock() {
         let receipt = json!({
@@ -772,6 +1193,6 @@ mod tests {
         receipt["blockhash"] = Value::Null;
         assert!(receipt_state(&receipt, id).is_err());
         receipt["chainlock"] = json!(false);
-        assert!(!receipt_state(&receipt, id).unwrap().is_final());
+        assert!(receipt_state(&receipt, id).is_err());
     }
 }
