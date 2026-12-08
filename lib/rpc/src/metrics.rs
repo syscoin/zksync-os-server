@@ -140,6 +140,8 @@ pub enum TxRejectionReason {
     DecodeFailed,
     /// Transaction signature is invalid.
     InvalidSignature,
+    /// The selected private guest declined frame execution or its fee authorization.
+    FrameRejected,
     /// Node is temporarily not accepting transactions (e.g. syncing).
     NotAccepting,
     /// The executed-gas rate limiter's bank is exhausted.

@@ -160,7 +160,8 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                         .map_err(anyhow::Error::msg)?;
                     let sender = frame.claimed_sender();
                     let recovered = L2Transaction::new_unchecked(L2Envelope::Frame(frame), sender);
-                    let admission = zksync_os_multivm::AdmittedFrame::execute(&recovered, ctx, state)?;
+                    let admission = zksync_os_multivm::AdmittedFrame::execute(&recovered, ctx, state)
+                        .map_err(EthSendRawTransactionError::FrameRejected)?;
                     return Ok((recovered, Some(admission)));
                 }
                 anyhow::ensure!(profile == FrameProfile::Legacy, "unsupported frame profile");
@@ -185,7 +186,11 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             });
             work.await
                 .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?
-                .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?
+                .map_err(|error| {
+                    error
+                        .downcast()
+                        .unwrap_or(EthSendRawTransactionError::InvalidTransactionSignature)
+                })?
         } else {
             let transaction = L2Envelope::decode_2718(&mut tx_bytes.as_ref())
                 .map_err(|_| EthSendRawTransactionError::FailedToDecodeSignedTransaction)?;
@@ -403,6 +408,8 @@ pub enum EthSendRawTransactionError {
     /// When the transaction signature is invalid
     #[error("invalid transaction signature")]
     InvalidTransactionSignature,
+    #[error("frame transaction rejected: {0}")]
+    FrameRejected(#[source] anyhow::Error),
     /// When the node is not accepting new transactions
     #[error("{}", .0.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("; "))]
     NotAcceptingTransactions(Vec<NotAcceptingReason>),
@@ -439,6 +446,7 @@ impl From<&EthSendRawTransactionError> for TxRejectionReason {
         match err {
             EthSendRawTransactionError::FailedToDecodeSignedTransaction => Self::DecodeFailed,
             EthSendRawTransactionError::InvalidTransactionSignature => Self::InvalidSignature,
+            EthSendRawTransactionError::FrameRejected(_) => Self::FrameRejected,
             EthSendRawTransactionError::NotAcceptingTransactions(_)
             | EthSendRawTransactionError::PrivateVerificationBusy
             | EthSendRawTransactionError::PrivateFixtureCapacity => Self::NotAccepting,

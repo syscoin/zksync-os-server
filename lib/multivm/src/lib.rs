@@ -111,6 +111,9 @@ impl AdmittedFrame {
             &mut NopTracer,
             &mut NopValidator,
         )?;
+        if let [Err(reason)] = output.tx_results.as_slice() {
+            anyhow::bail!("canonical guest rejected frame: {reason:?}");
+        }
         let receipt = output
             .frame_receipts
             .get(&0)
