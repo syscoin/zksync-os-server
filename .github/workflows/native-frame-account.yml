@@ -80,6 +80,7 @@ jobs:
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-priced-value > "$RUNNER_TEMP/priced-value-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/priced-value-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-priced-value-fixture.json"
+          echo "e548260418c564f6756b88465d1dd4f8b25501ba40caf78332506c1b791477f7  $RUNNER_TEMP/native-priced-value-fixture.json" | sha256sum --check
       - name: Save the verified node fixture
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
