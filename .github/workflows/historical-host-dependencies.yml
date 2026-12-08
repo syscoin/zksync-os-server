@@ -1,0 +1,39 @@
+name: Historical host dependencies
+
+on:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - lib/multivm/**
+      - loadbase/**
+      - .github/workflows/historical-host-dependencies.yml
+
+permissions:
+  contents: read
+
+jobs:
+  historical-host:
+    if: github.repository == 'syscoin/zksync-os-server'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libclang-dev protobuf-compiler
+          rustc -Vv
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+        with:
+          shared-key: historical-host-dependencies
+      - name: Compile every supported historical VM from the server lock
+        run: cargo check --locked --package zksync_os_multivm --lib
+      - name: Verify transactions signed by the standalone load generator
+        run: cargo test --locked --manifest-path loadbase/Cargo.toml --test signer_roundtrip
