@@ -68,3 +68,4 @@ jobs:
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy > "$RUNNER_TEMP/native-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/native-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-node-fixture.json"
+          echo "98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef  $RUNNER_TEMP/native-node-fixture.json" | sha256sum --check
