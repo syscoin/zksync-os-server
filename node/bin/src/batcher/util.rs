@@ -8,26 +8,12 @@ pub async fn load_genesis_stored_batch_info(
     genesis_root_hash: B256,
     genesis_root_leaves: u64,
 ) -> anyhow::Result<StoredBatchInfo> {
-    let number = 0u64;
-    let timestamp = 0u64;
-
-    let last_256_block_hashes_blake = {
-        let mut blocks_hasher = Blake2s256::new();
-        for _ in 0..255 {
-            blocks_hasher.update([0u8; 32]);
-        }
-        blocks_hasher.update(genesis_state.header.hash());
-
-        blocks_hasher.finalize()
-    };
-
-    let mut hasher = Blake2s256::new();
-    hasher.update(genesis_root_hash.as_slice());
-    hasher.update(genesis_root_leaves.to_be_bytes());
-    hasher.update(number.to_be_bytes());
-    hasher.update(last_256_block_hashes_blake);
-    hasher.update(timestamp.to_be_bytes());
-    let state_commitment = B256::from_slice(&hasher.finalize());
+    let genesis = genesis_batch_from_header(
+        genesis_state.header.hash(),
+        genesis_root_hash,
+        genesis_root_leaves,
+    );
+    let state_commitment = genesis.state_commitment;
 
     anyhow::ensure!(
         genesis_state.expected_genesis_root == state_commitment,
@@ -35,7 +21,13 @@ pub async fn load_genesis_stored_batch_info(
         genesis_state.expected_genesis_root
     );
 
-    Ok(StoredBatchInfo {
+    Ok(genesis)
+}
+
+pub fn genesis_batch_from_header(header: B256, root: B256, leaves: u64) -> StoredBatchInfo {
+    let hashes = std::iter::repeat_n(B256::ZERO, 255).chain([header]);
+    let state_commitment = chain_state_commitment(root, leaves, 0, hashes, 0);
+    StoredBatchInfo {
         batch_number: 0,
         state_commitment,
         number_of_layer1_txs: 0,
@@ -45,6 +37,26 @@ pub async fn load_genesis_stored_batch_info(
         // See `era-contracts/l1-contracts/contracts/common/Config.sol`.
         l2_to_l1_logs_root_hash: B256::ZERO,
         commitment: B256::from(U256::ONE.to_be_bytes()),
-        last_block_timestamp: Some(timestamp),
-    })
+        last_block_timestamp: Some(0),
+    }
+}
+
+pub fn chain_state_commitment(
+    root: B256,
+    leaves: u64,
+    height: u64,
+    hashes: impl Iterator<Item = B256>,
+    timestamp: u64,
+) -> B256 {
+    let mut history = Blake2s256::new();
+    for hash in hashes {
+        history.update(hash);
+    }
+    let mut state = Blake2s256::new();
+    state.update(root);
+    state.update(leaves.to_be_bytes());
+    state.update(height.to_be_bytes());
+    state.update(history.finalize());
+    state.update(timestamp.to_be_bytes());
+    B256::from_slice(&state.finalize())
 }

@@ -1,3 +1,6 @@
+#[path = "private_fixtures/frame_pig.rs"]
+mod frame_pig;
+
 use alloy::{
     consensus::{Block, BlockBody, Sealed},
     primitives::{Address, B256, U256},
@@ -221,6 +224,7 @@ async fn apply(
     txs: Vec<ZkTransaction>,
     ctx: BlockContext,
     existing: Option<Sealed<ReplayRecord>>,
+    pig: Option<&mut frame_pig::Capture>,
 ) -> Result<
     Option<(
         State,
@@ -263,7 +267,10 @@ async fn apply(
         );
         return Ok(None);
     }
-    let (block, _) = block.into_parts();
+    let block = match pig {
+        Some(capture) => capture.apply(block, &record)?,
+        None => block.into_parts().0,
+    };
     let hash = block.header.hash();
     let mut next = prev.clone();
     for w in &block.storage_writes {
@@ -328,13 +335,19 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(root)?;
     let arg = args.next();
     let reference_fees = arg.as_deref() == Some("--frame-fixture");
-    let general_frames = reference_fees || arg.as_deref() == Some("--frame-fixture-priced");
+    let settlement_fixture = arg.as_deref() == Some("--frame-fixture-direct");
+    let general_frames =
+        reference_fees || settlement_fixture || arg.as_deref() == Some("--frame-fixture-priced");
     let initial_context = context(general_frames, reference_fees);
     let state = if general_frames {
         let path = args
             .next()
             .context("specify the compiled node fixture JSON")?;
-        canonical_genesis(Path::new(&path), reference_fees)?
+        let mut state = canonical_genesis(Path::new(&path), reference_fees)?;
+        if settlement_fixture {
+            frame_pig::initialize_settlement_context(&mut state)?;
+        }
+        state
     } else {
         let raw = alloy::hex::decode(include_str!("private_fixtures/birth.hex").trim())?;
         let (claim, _) =
@@ -349,7 +362,22 @@ async fn main() -> Result<()> {
         );
         genesis(sender, Address::from(claim.recipient))
     };
+    let export_dir = if settlement_fixture && let Some(flag) = args.next() {
+        ensure!(flag == "--export-pig", "unexpected fixture argument");
+        Some(std::path::PathBuf::from(
+            args.next()
+                .context("specify the new PIG export directory")?,
+        ))
+    } else {
+        None
+    };
     ensure!(args.next().is_none(), "unexpected fixture arguments");
+    if export_dir.is_some() {
+        ensure!(
+            root.join("wal").is_dir() && root.join("genesis-tree").is_dir(),
+            "offline export requires an existing qualified node datadir"
+        );
+    }
     let entries: Vec<_> = state
         .values
         .iter()
@@ -427,6 +455,16 @@ async fn main() -> Result<()> {
         replay.latest_record() <= max_blocks,
         "fixture history limit exceeded"
     );
+    let mut capture = export_dir
+        .as_ref()
+        .map(|_| frame_pig::Capture::new(&entries, expected))
+        .transpose()?;
+    if capture.is_some() {
+        ensure!(
+            replay.latest_record() == 2,
+            "expected two already sealed priced blocks"
+        );
+    }
     let mut state = state;
     for height in 1..=replay.latest_record() {
         let r = replay
@@ -441,10 +479,14 @@ async fn main() -> Result<()> {
             r.transactions.clone(),
             r.block_context,
             Some(Sealed::new_unchecked(r, h)),
+            capture.as_mut(),
         )
         .await?
         .context("missing canonical block on replay")?
         .0;
+    }
+    if let (Some(capture), Some(dir)) = (capture, export_dir) {
+        return capture.export(&storage, hash, &dir);
     }
     let pool = l2::in_memory(
         ZkProviderFactory::new(storage.clone(), repo, 31337),
@@ -490,7 +532,8 @@ async fn main() -> Result<()> {
         ctx.block_hashes.0.rotate_left(1);
         ctx.block_hashes.0[255] = U256::from_be_bytes(replay.canonical_hash(height - 1).unwrap().0);
         let hash = *tx.hash();
-        let Some((new_state, header, diffs)) = apply(&storage, &state, vec![tx], ctx, None).await?
+        let Some((new_state, header, diffs)) =
+            apply(&storage, &state, vec![tx], ctx, None, None).await?
         else {
             zksync_os_mempool::TransactionPool::remove_transactions(&pool, vec![hash]);
             continue;

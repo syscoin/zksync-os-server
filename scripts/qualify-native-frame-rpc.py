@@ -37,9 +37,11 @@ def rpc(url, method, *params):
 
 
 @contextmanager
-def node(binary, datadir, fixture, log, *, priced=False):
+def node(binary, datadir, fixture, log, *, priced=False, direct=False):
     with log.open("wb") as output:
         profile = "--frame-fixture-priced" if priced else "--frame-fixture"
+        if direct:
+            profile = "--frame-fixture-direct"
         child = subprocess.Popen([binary, datadir, "127.0.0.1:0", profile, fixture],
                                  stdout=output, stderr=subprocess.STDOUT)
         try:
@@ -148,7 +150,7 @@ def check_included(url, sender, expected, paid_gas, gas_price):
     print(f"PASS canonical {expected['id']} at {header['hash']}", flush=True)
 
 
-def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=False):
+def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=False, pig_out=None):
     contents = source.read_bytes()
     check(hashlib.sha256(contents).hexdigest(), digest, "compiled reference fixture")
     fixture = json.loads(contents)
@@ -163,7 +165,7 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
         balance = new_balance
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        with node(binary, root / "data", source, root / "node.log", priced=priced) as (url, descriptor):
+        with node(binary, root / "data", source, root / "node.log", priced=priced, direct=pig_out is not None) as (url, descriptor):
             check_genesis(url, fixture, descriptor)
             if preflight_only:
                 return descriptor
@@ -178,11 +180,30 @@ def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=Fa
                 else:
                     raise ValueError("previously included frame was accepted again")
                 check(rpc(url, "eth_blockNumber"), before, "unchanged head after duplicate")
-        with node(binary, root / "data", source, root / "restored.log", priced=priced) as (url, descriptor):
+        with node(binary, root / "data", source, root / "restored.log", priced=priced, direct=pig_out is not None) as (url, descriptor):
             check_genesis(url, fixture, descriptor)
             for entry, paid_gas in transactions:
                 check_included(url, fixture["sender"], entry, paid_gas, gas_price)
+            if pig_out is not None:
+                direct_slot = "0x000000000000000000000000000000000000800b"
+                genesis = descriptor["genesisBlockHash"]
+                check(rpc(url, "eth_getStorageAt", direct_slot, "0x0", pinned(genesis)), word("0x7a6a"), "direct settlement chain")
+                block_hashes = [rpc(url, "eth_getBlockByNumber", hex(i), False)["hash"] for i in (1, 2)]
         print("PASS restart and replay", flush=True)
+        if pig_out is not None:
+            subprocess.run([binary, root / "data", "127.0.0.1:0", "--frame-fixture-direct", source, "--export-pig", pig_out], check=True)
+            statement = json.loads((pig_out / "statement.json").read_bytes())
+            check(statement["blocks"], block_hashes, "PIG canonical block hashes")
+            check(statement["genesis_block"], genesis, "PIG canonical genesis")
+            check(statement["transaction_ids"], [tx["id"] for tx, _ in transactions], "PIG transaction identity")
+            chunk_ids = bytes(statement["batch"]["operator_da_input"])
+            check(len(chunk_ids) % 32, 0, "PoDA id length")
+            check(bool(chunk_ids), True, "nonempty PoDA")
+            for i in range(0, len(chunk_ids), 32):
+                identifier = chunk_ids[i:i+32].hex()
+                chunk = (pig_out / "poda" / (identifier + ".bin")).read_bytes()
+                check(hashlib.blake2s(chunk).hexdigest(), identifier, "authenticated PoDA bytes")
+            check(statement["worker_json_sha256"], "0x" + hashlib.sha256((pig_out / "prover-input.json").read_bytes()).hexdigest(), "worker input digest")
         if priced:
             return descriptor
         with node(binary, root / "priced", source, root / "priced.log", priced=True) as (url, descriptor):
@@ -208,8 +229,11 @@ def main():
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--priced-fixture", type=Path)
     parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--pig-out", type=Path, help="qualify a separate settlement-bound priced genesis and export its offline native PIG")
     parser.add_argument("--descriptor-dir", type=Path, help="write the locally computed Pali profiles here")
     args = parser.parse_args()
+    if args.pig_out and (args.preflight_only or args.pig_out.exists()):
+        parser.error("--pig-out requires complete qualification and a new output directory")
     if not args.preflight_only and args.priced_fixture is None:
         parser.error("--priced-fixture is required for complete qualification")
     binary = args.binary.resolve()
@@ -218,6 +242,9 @@ def main():
     if args.priced_fixture is not None:
         profiles["priced"] = qualify_pair(binary, args.priced_fixture.resolve(), PRICED_SHA256, 5001,
                                           priced=True, preflight_only=args.preflight_only)
+    if args.pig_out:
+        profiles["direct"] = qualify_pair(binary, args.priced_fixture.resolve(), PRICED_SHA256, 5001,
+                                          priced=True, pig_out=args.pig_out.resolve())
     if args.descriptor_dir:
         args.descriptor_dir.mkdir(parents=True, exist_ok=True)
         for name, profile in profiles.items():

@@ -32,7 +32,7 @@ fn json_file(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn write_worker_input(path: &Path, words: &[u32]) -> anyhow::Result<()> {
+pub fn write_worker_input(path: &Path, words: &[u32]) -> anyhow::Result<()> {
     // The Airbender CLI accepts standard padded base64 over little-endian words.
     // Stream it so large jobs do not allocate a second witness or encoded string.
     let mut out = BufWriter::new(File::create_new(path)?);
