@@ -106,7 +106,10 @@ def main():
     recovery = compile_evm(solc, root / "src/pali/PaliFrameRecovery.sol")
     assert keccak256(template) == unhex(fixture["creationCodeHash"])
     assert factory == address(fixture["factory"]) and fixture["chainId"] == 31337
-    values = fixture.get("suite") == "value-transfer"
+    suite = fixture.get("suite")
+    assert suite in (None, "value-transfer", "priced")
+    values = suite == "value-transfer"
+    price = 5001 if suite == "priced" else 2
     assert len(fixture["transactions"]) == (4 if values else 2)
     recipient = address("aaaa000000000000000000000000000000000070")
     reverter = address("aaaa000000000000000000000000000000000099")
@@ -190,7 +193,7 @@ def main():
         assert get_code(view, current.code_hash) == expected_code
         used = int(output.cumulative_gas_used)
         paid = (12345, 321, 0, 19)[i] if values else 0
-        assert balance - int(current.balance) == 2 * used + paid
+        assert balance - int(current.balance) == price * used + paid
         value_state = {}
         if values:
             def transfer(origin, target, amount):
