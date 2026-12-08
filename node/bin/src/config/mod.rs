@@ -1437,12 +1437,15 @@ pub struct BatcherConfig {
     #[config(default_t = true)]
     pub enabled: bool,
 
-    /// Maximum time a batch stays open before being sealed.
+    /// Maximum time an ordinary batch stays open before being sealed.
     ///
     /// The deadline is computed as `first_block_timestamp + batch_timeout`, where
     /// `first_block_timestamp` is the L2 timestamp of the first block in the batch. Using an
     /// L2 timestamp as the anchor makes the deadline restart-resilient: it does not reset when
     /// the server restarts mid-batch.
+    /// A direct v33 batch containing only interop root imports uses a 24-hour deadline.
+    /// Any ordinary transaction, priority operation, or forced preimage restores the ordinary
+    /// timeout from the original first block. Resource and protocol limits still seal earlier.
     ///
     /// Set this to `settlement_sli - expected_proving_time - expected_l1_submission_time`.
     /// The operator is responsible for reserving enough headroom for proving and L1 submission,
