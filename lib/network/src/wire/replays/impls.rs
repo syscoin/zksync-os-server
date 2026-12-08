@@ -2,15 +2,18 @@
 //!
 //! Unlike the versioned wire structs, these implementations may evolve with the storage API.
 
-use crate::wire::replays::{WireReplayRecord, v0, v3};
+use crate::wire::replays::{WireReplayRecord, v0, v3, v5};
 use crate::wire::{BlockHashes, ForcedPreimage};
 use alloy::consensus::crypto::RecoveryError;
+use alloy::eips::{Decodable2718, Encodable2718};
 use alloy::primitives::{BlockNumber, Bytes};
 use zksync_os_metadata::NODE_SEMVER_VERSION;
 use zksync_os_storage_api::BlockContext as StorageBlockContext;
 use zksync_os_storage_api::BlockHashes as StorageBlockHashes;
 use zksync_os_storage_api::ReplayRecord as StorageReplayRecord;
-use zksync_os_types::{BlockStartCursors, ProtocolSemanticVersion};
+use zksync_os_types::{
+    BlockStartCursors, FrameEnvelope, L2Envelope, ProtocolSemanticVersion, ZkEnvelope,
+};
 
 // Test-only v0 replay record conversions.
 
@@ -153,5 +156,86 @@ impl TryFrom<v3::ReplayRecord> for StorageReplayRecord {
                 interop_fee_number: value.starting_interop_fee_number,
             },
         })
+    }
+}
+
+impl WireReplayRecord for v5::ReplayRecord {
+    fn block_number(&self) -> BlockNumber {
+        self.block_context.block_number
+    }
+}
+
+impl From<StorageReplayRecord> for v5::ReplayRecord {
+    fn from(record: StorageReplayRecord) -> Self {
+        let legacy = v3::ReplayRecord::from(record);
+        Self {
+            block_context: legacy.block_context,
+            starting_l1_priority_id: legacy.starting_l1_priority_id,
+            transactions: legacy
+                .transactions
+                .into_iter()
+                .map(|tx| tx.encoded_2718().into())
+                .collect(),
+            previous_block_timestamp: legacy.previous_block_timestamp,
+            protocol_version: legacy.protocol_version,
+            block_output_hash: legacy.block_output_hash,
+            force_preimages: legacy.force_preimages,
+            starting_interop_root_id: legacy.starting_interop_root_id,
+            starting_migration_number: legacy.starting_migration_number,
+            starting_interop_fee_number: legacy.starting_interop_fee_number,
+        }
+    }
+}
+
+impl TryFrom<v5::ReplayRecord> for StorageReplayRecord {
+    type Error = RecoveryError;
+
+    fn try_from(value: v5::ReplayRecord) -> Result<Self, Self::Error> {
+        if !crate::version::ZksProtocolV6::supports_context(
+            value.block_context.chain_id,
+            value.block_context.execution_version,
+            &value.protocol_version,
+        ) {
+            return Err(RecoveryError::from_source(alloy_rlp::Error::Custom(
+                "unsupported canonical replay context",
+            )));
+        }
+        let transactions = value
+            .transactions
+            .into_iter()
+            .map(|raw| {
+                if raw.first() == Some(&6) {
+                    // Sender identity here is only a claim. The external node re-executes the
+                    // complete original envelope against local pre-state to authorize it.
+                    let frame = FrameEnvelope::parse_general(raw).map_err(|reason| {
+                        RecoveryError::from_source(alloy_rlp::Error::Custom(reason))
+                    })?;
+                    Ok(ZkEnvelope::L2(L2Envelope::Frame(frame)))
+                } else {
+                    let mut remaining = raw.as_ref();
+                    let envelope = ZkEnvelope::decode_2718(&mut remaining)
+                        .map_err(RecoveryError::from_source)?;
+                    if !remaining.is_empty() || envelope.encoded_2718().as_slice() != raw.as_ref() {
+                        return Err(RecoveryError::from_source(
+                            alloy_rlp::Error::UnexpectedLength,
+                        ));
+                    }
+                    Ok(envelope)
+                }
+            })
+            .collect::<Result<Vec<_>, RecoveryError>>()?;
+        v3::ReplayRecord {
+            block_context: value.block_context,
+            starting_l1_priority_id: value.starting_l1_priority_id,
+            transactions,
+            previous_block_timestamp: value.previous_block_timestamp,
+            protocol_version: value.protocol_version,
+            block_output_hash: value.block_output_hash,
+            force_preimages: value.force_preimages,
+            starting_interop_root_id: value.starting_interop_root_id,
+            starting_migration_number: value.starting_migration_number,
+            starting_interop_fee_number: value.starting_interop_fee_number,
+        }
+        .try_into()
     }
 }

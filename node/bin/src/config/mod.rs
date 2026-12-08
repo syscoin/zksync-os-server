@@ -2110,6 +2110,7 @@ impl Config {
 impl From<NetworkConfig> for zksync_os_network::config::NetworkConfig {
     fn from(value: NetworkConfig) -> Self {
         Self {
+            replay_profile: zksync_os_network::version::ReplayProfile::Legacy,
             secret_key: value
                 .secret_key
                 .expect("`network.secret_key` is required for running p2p networking stack"),

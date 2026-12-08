@@ -136,6 +136,52 @@ const BATCH_DB_NAME: &str = "batch";
 const CERTIFIED_BATCH_DB: &str = "batch-certified-v2";
 pub const INTERNAL_CONFIG_FILE_NAME: &str = "internal_config.json";
 
+fn private_replay_profile(
+    tree: &dyn zksync_os_merkle_tree_api::MerkleTreeProver,
+    genesis_root: alloy::primitives::B256,
+) -> anyhow::Result<zksync_os_network::version::ReplayProfile> {
+    use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
+    use zksync_os_network::version::ReplayProfile;
+    let marker =
+        zksync_os_rpc::committed_private_profile_marker(tree, genesis_root)?.unwrap_or_default();
+    match frame_profile::from_marker(31337, marker.0) {
+        FrameProfile::Disabled | FrameProfile::Legacy => Ok(ReplayProfile::Legacy),
+        FrameProfile::Canonical => Ok(ReplayProfile::CanonicalFrames),
+        FrameProfile::Unsupported => anyhow::bail!("unsupported private replay genesis marker"),
+    }
+}
+
+async fn private_genesis_anchor(provider: &impl Provider) -> anyhow::Result<BlockId> {
+    // Some private development providers do not implement the finalized tag. Reject
+    // this qualification explicitly instead of retrying indefinitely or using latest.
+    let block = provider
+        .get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized)
+        .await?
+        .context("private replay requires an available finalized settlement header")?;
+    Ok(BlockId::hash_canonical(block.header.hash))
+}
+
+fn check_private_replay_registration(
+    profile: zksync_os_network::version::ReplayProfile,
+    genesis_config: &config::GenesisConfig,
+    local_batch_zero: alloy::primitives::B256,
+    registered_batch_zero: alloy::primitives::B256,
+) -> anyhow::Result<()> {
+    use zksync_os_network::version::ReplayProfile;
+    anyhow::ensure!(
+        profile != ReplayProfile::CanonicalFrames
+            || genesis_config.genesis_input_path.is_some()
+            || (genesis_config.chain_id == Some(31337)
+                && genesis_config.bridgehub_address.is_some()),
+        "canonical frame replay requires a local genesis file or a pinned Bridgehub and chain ID"
+    );
+    anyhow::ensure!(
+        local_batch_zero == registered_batch_zero,
+        "private replay genesis differs from the registered settlement batch zero"
+    );
+    Ok(())
+}
+
 pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
     let BoundListeners {
         rpc: rpc_listener,
@@ -518,6 +564,41 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
     };
     let network = if config.network_config.enabled {
         tracing::info!("initializing p2p networking");
+        let mut network_config: zksync_os_network::config::NetworkConfig =
+            config.network_config.clone().into();
+        if chain_id == 31337 {
+            let batch_zero = load_genesis_stored_batch_info(
+                genesis.state().await,
+                genesis_root_hash,
+                genesis_root_leaves,
+            )
+            .await
+            .expect("private replay genesis commitment mismatch");
+            network_config.replay_profile = private_replay_profile(&tree_db, genesis_root_hash)
+                .expect("could not verify private replay genesis profile");
+            let chain = &l1_state.diamond_proxy_l1;
+            if network_config.replay_profile
+                == zksync_os_network::version::ReplayProfile::CanonicalFrames
+                || chain.provider().requires_finalized_tag()
+            {
+                // A restored EN can obtain genesis JSON from its main node. Bind the tree
+                // to registered batch zero even if the settlement frontier is already later.
+                let anchor = private_genesis_anchor(chain.provider())
+                    .await
+                    .expect("cannot anchor private replay registration");
+                let registered = chain
+                    .stored_batch_hash(0, anchor)
+                    .await
+                    .expect("cannot read registered genesis at the certified settlement head");
+                check_private_replay_registration(
+                    network_config.replay_profile,
+                    &config.genesis_config,
+                    batch_zero.hash(),
+                    registered,
+                )
+                .expect("private replay genesis registration mismatch");
+            }
+        }
         let batch_verification_policy_config: BatchVerificationPolicyConfig =
             config.batch_verification_config.clone().into();
         let (network_service, bound_network_ports) = if node_role.is_main() {
@@ -528,7 +609,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
                     .expect("invalid effective batch verification policy");
             }
             NetworkService::new(
-                config.network_config.clone().into(),
+                network_config,
                 runtime.clone(),
                 ZksProtocolConfig::MainNode(MainNodeProtocolConfig {
                     accepted_verifier_signers,
@@ -550,7 +631,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
                 })
                 .collect();
             NetworkService::new(
-                config.network_config.clone().into(),
+                network_config,
                 runtime.clone(),
                 ZksProtocolConfig::ExternalNode(ExternalNodeProtocolConfig {
                     starting_block: Arc::new(RwLock::new(starting_block)),
@@ -2126,5 +2207,116 @@ mod tests {
         let warned = check_batch_verification_mismatch(&server_config, &l1_config);
 
         assert!(!warned);
+    }
+}
+
+#[cfg(test)]
+mod replay_profile_tests {
+    use super::{
+        check_private_replay_registration, private_genesis_anchor, private_replay_profile,
+    };
+    use crate::config::GenesisConfig;
+    use alloy::primitives::B256;
+    use zk_os_api_0_5_6::frame_profile::{CANONICAL_MARKER, LEGACY_MARKER, marker_key};
+    use zksync_os_merkle_tree::{MerkleTree, PatchSet};
+    use zksync_os_merkle_tree_api::TreeEntry;
+    use zksync_os_network::version::ReplayProfile;
+
+    #[tokio::test]
+    async fn missing_finalized_registration_anchor_fails_immediately() {
+        use alloy::providers::ProviderBuilder;
+        use alloy::rpc::types::Block;
+        use alloy::transports::mock::Asserter;
+        let responses = Asserter::new();
+        responses.push_success(&Option::<Block>::None);
+        let provider = ProviderBuilder::new().connect_mocked_client(responses);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            private_genesis_anchor(&provider),
+        )
+        .await
+        .expect("missing finalized tag must not stall startup");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("finalized settlement header")
+        );
+    }
+
+    #[test]
+    fn canonical_peer_requires_an_independent_registered_genesis() {
+        let batch = B256::repeat_byte(7);
+        let mut identity = GenesisConfig {
+            chain_id: Some(31337),
+            bridgehub_address: None,
+            genesis_input_path: None,
+            bytecode_supplier_address: None,
+        };
+        assert!(
+            check_private_replay_registration(
+                ReplayProfile::CanonicalFrames,
+                &identity,
+                batch,
+                batch
+            )
+            .is_err()
+        );
+        identity.bridgehub_address = Some(alloy::primitives::Address::repeat_byte(2));
+        assert!(
+            check_private_replay_registration(
+                ReplayProfile::CanonicalFrames,
+                &identity,
+                batch,
+                batch
+            )
+            .is_ok()
+        );
+        assert!(
+            check_private_replay_registration(
+                ReplayProfile::CanonicalFrames,
+                &identity,
+                batch,
+                B256::ZERO
+            )
+            .is_err()
+        );
+        assert!(
+            check_private_replay_registration(ReplayProfile::Legacy, &identity, batch, B256::ZERO)
+                .is_err()
+        );
+        identity.bridgehub_address = None;
+        identity.genesis_input_path = Some("pinned-genesis.json".into());
+        assert!(
+            check_private_replay_registration(
+                ReplayProfile::CanonicalFrames,
+                &identity,
+                batch,
+                batch
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn peer_replay_profile_requires_the_pinned_genesis_marker() {
+        for (marker, profile) in [
+            (None, Some(ReplayProfile::Legacy)),
+            (Some(LEGACY_MARKER), Some(ReplayProfile::Legacy)),
+            (Some(CANONICAL_MARKER), Some(ReplayProfile::CanonicalFrames)),
+            (Some([1; 32]), None),
+        ] {
+            let mut tree = MerkleTree::<PatchSet>::new(Default::default()).unwrap();
+            let entries: Vec<_> = marker
+                .into_iter()
+                .map(|value| TreeEntry {
+                    key: B256::from(marker_key().as_u8_array()),
+                    value: value.into(),
+                })
+                .collect();
+            let genesis = tree.extend(&entries).unwrap().root_hash;
+            assert_eq!(private_replay_profile(&tree, genesis).ok(), profile);
+            assert!(private_replay_profile(&tree, B256::ZERO).is_err());
+        }
     }
 }

@@ -1,10 +1,11 @@
 //! Replay request and response payloads for the `zks` protocol.
 //!
 //! The protocol version pins the replay record format used inside [`BlockReplays`]: production
-//! `zks/5` uses [`v3`], while negotiation tests can use the deliberately lossy [`v0`].
+//! `zks/5` uses [`v3`], private canonical `zks/6` uses [`v5`], and tests use [`v0`].
 
 pub mod v0;
 pub mod v3;
+pub mod v5;
 
 mod impls;
 

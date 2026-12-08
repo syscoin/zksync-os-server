@@ -5,14 +5,23 @@
 //! - `zks/1`–`zks/4` — retired and removed. `zks/1`/`zks/2` were replay-only on older record
 //!   encodings; `zks/3`/`zks/4` additionally carried the verifier messages inline (message IDs
 //!   0x02–0x06) before those moved to the standalone `zks_2fa` subprotocol.
-//! - `zks/5` — current version; replay-only, `v3` record encoding.
+//! - `zks/5` — legacy replay-only capability, `v3` record encoding.
+//! - `zks/6` — private V33 canonical frame profile, `v5` record encoding.
 //!
 //! Versions evolve additively and are removed only in a later breaking release once the whole
 //! fleet speaks a newer one; retired version numbers are never reused. See the "Version
 //! lifecycle" section in `docs/src/design/devp2p.md` before touching this file.
 
-use crate::wire::replays::{WireReplayRecord, v0, v3};
+use crate::wire::replays::{WireReplayRecord, v0, v3, v5};
 use std::fmt::Debug;
+use zksync_os_storage_api::ReplayRecord;
+use zksync_os_types::{ExecutionVersion, L2Envelope, ProtocolSemanticVersion, ZkEnvelope};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayProfile {
+    Legacy,
+    CanonicalFrames,
+}
 
 /// Type-level specification for a `zks` protocol version and its pinned wire formats.
 pub trait ZksProtocolVersionSpec: Debug + Send + Sync + Unpin + Clone + 'static {
@@ -21,6 +30,10 @@ pub trait ZksProtocolVersionSpec: Debug + Send + Sync + Unpin + Clone + 'static 
 
     /// Version number matching this protocol version.
     const VERSION: ZksVersion;
+
+    fn can_serve(_record: &ReplayRecord) -> bool {
+        true
+    }
 }
 
 /// Test-only protocol version whose replay record preserves just the block number.
@@ -45,6 +58,36 @@ impl ZksProtocolVersionSpec for ZksProtocolV5 {
     type Record = v3::ReplayRecord;
 
     const VERSION: ZksVersion = ZksVersion::Zks5;
+
+    fn can_serve(record: &ReplayRecord) -> bool {
+        record.transactions.iter().all(|tx| !matches!(tx.envelope(), ZkEnvelope::L2(L2Envelope::Frame(frame)) if frame.is_general()))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ZksProtocolV6;
+
+impl ZksProtocolV6 {
+    pub(crate) fn supports_context(
+        chain_id: u64,
+        execution_version: u32,
+        protocol_version: &ProtocolSemanticVersion,
+    ) -> bool {
+        chain_id == 31337
+            && execution_version == ExecutionVersion::V8 as u32
+            && protocol_version.is_direct_poda_v33()
+    }
+}
+
+impl ZksProtocolVersionSpec for ZksProtocolV6 {
+    type Record = v5::ReplayRecord;
+
+    const VERSION: ZksVersion = ZksVersion::Zks6;
+
+    fn can_serve(record: &ReplayRecord) -> bool {
+        Self::supports_context(record.block_context.chain_id, record.block_context.execution_version, &record.protocol_version)
+            && record.transactions.iter().all(|tx| !matches!(tx.envelope(), ZkEnvelope::L2(L2Envelope::Frame(frame)) if !frame.is_general()))
+    }
 }
 
 /// Error returned when a byte does not identify a registered [`ZksVersion`].
@@ -63,11 +106,13 @@ pub enum ZksVersion {
     Zks0 = 0,
     /// The `zks` protocol version 5. Replay-only; verifier messages moved to `zks_2fa`.
     Zks5 = 5,
+    /// Private V33 canonical frame replay.
+    Zks6 = 6,
 }
 
 impl ZksVersion {
     /// The latest registered `zks` version.
-    pub const LATEST: Self = Self::Zks5;
+    pub const LATEST: Self = Self::Zks6;
 }
 
 /// Converts a `u8` into a registered [`ZksVersion`].
@@ -87,6 +132,7 @@ impl TryFrom<u8> for ZksVersion {
         match u {
             0 => Ok(Self::Zks0),
             5 => Ok(Self::Zks5),
+            6 => Ok(Self::Zks6),
             _ => Err(ParseVersionError(u.to_string())),
         }
     }
@@ -107,6 +153,7 @@ mod tests {
     fn discriminants_match_advertised_capability_versions() {
         assert_eq!(ZksVersion::Zks0 as u8, 0);
         assert_eq!(ZksVersion::Zks5 as u8, 5);
+        assert_eq!(ZksVersion::Zks6 as u8, 6);
     }
 
     #[test]
@@ -116,6 +163,7 @@ mod tests {
         for retired in 1..=4u8 {
             assert!(ZksVersion::try_from(retired).is_err());
         }
-        assert!(ZksVersion::try_from(6).is_err());
+        assert_eq!(ZksVersion::try_from(6), Ok(ZksVersion::Zks6));
+        assert!(ZksVersion::try_from(7).is_err());
     }
 }

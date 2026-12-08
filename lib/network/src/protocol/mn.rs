@@ -95,6 +95,10 @@ pub(super) async fn run_mn_connection<P: ZksProtocolVersionSpec, Replay: ReadRep
                         None => break,
                     }
                 }
+                if let Some(record) = records.iter().find(|record| !P::can_serve(record)) {
+                    tracing::warn!(number=record.block_context.block_number, version=?P::VERSION, "stored replay does not match negotiated profile; closing stream");
+                    return;
+                }
                 let block_numbers: Vec<_> = records
                     .iter()
                     .map(|record| record.block_context.block_number)
