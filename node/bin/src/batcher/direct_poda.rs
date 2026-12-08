@@ -143,6 +143,7 @@ impl CorePublication for Core {
 #[derive(Serialize, Deserialize)]
 struct PendingPublication {
     genesis: B256,
+    wallet: String,
     id: B256,
     data: String,
 }
@@ -150,6 +151,7 @@ struct PendingPublication {
 #[derive(Serialize, Deserialize)]
 struct SignedPublication {
     genesis: B256,
+    wallet: String,
     id: B256,
     txid: B256,
     hex: String,
@@ -176,7 +178,10 @@ impl Core {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.journal.join("publisher.lock"))?;
+            .open(
+                self.journal
+                    .join(format!("{}-publisher.lock", hex::encode(self.genesis))),
+            )?;
         loop {
             match lease.try_lock() {
                 Ok(()) => break,
@@ -188,7 +193,9 @@ impl Core {
         }
         // SYSCOIN: A crash between signing and relay must not let a second chunk select the
         // same wallet inputs. Finish the outstanding publication before preparing another.
-        let pending_path = self.journal.join("pending-publication.json");
+        let pending_path = self
+            .journal
+            .join(format!("{}-pending.json", hex::encode(self.genesis)));
         match std::fs::read(&pending_path) {
             Ok(bytes) => {
                 let pending: PendingPublication = serde_json::from_slice(&bytes)?;
@@ -204,6 +211,7 @@ impl Core {
         }
         let pending = PendingPublication {
             genesis: self.genesis,
+            wallet: self.rpc.wallet_name().to_owned(),
             id,
             data: hex::encode(data),
         };
@@ -218,7 +226,9 @@ impl Core {
         let data = hex::decode(&pending.data)?;
         let id = B256::from_slice(&Blake2s256::digest(&data));
         anyhow::ensure!(
-            pending.genesis == self.genesis && pending.id == id,
+            pending.genesis == self.genesis
+                && pending.wallet == self.rpc.wallet_name()
+                && pending.id == id,
             "pending PoDA publication identity mismatch"
         );
         if self.state(id).await? != BlobFinalityState::Missing {
@@ -247,6 +257,7 @@ impl Core {
             let txid = core_hash(reply["txid"].as_str().context("missing prepared txid")?)?;
             let signed = SignedPublication {
                 genesis: self.genesis,
+                wallet: self.rpc.wallet_name().to_owned(),
                 id: core_hash(
                     reply["versionhash"]
                         .as_str()
@@ -276,7 +287,9 @@ impl Core {
             }
         };
         anyhow::ensure!(
-            signed.genesis == self.genesis && signed.id == id,
+            signed.genesis == self.genesis
+                && signed.wallet == self.rpc.wallet_name()
+                && signed.id == id,
             "signed PoDA journal identity mismatch"
         );
         // SYSCOIN: Core checks the stored txid and the signed output against the exact
@@ -582,6 +595,78 @@ mod tests {
         b.unwrap();
         assert_eq!(prepares.load(Ordering::SeqCst), 2);
         assert_eq!(sends.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resumes_outstanding_relay_before_funding_a_different_blob() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::Arc;
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let wallet = move |Json(req): Json<Value>| {
+            let events = recorded.clone();
+            async move {
+                let method = req["method"].as_str().unwrap();
+                let params = req["params"].as_array().unwrap();
+                let prepare = method == "syscoinpreparenevmblob";
+                let data = params[if prepare { 0 } else { 2 }].as_str().unwrap();
+                let id = B256::from_slice(&Blake2s256::digest(hex::decode(data).unwrap()));
+                let txid = hex::encode(!id);
+                let mut events = events.lock().unwrap();
+                events.push((prepare, data.to_owned()));
+                let result = if prepare {
+                    assert_eq!(params[1], false);
+                    json!({"versionhash":hex::encode(id),"txid":txid,"hex":data})
+                } else {
+                    assert_eq!(method, "syscoinrelaynevmblob");
+                    assert_eq!(params.as_slice(), &[json!(data), json!(txid), json!(data)]);
+                    if events.len() == 2 {
+                        return Json(
+                            json!({"id":1,"result":null,"error":{"code":-1,"message":"lost reply"}}),
+                        );
+                    }
+                    json!(txid)
+                };
+                Json(json!({"id":1,"result":result,"error":null}))
+            }
+        };
+        let read = |Json(req): Json<Value>| async move {
+            let id = req["params"][0].as_str().unwrap();
+            Json(
+                json!({"id":1,"result":null,"error":{"code":-32602,"message":format!("Could not find blob information for versionhash {id}")}}),
+            )
+        };
+        let app = Router::new()
+            .route("/", post(read))
+            .route("/wallet/test", post(wallet));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let core = |name| Core {
+            rpc: RealRpcClient::new(&url, "test", "test", Some(Duration::from_secs(3)), name)
+                .unwrap(),
+            journal: dir.path().to_owned(),
+            genesis: B256::repeat_byte(3),
+        };
+        let first = B256::from_slice(&Blake2s256::digest([1]));
+        let second = B256::from_slice(&Blake2s256::digest([2]));
+        assert!(core("test").submit(first, &[1]).await.is_err());
+        assert!(core("different-wallet").submit(second, &[2]).await.is_err());
+        core("test").submit(second, &[2]).await.unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                (true, "01"),
+                (false, "01"),
+                (false, "01"),
+                (true, "02"),
+                (false, "02")
+            ]
+            .map(|(prepare, id)| (prepare, id.to_owned()))
+        );
         server.abort();
     }
 
