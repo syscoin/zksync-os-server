@@ -1,6 +1,7 @@
 use crate::traits::ProcessRawEvents;
 use crate::watcher::{L1WatcherError, StartResolver};
 use crate::{L1WatcherConfig, util};
+use alloy::eips::BlockId;
 use alloy::rpc::types::{Log, Topic};
 use alloy::sol_types::SolEvent;
 use anyhow::Context;
@@ -10,6 +11,7 @@ use zksync_os_contract_interface::IExecutor::{BlockExecution, ReportCommittedBat
 use zksync_os_contract_interface::ZkChain;
 use zksync_os_provider::NodeProvider;
 use zksync_os_storage_api::{PersistedBatch, WriteBatch};
+use zksync_os_types::ProtocolSemanticVersion;
 
 /// Watches finalized commit and execute events together and persists only irreversibly executed
 /// batches.
@@ -49,6 +51,7 @@ impl<BatchStorage: WriteBatch> L1PersistBatchWatcher<BatchStorage> {
         let provider = zk_chain.provider().clone();
         let address = (*zk_chain.address()).into();
 
+        let max_blocks = config.max_blocks_to_process;
         let resolve_start = move |()| async move {
             let last_persisted_batch = batch_storage.latest_batch();
             tracing::info!(
@@ -58,12 +61,15 @@ impl<BatchStorage: WriteBatch> L1PersistBatchWatcher<BatchStorage> {
 
             // Start at `last_persisted_batch` so we re-validate it on resume; at genesis batch 0
             // resolves to the deployment block, scanning the whole history.
-            let (start_block, _) =
-                util::find_l1_commit_block_by_batch_number(&zk_chain, last_persisted_batch)
-                    .await
-                    .with_context(|| {
-                        format!("failed to find L1 commit for batch #{last_persisted_batch}")
-                    })?;
+            let (start_block, _) = util::find_l1_commit_block_by_batch_number(
+                &zk_chain,
+                last_persisted_batch,
+                max_blocks,
+            )
+            .await
+            .with_context(|| {
+                format!("failed to find L1 commit for batch #{last_persisted_batch}")
+            })?;
 
             let processor = Self {
                 batch_storage,
@@ -86,17 +92,25 @@ impl<BatchStorage: WriteBatch> L1PersistBatchWatcher<BatchStorage> {
         let tx_hash = log.transaction_hash.expect("indexed log without tx hash");
         let l1_block_number = log.block_number.expect("indexed log without block number");
         let zk_chain = ZkChain::new(log.address(), provider.clone());
-        let batch_info = util::fetch_committed_batch_data(
+        let committed = util::fetch_committed_batch_data(
             &zk_chain,
             tx_hash,
             l1_block_number,
             report.batchNumber,
         )
-        .await?
-        .into_stored();
+        .await?;
+        util::require_poda_finality(
+            provider.requires_finalized_tag(),
+            committed.commit_info.l2_da_commitment_scheme,
+        )
+        .map_err(L1WatcherError::Other)?;
+        if provider.requires_finalized_tag() {
+            util::validate_commit_report(&committed.commit_info, &report)
+                .map_err(L1WatcherError::Other)?;
+        }
 
         Ok(DiscoveredCommittedBatch {
-            batch_info,
+            batch_info: committed.into_stored(),
             block_range: report.firstBlockNumber..=report.lastBlockNumber,
         })
     }
@@ -199,6 +213,21 @@ impl<BatchStorage: WriteBatch> ProcessRawEvents for L1PersistBatchWatcher<BatchS
                 if batch_number > self.last_persisted_batch_on_start {
                     let batch_hash = execute.batchHash;
                     if let Some(committed_batch) = self.committed_batches.remove(&batch_number) {
+                        if provider.requires_finalized_tag() {
+                            util::validate_execution_event(&committed_batch, &execute)
+                                .map_err(L1WatcherError::Other)?;
+                            let chain = ZkChain::new(log.address(), provider.clone());
+                            let anchor = BlockId::hash_canonical(
+                                log.block_hash.expect("indexed execute log without hash"),
+                            );
+                            if chain.stored_batch_hash(batch_number, anchor).await?
+                                != committed_batch.hash()
+                            {
+                                return Err(L1WatcherError::Other(anyhow::anyhow!(
+                                    "persisted batch {batch_number} differs from its executed commitment"
+                                )));
+                            }
+                        }
                         tracing::debug!(
                             batch_number,
                             ?batch_hash,
@@ -206,11 +235,30 @@ impl<BatchStorage: WriteBatch> ProcessRawEvents for L1PersistBatchWatcher<BatchS
                         );
                         self.batch_storage.write(PersistedBatch {
                             committed_batch,
+                            execute_sl_block_hash: provider
+                                .requires_finalized_tag()
+                                .then(|| log.block_hash.expect("indexed execute log without hash")),
                             execute_sl_block_number: Some(
                                 log.block_number.expect("Missing block number in log"),
                             ),
                         });
-                    } else if self.last_processed_commit_batch == self.last_persisted_batch_on_start
+                    } else if provider.requires_finalized_tag() && {
+                        let chain = ZkChain::new(log.address(), provider.clone());
+                        let anchor = BlockId::hash_canonical(
+                            log.block_hash.expect("indexed execute log without hash"),
+                        );
+                        ProtocolSemanticVersion::try_from(
+                            chain.get_raw_protocol_version(anchor).await?,
+                        )
+                        .map_err(|e| L1WatcherError::Other(e.into()))?
+                            < ProtocolSemanticVersion::new(0, 30, 0)
+                    } {
+                        tracing::debug!(
+                            batch_number,
+                            "skipping execution from historical pre-range contract"
+                        );
+                    } else if !provider.requires_finalized_tag()
+                        && self.last_processed_commit_batch == self.last_persisted_batch_on_start
                     {
                         // No `ReportCommittedBatchRangeZKsyncOS` event was processed yet, it is very likely that the batch is legacy
                         // i.e. block range was not reported for it. Skip this batch.

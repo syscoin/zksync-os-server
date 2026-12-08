@@ -106,7 +106,7 @@ impl ProviderCapabilities {
             provider.get_block(BlockId::finalized()).await.is_ok()
         };
         if !finalized_tag {
-            tracing::info!("provider lacks the `finalized` block tag; degrading to latest");
+            tracing::info!("finalized block tag unavailable during provider capability probe");
         }
         // Prefer asking the node which fork is active via `eth_config` (EIP-7910, mandatory on
         // Fusaka-ready clients): the EIP-7594 sidecar format is accepted if the chain's current
@@ -201,6 +201,7 @@ type HeaderWatcher = Arc<OnceCell<watch::Receiver<<Ethereum as Network>::HeaderR
 pub struct NodeProvider {
     inner: Box<dyn EthWalletProvider + 'static>,
     capabilities: ProviderCapabilities,
+    require_finalized_tag: bool,
     deployment_blocks: DeploymentBlockCache,
     latest_header_watcher: HeaderWatcher,
     finalized_header_watcher: HeaderWatcher,
@@ -239,6 +240,7 @@ impl NodeProvider {
         let mut this = Self {
             inner: Box::new(provider),
             capabilities,
+            require_finalized_tag: false,
             deployment_blocks: Arc::new(Mutex::new(HashMap::new())),
             latest_header_watcher: Arc::new(OnceCell::new()),
             finalized_header_watcher: Arc::new(OnceCell::new()),
@@ -271,10 +273,13 @@ impl NodeProvider {
 
     /// Returns a shared watcher for the finalized block header via
     /// `eth_getBlockByNumber(finalized, false)`.
-    /// Falls back to latest if the chain does not support the finalized tag.
+    /// Only providers using the default policy may fall back to latest after a failed probe.
     pub async fn finalized_header_watcher(
         &self,
     ) -> watch::Receiver<<Ethereum as Network>::HeaderResponse> {
+        if self.requires_finalized_tag() {
+            return self.required_finalized_header_watcher().await;
+        }
         let finalized = if self.capabilities.finalized_tag {
             BlockNumberOrTag::Finalized
         } else {
@@ -289,11 +294,25 @@ impl NodeProvider {
             .clone()
     }
 
-    /// Waits for a real `finalized` response, even when the tag was unavailable at startup.
-    /// Interop must wait for the settlement endpoint to report finality before importing roots.
-    pub async fn required_finalized_header_watcher(
-        &self,
-    ) -> watch::Receiver<<Ethereum as Network>::HeaderResponse> {
+    /// Selects a settlement policy for this handle and its subsequent clones. A failed
+    /// capability probe may simply mean the first settlement certificate has not arrived.
+    pub fn with_required_finalized_tag(mut self) -> Self {
+        self.require_finalized_tag = true;
+        self
+    }
+
+    pub fn requires_finalized_tag(&self) -> bool {
+        self.require_finalized_tag
+    }
+
+    /// A certified event and its associated commit must come from the same canonical history.
+    /// Detach only this handle from the optimistic logs cache.
+    pub fn without_logs_cache(mut self) -> Self {
+        self.log_cache = None;
+        self
+    }
+
+    pub async fn required_finalized_header(&self) -> <Ethereum as Network>::HeaderResponse {
         let tag = BlockNumberOrTag::Finalized;
         loop {
             let response: TransportResult<Option<<Ethereum as Network>::BlockResponse>> = self
@@ -301,18 +320,24 @@ impl NodeProvider {
                 .request("eth_getBlockByNumber", (tag, false))
                 .await;
             match response {
-                Ok(Some(block)) => {
-                    return self.start_header_watcher(
-                        tag,
-                        self.finalized_poll_interval,
-                        block.header().clone(),
-                    );
-                }
+                Ok(Some(block)) => return block.header().clone(),
                 Ok(None) => tracing::debug!("waiting for the first finalized settlement block"),
                 Err(err) => tracing::debug!(%err, "finalized settlement block unavailable"),
             }
             tokio::time::sleep(self.finalized_poll_interval).await;
         }
+    }
+
+    /// Waits for a real `finalized` response, even when the tag was unavailable at startup.
+    pub async fn required_finalized_header_watcher(
+        &self,
+    ) -> watch::Receiver<<Ethereum as Network>::HeaderResponse> {
+        let header = self.required_finalized_header().await;
+        self.start_header_watcher(
+            BlockNumberOrTag::Finalized,
+            self.finalized_poll_interval,
+            header,
+        )
     }
 
     /// Builds a provider-owned header watcher backed by a raw RPC client request.
@@ -475,6 +500,7 @@ impl Clone for NodeProvider {
         NodeProvider {
             inner: self.inner.dyn_clone(),
             capabilities: self.capabilities,
+            require_finalized_tag: self.require_finalized_tag,
             deployment_blocks: self.deployment_blocks.clone(),
             latest_header_watcher: self.latest_header_watcher.clone(),
             finalized_header_watcher: self.finalized_header_watcher.clone(),
@@ -531,6 +557,9 @@ impl Provider<Ethereum> for NodeProvider {
         block_id: BlockId,
     ) -> TransportResult<Option<BlockNumber>> {
         match block_id {
+            BlockId::Number(BlockNumberOrTag::Finalized) if self.requires_finalized_tag() => {
+                Ok(Some(self.required_finalized_header().await.number()))
+            }
             BlockId::Number(BlockNumberOrTag::Number(num)) => Ok(Some(num)),
             BlockId::Number(BlockNumberOrTag::Latest) => self.get_block_number().await.map(Some),
             _ => {

@@ -1,8 +1,9 @@
 use crate::metrics::METRICS;
 use crate::{L1WatcherConfig, ProcessRawEvents};
-use alloy::primitives::{Address, BlockNumber};
+use alloy::primitives::{Address, B256, BlockNumber};
 use alloy::providers::Provider;
 use alloy::rpc::types::{Filter, Log, ValueOrArray};
+use alloy::sol_types::SolEvent;
 use futures::future::BoxFuture;
 use zksync_os_provider::NodeProvider;
 
@@ -72,12 +73,17 @@ impl<S, P: ProcessRawEvents> StartResolver<S, P> {
     where
         Fut: Future<Output = anyhow::Result<(BlockNumber, P)>> + Send + 'static,
     {
+        let block_boundary = if provider.requires_finalized_tag() {
+            BlockBoundary::RequiredFinalized
+        } else {
+            BlockBoundary::Finalized
+        };
         Self {
             provider,
             address,
             end_block,
             max_blocks_to_process: config.max_blocks_to_process,
-            block_boundary: BlockBoundary::Finalized,
+            block_boundary,
             resolve_start: Box::new(move |start| Box::pin(resolve_start(start))),
         }
     }
@@ -108,6 +114,11 @@ impl<S, P: ProcessRawEvents> StartResolver<S, P> {
             resolve_start,
         } = self;
         let (next_block, processor) = resolve_start(start).await?;
+        let provider = if block_boundary == BlockBoundary::RequiredFinalized {
+            provider.without_logs_cache()
+        } else {
+            provider
+        };
         Ok(L1Watcher {
             provider,
             address,
@@ -188,13 +199,14 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         };
 
         loop {
+            let header = headers.borrow_and_update().clone();
             let cap = match self.end_block {
                 // Closed segment: `end_block` was already resolved against a finalized/executed
                 // batch, so the confirmation/finalization window doesn't apply and we don't need
                 // an additional RPC.
                 Some(end_block) => end_block,
                 None => {
-                    let number = headers.borrow_and_update().number;
+                    let number = header.number;
                     match self.block_boundary {
                         BlockBoundary::Confirmed { confirmations } => {
                             number.saturating_sub(confirmations)
@@ -204,7 +216,9 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
                 }
             };
 
-            if let Err(e) = self.poll(cap).await {
+            let certified = (self.block_boundary == BlockBoundary::RequiredFinalized)
+                .then_some((header.number, header.hash));
+            if let Err(e) = self.poll(cap, certified).await {
                 tracing::error!("l1 watcher fatal error: {e}");
                 panic!("watcher failed: {e}");
             }
@@ -222,7 +236,11 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         }
     }
 
-    async fn poll(&mut self, cap: BlockNumber) -> Result<(), L1WatcherError> {
+    async fn poll(
+        &mut self,
+        cap: BlockNumber,
+        certified: Option<(u64, B256)>,
+    ) -> Result<(), L1WatcherError> {
         while self.next_block <= cap {
             let from_block = self.next_block;
             // Inspect up to `self.max_blocks_to_process` blocks at a time
@@ -231,6 +249,21 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
             let events = self
                 .extract_logs_from_l1_blocks(from_block, to_block)
                 .await?;
+            if let Some(certified) = certified
+                && let ValueOrArray::Value(address) = self.address
+                && self.processor.event_signatures().matches(
+                    &zksync_os_contract_interface::IExecutor::BlockExecution::SIGNATURE_HASH,
+                )
+                && self.processor.topic1_filter().is_none()
+            {
+                let chain =
+                    zksync_os_contract_interface::ZkChain::new(address, self.provider.clone());
+                crate::util::check_certified_execution_scan(
+                    &chain, from_block, to_block, certified, &events,
+                )
+                .await
+                .map_err(L1WatcherError::Other)?;
+            }
 
             let events = self.processor.filter_events(events)?;
 

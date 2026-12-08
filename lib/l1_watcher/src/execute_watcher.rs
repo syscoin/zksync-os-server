@@ -2,10 +2,13 @@ use crate::watcher::{L1WatcherError, StartResolver};
 use crate::{CommittedBatchProvider, L1WatcherConfig, ProcessL1Event, util};
 use alloy::providers::Provider;
 use alloy::rpc::types::Log;
+use std::sync::Arc;
+use std::time::Duration;
 use zksync_os_contract_interface::IExecutor::BlockExecution;
 use zksync_os_contract_interface::ZkChain;
 use zksync_os_provider::NodeProvider;
-use zksync_os_storage_api::WriteFinality;
+use zksync_os_storage_api::{ReadBatch, WriteFinality};
+use zksync_os_types::ProtocolSemanticVersion;
 
 /// Watches L1 execution events and advances the executed finality frontier.
 ///
@@ -26,6 +29,7 @@ pub struct L1ExecuteWatcher<Finality> {
 
 pub struct L1FinalizedExecuteWatcher<Finality> {
     inner: ExecuteWatcherState<Finality>,
+    history: Arc<dyn ReadBatch>,
 }
 
 struct ExecuteWatcherState<Finality> {
@@ -91,6 +95,7 @@ impl<Finality: WriteFinality> L1FinalizedExecuteWatcher<Finality> {
         zk_chain: ZkChain<NodeProvider>,
         committed_batch_provider: CommittedBatchProvider,
         finality: Finality,
+        history: Arc<dyn ReadBatch>,
     ) -> anyhow::Result<StartResolver<(), Self>> {
         tracing::info!(
             config.max_blocks_to_process,
@@ -124,6 +129,7 @@ impl<Finality: WriteFinality> L1FinalizedExecuteWatcher<Finality> {
                     committed_batch_provider,
                     finality,
                 },
+                history,
             };
             Ok((last_l1_block, processor))
         };
@@ -238,10 +244,63 @@ impl<Finality: WriteFinality> ProcessL1Event for L1FinalizedExecuteWatcher<Final
 
     async fn process_event(
         &mut self,
-        _provider: &NodeProvider,
+        provider: &NodeProvider,
         batch_execute: BlockExecution,
-        _log: Log,
+        log: Log,
     ) -> Result<(), L1WatcherError> {
+        let number = batch_execute.batchNumber.to::<u64>();
+        if number < self.inner.next_batch_number {
+            return Ok(());
+        }
+        let height = log
+            .block_number
+            .expect("indexed execute log without height");
+        let diamond = ZkChain::new(log.address(), provider.clone());
+        let strict = provider.requires_finalized_tag();
+        let block_id = if strict {
+            alloy::eips::BlockId::hash_canonical(
+                log.block_hash.expect("indexed log without block hash"),
+            )
+        } else {
+            height.into()
+        };
+        let version =
+            ProtocolSemanticVersion::try_from(diamond.get_raw_protocol_version(block_id).await?)
+                .map_err(|e| L1WatcherError::Other(e.into()))?;
+        if strict && version < ProtocolSemanticVersion::new(0, 30, 0) {
+            // Historical v29 contracts did not report an executed L2 block range.
+            return Ok(());
+        }
+        if strict || version >= ProtocolSemanticVersion::new(0, 33, 0) {
+            // The durable watcher reconstructs each canonical commit once in forward order,
+            // including when many executions arrive together after a long proving backlog.
+            let batch = loop {
+                if let Some(batch) = self
+                    .history
+                    .get_batch_by_number(number)
+                    .map_err(L1WatcherError::Other)?
+                {
+                    break batch;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            if provider.requires_finalized_tag()
+                && (batch.execute_sl_block_number != Some(height)
+                    || batch.execute_sl_block_hash != log.block_hash)
+            {
+                return Err(L1WatcherError::Other(anyhow::anyhow!(
+                    "execution anchor for batch {number} disagrees with the certified index"
+                )));
+            }
+            util::validate_execution_event(&batch, &batch_execute)
+                .map_err(L1WatcherError::Other)?;
+            update_finalized_executed_finality(
+                &self.inner.finality,
+                number,
+                batch.last_block_number(),
+            );
+            return Ok(());
+        }
         self.inner
             .process_execution(
                 batch_execute,

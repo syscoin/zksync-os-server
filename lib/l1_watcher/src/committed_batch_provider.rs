@@ -1,8 +1,8 @@
 use crate::util;
 use alloy::eips::BlockId;
-use alloy::primitives::{B256, BlockNumber, TxHash};
+use alloy::primitives::{Address, B256, BlockNumber, TxHash};
 use alloy::providers::Provider;
-use alloy::rpc::types::Filter;
+use alloy::rpc::types::{Filter, Log};
 use alloy::sol_types::SolEvent;
 use anyhow::Context;
 use futures::stream::{self, StreamExt};
@@ -179,12 +179,12 @@ impl CommittedBatchProvider {
     /// check remain to be fetched.
     async fn load_swept_batches(
         &self,
-        swept: &HashMap<u64, SweptCommit>,
+        swept: &StartupCommits,
         batch_numbers: Vec<u64>,
     ) -> anyhow::Result<()> {
         stream::iter(batch_numbers)
             .map(|batch_number| async move {
-                let swept_commit = swept.get(&batch_number).with_context(|| {
+                let swept_commit = swept.commits.get(&batch_number).with_context(|| {
                     format!(
                         "batch {batch_number} not found in the L1 commit sweep \
                          (reverted after startup state was read?)"
@@ -193,6 +193,7 @@ impl CommittedBatchProvider {
                 let commit_info = util::fetch_commit_batch_info(
                     &self.diamond_proxy_l1,
                     swept_commit.tx_hash,
+                    swept_commit.l1_block_number,
                     batch_number,
                 )
                 .await?;
@@ -201,12 +202,11 @@ impl CommittedBatchProvider {
                     commitment: swept_commit.commitment,
                 }
                 .into_stored();
-                // The sweep cannot tell a live commit from one that was reverted and never
-                // re-committed; the live `storedBatchHash` can. Also validates the calldata
-                // decoding end to end.
+                // The event sweep determines liveness. The on-chain hash independently
+                // checks the decoded calldata and commitment.
                 let live_hash = self
                     .diamond_proxy_l1
-                    .stored_batch_hash(batch_number, BlockId::latest())
+                    .stored_batch_hash(batch_number, swept.anchor)
                     .await?;
                 anyhow::ensure!(
                     batch_info.hash() == live_hash,
@@ -235,41 +235,54 @@ impl CommittedBatchProvider {
     }
 }
 
+struct StartupCommits {
+    commits: HashMap<u64, SweptCommit>,
+    anchor: BlockId,
+}
+
 /// Locates the live commits of all `batch_numbers` with one predicate search and one chunked
 /// `eth_getLogs` sweep.
 ///
-/// The swept window starts at the *oldest* requested batch's commit block — for startup, the
-/// last finalized executed batch — so a long execution/finalization stall blocks node startup
+/// The swept window starts at a commitment of the oldest requested batch. A long
+/// execution/finalization stall can therefore delay node startup
 /// proportionally (see [`sweep_committed_batch_events`] for the cost model).
 async fn sweep_startup_commits(
     diamond_proxy_l1: &ZkChain<NodeProvider>,
     max_blocks_per_query: u64,
     batch_numbers: impl Iterator<Item = u64>,
-) -> anyhow::Result<HashMap<u64, SweptCommit>> {
+) -> anyhow::Result<StartupCommits> {
     let (Some(min_batch), Some(max_batch)) = batch_numbers.fold((None, None), |(min, max), n| {
         (Some(n.min(min.unwrap_or(n))), Some(n.max(max.unwrap_or(n))))
     }) else {
-        return Ok(HashMap::new());
+        return Ok(StartupCommits {
+            commits: HashMap::new(),
+            anchor: BlockId::latest(),
+        });
     };
 
-    let latest = diamond_proxy_l1.provider().get_block_number().await?;
-    // With every requested batch committed as of `latest`, each batch's `storedBatchHash` there
-    // belongs to its live commit — `load_swept_batches` relies on this for its liveness checks.
-    let total_committed = diamond_proxy_l1
-        .get_total_batches_committed(latest.into())
-        .await?;
+    let tip = util::commit_search_tip(diamond_proxy_l1).await?;
+    let latest = tip.number;
+    let anchor = util::commit_read_block(diamond_proxy_l1, &tip);
+    let total_committed = diamond_proxy_l1.get_total_batches_committed(anchor).await?;
     anyhow::ensure!(
         total_committed >= max_batch,
         "batch {max_batch} is not committed on L1 \
          (batches committed as of block {latest}: {total_committed})",
     );
-    let (from_block, _) = util::find_l1_commit_block_by_batch_number(diamond_proxy_l1, min_batch)
-        .await
-        .with_context(|| format!("failed to find live L1 commit block for batch {min_batch}"))?;
-    // No live commit of a batch above `min_batch` can precede `min_batch`'s live commit block:
-    // it would require a later revert below `min_batch`, which would have reverted that batch as
-    // well. So the swept window covers every requested batch.
-    sweep_committed_batch_events(diamond_proxy_l1, from_block, max_blocks_per_query).await
+    // Any counter transition for the oldest batch is a valid lower bound. The single
+    // forward sweep applies every later revert and replacement for all requested batches.
+    let deployment = diamond_proxy_l1.deployment_block().await?;
+    let from_block = util::find_first_true_block(deployment, latest, |height| async move {
+        Ok(diamond_proxy_l1
+            .get_total_batches_committed(height.into())
+            .await?
+            >= min_batch)
+    })
+    .await?;
+    let commits =
+        sweep_committed_batch_events(diamond_proxy_l1, from_block, max_blocks_per_query, &tip)
+            .await?;
+    Ok(StartupCommits { commits, anchor })
 }
 
 /// A batch commit collected by [`sweep_committed_batch_events`]: the batch's last
@@ -289,9 +302,7 @@ struct SweptCommit {
 /// Collects the latest `ReportCommittedBatchRangeZKsyncOS` + `BlockCommit` event pair per batch
 /// number in `[from_block, latest]` with a single chunked `eth_getLogs` pass.
 ///
-/// Reverted-and-recommitted batches resolve to their latest commit by keep-last semantics, but a
-/// commit that was reverted and never re-committed still lingers in the result — callers must
-/// verify liveness (e.g. against `storedBatchHash`) before trusting an entry.
+/// An affecting revert removes both events, including when a replacement shares its block.
 ///
 /// Runtime is linear in the swept range (one sequential `eth_getLogs` per `max_blocks_per_query`
 /// blocks), so this can take minutes when `from_block` lags days behind the L1 tip.
@@ -299,70 +310,125 @@ async fn sweep_committed_batch_events(
     zk_chain: &ZkChain<NodeProvider>,
     from_block: BlockNumber,
     max_blocks_per_query: u64,
+    tip: &alloy::rpc::types::Header,
 ) -> anyhow::Result<HashMap<u64, SweptCommit>> {
-    let provider = zk_chain.provider();
-    let latest = provider.get_block_number().await?;
-    tracing::info!(from_block, latest, "sweeping L1 for committed batch events");
-
-    // The two events of one commit are folded independently and zipped afterwards; both maps use
-    // keep-last semantics so a re-commit within the range overrides the reverted original.
-    let mut reports: HashMap<u64, (RangeInclusive<BlockNumber>, TxHash, BlockNumber)> =
-        HashMap::new();
-    let mut commitments: HashMap<u64, B256> = HashMap::new();
-
-    let mut current_block = from_block;
-    while current_block <= latest {
-        let filter_to_block = latest.min(current_block + max_blocks_per_query - 1);
+    anyhow::ensure!(max_blocks_per_query > 0, "zero L1 log query window");
+    let provider = zk_chain.provider().clone().without_logs_cache();
+    tracing::info!(
+        from_block,
+        latest = tip.number,
+        "sweeping L1 for committed batch events"
+    );
+    let mut sweep = CommitSweep::default();
+    let mut start = from_block;
+    while start <= tip.number {
+        let end = tip
+            .number
+            .min(start.saturating_add(max_blocks_per_query - 1));
         let filter = Filter::new()
             .address(*zk_chain.address())
             .event_signature(vec![
                 ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH,
                 IExecutor::BlockCommit::SIGNATURE_HASH,
+                IExecutor::BlocksRevert::SIGNATURE_HASH,
             ])
-            .from_block(current_block)
-            .to_block(filter_to_block);
-        let mut logs = provider.get_logs(&filter).await?;
-        // `eth_getLogs` results are expected in (block, log index) order already; sort
-        // defensively since keep-last semantics depend on it.
-        logs.sort_by_key(|log| (log.block_number, log.log_index));
+            .from_block(start)
+            .to_block(end);
+        sweep.apply(
+            provider.get_logs(&filter).await?,
+            *zk_chain.address(),
+            start..=end,
+        )?;
+        if end == tip.number {
+            break;
+        }
+        start = end + 1;
+    }
+    util::ensure_commit_anchor(zk_chain, tip).await?;
+    sweep.finish()
+}
+
+#[derive(Default)]
+struct CommitSweep {
+    reports: HashMap<u64, (RangeInclusive<BlockNumber>, TxHash, BlockNumber)>,
+    commitments: HashMap<u64, (B256, TxHash, BlockNumber)>,
+}
+
+impl CommitSweep {
+    fn apply(
+        &mut self,
+        mut logs: Vec<Log>,
+        emitter: Address,
+        window: RangeInclusive<BlockNumber>,
+    ) -> anyhow::Result<()> {
+        logs.sort_unstable_by_key(|log| (log.block_number, log.log_index));
+        let mut previous = None;
         for log in logs {
+            let block = log.block_number.context("commit sweep log without block")?;
+            let index = log.log_index.context("commit sweep log without index")?;
+            let tx = log
+                .transaction_hash
+                .context("commit sweep log without transaction")?;
+            anyhow::ensure!(
+                log.address() == emitter
+                    && !log.removed
+                    && window.contains(&block)
+                    && previous != Some((block, index)),
+                "invalid log in L1 commit sweep"
+            );
+            previous = Some((block, index));
             match log.topic0() {
                 Some(topic) if *topic == ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH => {
                     let report = ReportCommittedBatchRangeZKsyncOS::decode_log(&log.inner)?.data;
-                    reports.insert(
+                    self.reports.insert(
                         report.batchNumber,
-                        (
-                            report.firstBlockNumber..=report.lastBlockNumber,
-                            log.transaction_hash.expect("indexed log without tx hash"),
-                            log.block_number.expect("indexed log without block number"),
-                        ),
+                        (report.firstBlockNumber..=report.lastBlockNumber, tx, block),
                     );
                 }
                 Some(topic) if *topic == IExecutor::BlockCommit::SIGNATURE_HASH => {
                     let commit = IExecutor::BlockCommit::decode_log(&log.inner)?.data;
-                    commitments.insert(commit.batchNumber.to::<u64>(), commit.commitment);
+                    self.commitments.insert(
+                        u64::try_from(commit.batchNumber)?,
+                        (commit.commitment, tx, block),
+                    );
+                }
+                Some(topic) if *topic == IExecutor::BlocksRevert::SIGNATURE_HASH => {
+                    let kept = u64::try_from(
+                        IExecutor::BlocksRevert::decode_log(&log.inner)?.totalBatchesCommitted,
+                    )?;
+                    self.reports.retain(|batch, _| *batch <= kept);
+                    self.commitments.retain(|batch, _| *batch <= kept);
                 }
                 topic => anyhow::bail!("unexpected event topic in commit sweep: {topic:?}"),
             }
         }
-        current_block = filter_to_block + 1;
+        Ok(())
     }
 
-    Ok(reports
-        .into_iter()
-        .filter_map(|(batch_number, (block_range, tx_hash, l1_block_number))| {
-            let commitment = *commitments.get(&batch_number)?;
-            Some((
-                batch_number,
-                SweptCommit {
-                    block_range,
-                    commitment,
-                    tx_hash,
-                    l1_block_number,
-                },
-            ))
-        })
-        .collect())
+    fn finish(self) -> anyhow::Result<HashMap<u64, SweptCommit>> {
+        self.reports
+            .into_iter()
+            .map(|(batch, (block_range, tx_hash, l1_block_number))| {
+                let &(commitment, tx, block) = self
+                    .commitments
+                    .get(&batch)
+                    .with_context(|| format!("missing BlockCommit for batch {batch}"))?;
+                anyhow::ensure!(
+                    tx == tx_hash && block == l1_block_number,
+                    "commit events disagree on transaction for batch {batch}"
+                );
+                Ok((
+                    batch,
+                    SweptCommit {
+                        block_range,
+                        commitment,
+                        tx_hash,
+                        l1_block_number,
+                    },
+                ))
+            })
+            .collect()
+    }
 }
 
 impl Inner {
@@ -402,9 +468,11 @@ fn startup_batch_numbers(
 pub async fn fetch_live_committed_batch(
     diamond_proxy: &ZkChain<NodeProvider>,
     batch_number: u64,
+    max_blocks_per_query: u64,
 ) -> anyhow::Result<(DiscoveredCommittedBatch, TxHash)> {
+    let tip = util::commit_search_tip(diamond_proxy).await?;
     let (l1_block_with_commit, live_hash) =
-        util::find_l1_commit_block_by_batch_number(diamond_proxy, batch_number)
+        util::find_l1_commit_block_at(diamond_proxy, batch_number, max_blocks_per_query, &tip)
             .await
             .with_context(|| {
                 format!("failed to find live L1 commit block for batch {batch_number}")
@@ -421,12 +489,94 @@ pub async fn fetch_live_committed_batch(
         "batch {batch_number} reconstructed from L1 block {l1_block_with_commit} does not hash \
          to the live `storedBatchHash` value {live_hash}",
     );
+    util::ensure_commit_anchor(diamond_proxy, &tip).await?;
     Ok((batch, commit_tx_hash))
 }
 
 #[cfg(test)]
 mod tests {
     use super::startup_batch_numbers;
+
+    #[test]
+    fn startup_sweep_preserves_only_the_live_commit_event_pair() {
+        use super::*;
+        let emitter = Address::repeat_byte(7);
+        let event = |data, height, index, transaction: u8| Log {
+            inner: alloy::primitives::Log {
+                address: emitter,
+                data,
+            },
+            block_number: Some(height),
+            transaction_hash: Some(B256::repeat_byte(transaction)),
+            log_index: Some(index),
+            ..Default::default()
+        };
+        let report = ReportCommittedBatchRangeZKsyncOS {
+            batchNumber: 1,
+            firstBlockNumber: 1,
+            lastBlockNumber: 5,
+        }
+        .encode_log_data();
+        let commit = IExecutor::BlockCommit {
+            batchNumber: alloy::primitives::U256::from(1),
+            batchHash: B256::ZERO,
+            commitment: B256::repeat_byte(99),
+        }
+        .encode_log_data();
+        let rollback = IExecutor::BlocksRevert {
+            totalBatchesCommitted: alloy::primitives::U256::ZERO,
+            totalBatchesVerified: alloy::primitives::U256::ZERO,
+            totalBatchesExecuted: alloy::primitives::U256::ZERO,
+        }
+        .encode_log_data();
+        let mut sweep = CommitSweep::default();
+        sweep
+            .apply(
+                vec![
+                    event(commit.clone(), 10, 1, 1),
+                    event(report.clone(), 10, 0, 1),
+                ],
+                emitter,
+                9..=10,
+            )
+            .unwrap();
+        sweep
+            .apply(
+                vec![
+                    event(commit.clone(), 11, 2, 3),
+                    event(rollback.clone(), 11, 0, 2),
+                    event(report.clone(), 11, 1, 3),
+                ],
+                emitter,
+                11..=12,
+            )
+            .unwrap();
+        let remaining = sweep.finish().unwrap();
+        assert_eq!(remaining[&1].tx_hash, B256::repeat_byte(3));
+        assert_eq!(remaining[&1].l1_block_number, 11);
+        let mut sweep = CommitSweep::default();
+        sweep
+            .apply(
+                vec![
+                    event(report.clone(), 10, 0, 1),
+                    event(commit.clone(), 10, 1, 1),
+                    event(rollback, 10, 2, 2),
+                ],
+                emitter,
+                10..=10,
+            )
+            .unwrap();
+        assert!(sweep.finish().unwrap().is_empty());
+        let mut sweep = CommitSweep::default();
+        sweep
+            .apply(
+                vec![event(report, 10, 0, 1), event(commit, 10, 1, 2)],
+                emitter,
+                10..=10,
+            )
+            .unwrap();
+        assert!(sweep.finish().is_err());
+    }
 
     #[test]
     fn prioritizes_frontier_batches_once() {

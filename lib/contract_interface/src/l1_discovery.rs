@@ -106,6 +106,10 @@ impl L1State {
 
         let validator_timelock = bridgehub_l1.validator_timelock_address().await?;
 
+        // Waiting for the initial certificate can take longer than a batch. Sample the
+        // optimistic counters afterwards so startup cannot place finalized ahead of executed.
+        let (finalized_l1_block_number, last_finalized_executed_batch) =
+            fetch_finalized_executed_batch(&diamond_proxy_l1).await?;
         let latest_l1_block_number = diamond_proxy_l1.provider().get_block_number().await?;
         let last_committed_batch = diamond_proxy_l1
             .get_total_batches_committed(latest_l1_block_number.into())
@@ -116,9 +120,6 @@ impl L1State {
         let last_executed_batch = diamond_proxy_l1
             .get_total_batches_executed(latest_l1_block_number.into())
             .await?;
-        let (finalized_l1_block_number, last_finalized_executed_batch) =
-            fetch_finalized_executed_batch(&diamond_proxy_l1).await?;
-
         let pubdata_pricing_mode = diamond_proxy_l1.get_pubdata_pricing_mode().await?;
         let da_input_mode = match pubdata_pricing_mode {
             PubdataPricingMode::Rollup => BatchDaInputMode::Rollup,
@@ -151,7 +152,7 @@ impl L1State {
             None => BatchVerificationSL::Disabled,
         };
 
-        Ok(Self {
+        Self {
             bridgehub_l1,
             diamond_proxy_l1,
             validator_timelock,
@@ -164,7 +165,8 @@ impl L1State {
             finalized_l1_block_number,
             da_input_mode,
             l1_chain_id,
-        })
+        }
+        .validate_finalized_frontier()
     }
 
     async fn validate_chain_ids(
@@ -193,6 +195,8 @@ impl L1State {
     ) -> anyhow::Result<Self> {
         let this = Self::fetch(l1_provider, bridgehub_address, chain_id).await?;
         let zk_chain = &this.diamond_proxy_l1;
+        let (finalized_l1_block_number, last_finalized_executed_batch) =
+            fetch_finalized_executed_batch(zk_chain).await?;
         let (l1_block_number, batch_finality) =
             wait_to_finalize(zk_chain.provider(), |block_id| async move {
                 Ok(BatchFinality {
@@ -203,9 +207,7 @@ impl L1State {
             })
             .await
             .context("failed to fetch finalized batch state")?;
-        let (finalized_l1_block_number, last_finalized_executed_batch) =
-            fetch_finalized_executed_batch(zk_chain).await?;
-        Ok(Self {
+        Self {
             bridgehub_l1: this.bridgehub_l1,
             diamond_proxy_l1: this.diamond_proxy_l1,
             validator_timelock: this.validator_timelock,
@@ -218,7 +220,23 @@ impl L1State {
             finalized_l1_block_number,
             da_input_mode: this.da_input_mode,
             l1_chain_id: this.l1_chain_id,
-        })
+        }
+        .validate_finalized_frontier()
+    }
+
+    fn validate_finalized_frontier(self) -> anyhow::Result<Self> {
+        if self.diamond_proxy_l1.provider().requires_finalized_tag() {
+            anyhow::ensure!(
+                self.finalized_l1_block_number <= self.l1_block_number
+                    && self.last_finalized_executed_batch <= self.last_executed_batch,
+                "settlement head {} (executed batch {}) is behind finalized block {} (executed batch {})",
+                self.l1_block_number,
+                self.last_executed_batch,
+                self.finalized_l1_block_number,
+                self.last_finalized_executed_batch
+            );
+        }
+        Ok(self)
     }
 
     /// Fetch L1 state, optionally waiting for all pending L1 transactions to finalize first.
@@ -259,24 +277,28 @@ impl L1State {
 async fn fetch_finalized_executed_batch(
     zk_chain: &ZkChain<NodeProvider>,
 ) -> anyhow::Result<(u64, u64)> {
-    let finalized_l1_block_number = zk_chain
-        .provider()
-        .get_block_number_by_id(BlockId::finalized())
-        .await
-        .context("failed to fetch finalized L1 block number")?
-        .context("failed to fetch finalized L1 block number (`None` returned)")?;
+    let provider = zk_chain.provider();
+    let (finalized_l1_block_number, block_id) = if provider.requires_finalized_tag() {
+        let header = provider.required_finalized_header().await;
+        (header.number, BlockId::hash_canonical(header.hash))
+    } else {
+        let number = provider
+            .get_block_number_by_id(BlockId::finalized())
+            .await
+            .context("failed to fetch finalized L1 block number")?
+            .context("failed to fetch finalized L1 block number (`None` returned)")?;
+        (number, number.into())
+    };
 
     if !zk_chain
-        .code_exists_at_block(finalized_l1_block_number.into())
+        .code_exists_at_block(block_id)
         .await
         .context("failed to check ZK chain contract code at finalized L1 block")?
     {
         return Ok((finalized_l1_block_number, 0));
     }
 
-    let last_finalized_executed_batch = zk_chain
-        .get_total_batches_executed(finalized_l1_block_number.into())
-        .await?;
+    let last_finalized_executed_batch = zk_chain.get_total_batches_executed(block_id).await?;
     Ok((finalized_l1_block_number, last_finalized_executed_batch))
 }
 

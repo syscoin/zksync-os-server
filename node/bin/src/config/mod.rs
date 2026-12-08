@@ -1375,6 +1375,10 @@ fn is_positive_f64(&val: &f64) -> bool {
 #[derive(Clone, Debug, DescribeConfig, DeserializeConfig)]
 #[config(derive(Default))]
 pub struct L1WatcherConfig {
+    /// Require a certificate-backed finalized settlement RPC, including for private external nodes.
+    #[config(default_t = false)]
+    pub require_finalized_tag: bool,
+
     /// Max number of L1 blocks to be processed at a time.
     ///
     /// L1 providers have different limits:
@@ -2785,6 +2789,18 @@ mod tests {
         config.l1_sender_config.pubdata_mode = None;
         config.external_price_api_client_config = None;
 
+        let schema = ConfigSchema::new(&super::L1WatcherConfig::DESCRIPTION, "l1_watcher");
+        let repo = ConfigRepository::new(&schema).with(Environment::from_iter(
+            "",
+            [("L1_WATCHER_REQUIRE_FINALIZED_TAG", "true")],
+        ));
+        config.l1_watcher_config = repo
+            .single::<super::L1WatcherConfig>()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(config.l1_watcher_config.require_finalized_tag);
+        assert!(config.batcher_config.direct_poda_rehearsal.is_none());
         config.validate().await.unwrap();
     }
 

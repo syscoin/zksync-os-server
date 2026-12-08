@@ -1,4 +1,4 @@
-use alloy::primitives::BlockNumber;
+use alloy::primitives::{B256, BlockNumber};
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
 use zksync_os_batch_types::DiscoveredCommittedBatch;
@@ -8,6 +8,8 @@ pub struct PersistedBatch {
     #[serde(flatten)]
     pub committed_batch: DiscoveredCommittedBatch,
     pub execute_sl_block_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execute_sl_block_hash: Option<B256>,
 }
 
 impl Deref for PersistedBatch {

@@ -304,6 +304,7 @@ alloy::sol! {
         function getTotalBatchesExecuted() external view returns (uint256);
         function getTotalPriorityTxs() external view returns (uint256);
         function getPubdataPricingMode() external view returns (PubdataPricingMode);
+        function getDAValidatorPair() external view returns (address validator, L2DACommitmentScheme scheme);
         function getAdmin() external view returns (address);
         function getChainTypeManager() external view returns (address);
         function getProtocolVersion() external view returns (uint256);
@@ -847,6 +848,19 @@ impl<P: Provider> ZkChain<P> {
             .call()
             .await
             .enrich("getPubdataPricingMode", None)
+    }
+
+    pub async fn get_da_commitment_scheme(
+        &self,
+        block_id: BlockId,
+    ) -> Result<L2DACommitmentScheme> {
+        self.instance
+            .getDAValidatorPair()
+            .block(block_id)
+            .call()
+            .await
+            .map(|pair| pair.scheme)
+            .enrich("getDAValidatorPair", Some(block_id))
     }
 
     /// Returns true iff the contract has non-empty code at `block_id`.
