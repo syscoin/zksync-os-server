@@ -3,6 +3,15 @@ use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
 use zksync_os_batch_types::DiscoveredCommittedBatch;
 
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LocalReplayCheckpoint {
+    pub genesis: B256,
+    pub batch: u64,
+    pub block: u64,
+    pub stored: B256,
+    pub header: B256,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PersistedBatch {
     #[serde(flatten)]

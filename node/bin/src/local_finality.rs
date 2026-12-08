@@ -10,13 +10,13 @@ use zksync_os_native_pig::{NativeBatchBlock, generate_syscoin_poda_batch_run};
 use zksync_os_provider::NodeProvider;
 use zksync_os_state_full_diffs::FullDiffsState;
 use zksync_os_storage::{
-    db::{BlockReplayStorage, ExecutedBatchStorage, LocalReplayCheckpoint},
+    db::{BlockReplayStorage, ExecutedBatchStorage},
     in_memory::Finality,
     lazy::RepositoryManager,
 };
 use zksync_os_storage_api::{
-    BlockHashes, PersistedBatch, ReadBatch, ReadFinality, ReadReplay, ReadRepository,
-    RepositoryBlock, WriteFinality,
+    BlockHashes, LocalReplayCheckpoint, PersistedBatch, ReadBatch, ReadFinality, ReadReplay,
+    ReadRepository, RepositoryBlock, WriteFinality,
 };
 use zksync_os_types::ProtocolSemanticVersion;
 

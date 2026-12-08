@@ -5,4 +5,4 @@ mod repository;
 pub use repository::RepositoryDb;
 
 mod batch;
-pub use batch::{ExecutedBatchStorage, LocalReplayCheckpoint};
+pub use batch::ExecutedBatchStorage;

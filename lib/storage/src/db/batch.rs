@@ -1,23 +1,14 @@
 use crate::metrics::BATCH_STORAGE_METRICS;
-use alloy::primitives::{B256, BlockNumber};
+use alloy::primitives::BlockNumber;
 use anyhow::Context;
 use std::path::Path;
 use zksync_os_rocksdb::RocksDB;
 use zksync_os_rocksdb::db::{NamedColumnFamily, WriteBatch as RocksdbWriteBatch};
-use zksync_os_storage_api::{PersistedBatch, ReadBatch, WriteBatch};
+use zksync_os_storage_api::{LocalReplayCheckpoint, PersistedBatch, ReadBatch, WriteBatch};
 
 #[derive(Clone, Debug)]
 pub struct ExecutedBatchStorage {
     db: RocksDB<ExecutedBatchColumnFamily>,
-}
-
-#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct LocalReplayCheckpoint {
-    pub genesis: B256,
-    pub batch: u64,
-    pub block: u64,
-    pub stored: B256,
-    pub header: B256,
 }
 
 /// Column families for storage of executed batches.
