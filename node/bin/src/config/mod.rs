@@ -7,7 +7,7 @@ use num::{BigInt, BigUint, rational::Ratio};
 use reth_net_nat::net_if::resolve_net_if_ip;
 use reth_network_peers::TrustedPeer;
 use smart_config::metadata::{SizeUnit, TimeUnit};
-use smart_config::value::SecretString;
+use smart_config::value::{ExposeSecret, SecretString};
 use smart_config::{
     ByteSize, ConfigRepository, ConfigSchema, ConfigSources, DescribeConfig, DeserializeConfig,
     ErrorWithOrigin, EtherAmount, ParseErrors, Serde,
@@ -1900,9 +1900,17 @@ pub struct BatchVerificationConfig {
     pub client_enabled: bool,
     /// [main node] Threshold (number of needed signatures).
     #[config(default_t = 1)]
+    #[config_validate(custom(
+        |root: &Config, value: &u64| !root.batch_verification_config.server_enabled || *value > 0,
+        "requires a positive batch verification threshold"
+    ))]
     pub threshold: u64,
     /// [main node] Accepted signer pubkeys.
-    #[config(default_t = vec!["0x36615Cf349d7F6344891B1e7CA7C72883F5dc049".into()], with = Delimited::new(","))]
+    #[config(default, with = Delimited::new(","))]
+    #[config_validate(custom(
+        |_root: &Config, value: &Vec<String>| value.iter().all(|signer| signer.parse::<Address>().is_ok()),
+        "requires valid signer addresses"
+    ))]
     pub accepted_signers: Vec<String>,
     /// [main node] Iteration timeout.
     #[config(default_t = Duration::from_secs(5))]
@@ -1911,8 +1919,12 @@ pub struct BatchVerificationConfig {
     #[config(default_t = Duration::from_secs(1))]
     pub retry_delay: Duration,
     /// [external node] Signing key.
-    // default address 0x36615Cf349d7F6344891B1e7CA7C72883F5dc049
-    #[config(default_t = "0x7726827caac94a7f9e1b160f7ea819f172f7b6f9d2a97f992c38edeab82d4110".into())]
+    #[config(secret, default_t = "".into())]
+    #[config_validate(custom(
+        |root: &Config, key: &SecretString| !root.batch_verification_config.client_enabled ||
+            key.expose_secret().parse::<alloy::signers::local::PrivateKeySigner>().is_ok(),
+        "requires an explicit signing key when batch verification signing is enabled"
+    ))]
     pub signing_key: SecretString,
     /// Stop accepting transactions when batch verification falls this many batches behind
     /// its upstream.
@@ -2811,6 +2823,28 @@ mod tests {
         );
         assert!(
             err.contains("`batch_verification.client_enabled` requires `network.enabled=true`")
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_verifier_has_no_signing_identity_until_configured() {
+        let mut config = base_config(NodeRole::ExternalNode);
+        assert!(config.batch_verification_config.accepted_signers.is_empty());
+        assert!(
+            config
+                .batch_verification_config
+                .signing_key
+                .expose_secret()
+                .is_empty()
+        );
+        config.batch_verification_config.client_enabled = true;
+        assert!(
+            config
+                .validate()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("explicit signing key")
         );
     }
 
