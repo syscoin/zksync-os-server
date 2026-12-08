@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 FIXTURE_SHA256 = "98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef"
+PRICED_SHA256 = "087d97da2daa6ae6d94373ca1d2c2b56cf41acbc4c16ceccb86e6f0f53e5d903"
 BOOTLOADER = "0x0000000000000000000000000000000000008001"
 MARKER_SLOT = "0x0678b576bbd3b9af1682ceb1adf154bbfad21b773c6a087fc156df41ec0645fc"
 CANONICAL_MARKER = "0x9ce093d8469aca33737fb3f9d194c4e982319de91dc4f86237560fa12fd25662"
@@ -102,7 +103,7 @@ def zk_singleton_root(leaf):
     return "0x" + leaf.hex()
 
 
-def check_included(url, sender, expected, paid_gas):
+def check_included(url, sender, expected, paid_gas, gas_price):
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         receipt = rpc(url, "eth_getTransactionReceipt", expected["id"])
@@ -113,7 +114,8 @@ def check_included(url, sender, expected, paid_gas):
         raise TimeoutError(f"receipt missing for {expected['id']}")
     check(receipt["transactionHash"], expected["id"], "receipt identification")
     check(receipt["type"], "0x6", "receipt type")
-    check(receipt["effectiveGasPrice"], "0x2", "paid price per gas")
+    check(receipt["effectiveGasPrice"], hex(gas_price), "paid price per gas")
+    check(receipt["frameFeePaid"], hex(gas_price * int(paid_gas, 16)), "exact fee charged")
     check(receipt["gasUsed"], paid_gas, "paid gas after refunds")
     check(receipt["cumulativeGasUsed"], paid_gas, "single-transaction cumulative paid gas")
     check(receipt["payer"].lower(), expected["payer"], "payer")
@@ -143,34 +145,28 @@ def check_included(url, sender, expected, paid_gas):
     print(f"PASS canonical {expected['id']} at {header['hash']}", flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path)
-    parser.add_argument("fixture", type=Path)
-    parser.add_argument("--preflight-only", action="store_true")
-    args = parser.parse_args()
-    binary, source = args.binary.resolve(), args.fixture.resolve()
+def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=False):
     contents = source.read_bytes()
-    check(hashlib.sha256(contents).hexdigest(), FIXTURE_SHA256, "compiled reference fixture")
+    check(hashlib.sha256(contents).hexdigest(), digest, "compiled reference fixture")
     fixture = json.loads(contents)
-    # Both signed fixtures have zero net value transfer and pay a base fee and tip of one each.
+    # Both signed fixtures have zero net value transfer, so the account delta independently proves the fee.
     balance = int(fixture["alloc"][fixture["sender"]]["balance"], 16)
     transactions = []
     for entry in fixture["transactions"]:
         new_balance = int(entry["balance"], 16)
-        paid_gas, remainder = divmod(balance - new_balance, 2)
+        paid_gas, remainder = divmod(balance - new_balance, gas_price)
         check(remainder, 0, "reference fee")
         transactions.append((entry, hex(paid_gas)))
         balance = new_balance
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
-        with node(binary, root / "data", source, root / "node.log") as url:
+        with node(binary, root / "data", source, root / "node.log", priced=priced) as url:
             check_genesis(url, fixture)
-            if args.preflight_only:
+            if preflight_only:
                 return
             for entry, paid_gas in transactions:
                 check(rpc(url, "eth_sendRawTransaction", entry["raw"]), entry["id"], "submitted transaction ID")
-                check_included(url, fixture["sender"], entry, paid_gas)
+                check_included(url, fixture["sender"], entry, paid_gas, gas_price)
                 before = rpc(url, "eth_blockNumber")
                 try:
                     rpc(url, "eth_sendRawTransaction", entry["raw"])
@@ -179,11 +175,13 @@ def main():
                 else:
                     raise ValueError("previously included frame was accepted again")
                 check(rpc(url, "eth_blockNumber"), before, "unchanged head after duplicate")
-        with node(binary, root / "data", source, root / "restored.log") as url:
+        with node(binary, root / "data", source, root / "restored.log", priced=priced) as url:
             check_genesis(url, fixture)
             for entry, paid_gas in transactions:
-                check_included(url, fixture["sender"], entry, paid_gas)
+                check_included(url, fixture["sender"], entry, paid_gas, gas_price)
         print("PASS restart and replay", flush=True)
+        if priced:
+            return
         with node(binary, root / "priced", source, root / "priced.log", priced=True) as url:
             check_genesis(url, fixture)
             first = fixture["transactions"][0]
@@ -198,6 +196,22 @@ def main():
             check(rpc(url, "eth_getTransactionReceipt", first["id"]), None, "priced rejection has no receipt")
             check(rpc(url, "eth_getTransactionCount", fixture["sender"], "latest"), "0x0", "priced rejection nonce")
             print("PASS priced native work requires sufficient signed fees", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("--priced-fixture", type=Path)
+    parser.add_argument("--preflight-only", action="store_true")
+    args = parser.parse_args()
+    if not args.preflight_only and args.priced_fixture is None:
+        parser.error("--priced-fixture is required for complete qualification")
+    binary = args.binary.resolve()
+    qualify_pair(binary, args.fixture.resolve(), FIXTURE_SHA256, 2, priced=False, preflight_only=args.preflight_only)
+    if args.priced_fixture is not None:
+        qualify_pair(binary, args.priced_fixture.resolve(), PRICED_SHA256, 5001, priced=True,
+                     preflight_only=args.preflight_only)
 
 
 if __name__ == "__main__":

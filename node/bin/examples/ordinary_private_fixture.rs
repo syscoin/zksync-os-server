@@ -150,7 +150,7 @@ fn genesis(sender: Address, contract: Address) -> State {
     state
 }
 /// Compiled by account PR 423 and executed against the pinned Bogota implementation.
-fn canonical_genesis(path: &Path) -> Result<State> {
+fn canonical_genesis(path: &Path, reference_fees: bool) -> Result<State> {
     use alloy::primitives::{Bytes, b256, keccak256, ruint::aliases::B160};
     use zk_ee_0_5_6::common_structs::derive_flat_storage_key;
     use zk_os_api_0_5_6::frame_profile::{CANONICAL_MARKER, marker_key};
@@ -170,9 +170,12 @@ fn canonical_genesis(path: &Path) -> Result<State> {
         storage: BTreeMap<B256, U256>,
     }
     let bytes = std::fs::read(path)?;
+    let digest = keccak256(&bytes);
     ensure!(
-        keccak256(&bytes)
-            == b256!("3a9c954d0d9bf3939b7ad54fafcd26e62cdb957438c87741b52623dfe006ca09"),
+        digest == b256!("3a9c954d0d9bf3939b7ad54fafcd26e62cdb957438c87741b52623dfe006ca09")
+            || (!reference_fees
+                && digest
+                    == b256!("9664d5a3a95c86ef95b408d79681843ddedfe8414c9a4ac73e7cb7a17106a1b5")),
         "unrecognized compiled frame fixture"
     );
     let fixture: Fixture = serde_json::from_slice(&bytes)?;
@@ -331,7 +334,7 @@ async fn main() -> Result<()> {
         let path = args
             .next()
             .context("specify the compiled node fixture JSON")?;
-        canonical_genesis(Path::new(&path))?
+        canonical_genesis(Path::new(&path), reference_fees)?
     } else {
         let raw = alloy::hex::decode(include_str!("private_fixtures/birth.hex").trim())?;
         let (claim, _) =
