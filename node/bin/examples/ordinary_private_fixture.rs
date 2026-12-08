@@ -151,7 +151,7 @@ fn genesis(sender: Address, contract: Address) -> State {
 }
 /// Compiled by account PR 423 and executed against the pinned Bogota implementation.
 fn canonical_genesis(path: &Path) -> Result<State> {
-    use alloy::primitives::{Bytes, aliases::U160, b256, keccak256};
+    use alloy::primitives::{Bytes, b256, keccak256, ruint::aliases::B160};
     use zk_ee_0_5_6::common_structs::derive_flat_storage_key;
     use zk_os_api_0_5_6::frame_profile::{CANONICAL_MARKER, marker_key};
 
@@ -198,7 +198,7 @@ fn canonical_genesis(path: &Path) -> Result<State> {
         state.preimages.insert(hash, props.encoding().to_vec());
         for (slot, value) in account.storage {
             let flat =
-                derive_flat_storage_key(&U160::from_be_bytes(address.into_array()), &slot.0.into());
+                derive_flat_storage_key(&B160::from_be_bytes(address.into_array()), &slot.0.into());
             state.values.insert(
                 B256::from(flat.as_u8_array()),
                 B256::from(value.to_be_bytes::<32>()),
