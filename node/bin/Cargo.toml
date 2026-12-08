@@ -127,6 +127,7 @@ url.workspace = true
 tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
+zk_ee_0_5_6.workspace = true
 zk_os_api_0_5_6 = { workspace = true, features = ["dev-frame-block"] }
 zk_os_basic_system_0_5_6.workspace = true
 zksync_os_merkle_tree_api.workspace = true

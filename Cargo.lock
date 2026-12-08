@@ -18323,6 +18323,7 @@ dependencies = [
  "vise",
  "zk_ee 0.1.0 (git+https://github.com/matter-labs/zksync-os?tag=v0.2.10-interface-v0.1.3-2026-02-10)",
  "zk_ee 0.1.0 (git+https://github.com/matter-labs/zksync-os?tag=v0.3.2-interface-v0.1.3)",
+ "zk_ee 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=4c8066c30a03c9756a65fe5c8f060826b5da819c)",
  "zksync_os_api 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=4c8066c30a03c9756a65fe5c8f060826b5da819c)",
  "zksync_os_backpressure",
  "zksync_os_base_token_adjuster",

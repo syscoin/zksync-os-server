@@ -308,7 +308,7 @@ pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
         )
         .into_rpc(),
     )?;
-    let allowed = [
+    let mut allowed = vec![
         "eth_sendRawTransaction",
         "eth_getTransactionReceipt",
         "eth_getTransactionByHash",
@@ -319,6 +319,14 @@ pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
         "eth_chainId",
         "eth_blockNumber",
     ];
+    if profile == zk_os_api_0_5_6::frame_profile::FrameProfile::Canonical {
+        allowed.extend([
+            "eth_getCode",
+            "eth_call",
+            "eth_getBlockByHash",
+            "eth_getRawTransactionByHash",
+        ]);
+    }
     let unused: Vec<_> = module
         .method_names()
         .filter(|n| !allowed.contains(n))

@@ -61,15 +61,18 @@ pub trait ReadRpcStorage: ReadStateHistory + Clone {
 
     /// Resolve block's number by its id.
     fn resolve_block_number(&self, block_id: BlockId) -> RepositoryResult<Option<BlockNumber>> {
-        let block_hash_or_number = self.resolve_block_hash_or_number(block_id);
-        match block_hash_or_number {
-            // todo: should be possible to not load the entire block here
-            BlockHashOrNumber::Hash(block_hash) => Ok(self
-                .repository()
-                .get_block_by_hash(block_hash)?
-                .map(|header| header.number)),
-            BlockHashOrNumber::Number(number) => Ok(Some(number)),
+        if let BlockId::Hash(requested) = block_id {
+            let Some(header) = self.repository().get_block_by_hash(requested.block_hash)? else {
+                return Ok(None);
+            };
+            // State history is keyed by height. A retained orphan's state cannot be
+            // served by consulting the canonical replacement at the same height.
+            let canonical = self.repository().get_block_by_number(header.number)?;
+            return Ok(canonical
+                .filter(|block| block.hash() == requested.block_hash)
+                .map(|block| block.number));
         }
+        Ok(self.resolve_block_hash_or_number(block_id).as_number())
     }
 
     /// Get sealed block with transaction hashes number by its id.

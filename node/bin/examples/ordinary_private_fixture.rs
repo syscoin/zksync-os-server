@@ -102,14 +102,14 @@ impl ReadRpcStorage for Storage {
         self.tree.as_ref()
     }
 }
-fn context() -> BlockContext {
+fn context(general_frames: bool) -> BlockContext {
     BlockContext {
         chain_id: 31337,
         gas_limit: 100_000_000,
         pubdata_limit: 2_000_000,
         execution_version: zksync_os_types::ExecutionVersion::V8 as u32,
         coinbase: Address::repeat_byte(0x96),
-        eip1559_basefee: U256::from(100_000),
+        eip1559_basefee: U256::from(if general_frames { 1 } else { 100_000 }),
         pubdata_price: U256::from(10),
         native_price: U256::ONE,
         blob_fee: U256::ONE,
@@ -149,6 +149,69 @@ fn genesis(sender: Address, contract: Address) -> State {
     );
     state
 }
+/// Compiled by account PR 423 and executed against the pinned Bogota implementation.
+fn canonical_genesis(path: &Path) -> Result<State> {
+    use alloy::primitives::{Bytes, aliases::U160, b256, keccak256};
+    use zk_ee_0_5_6::common_structs::derive_flat_storage_key;
+    use zk_os_api_0_5_6::frame_profile::{CANONICAL_MARKER, marker_key};
+
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        #[serde(rename = "chainId")]
+        chain_id: u64,
+        alloc: BTreeMap<Address, Account>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Account {
+        balance: U256,
+        #[serde(with = "alloy::serde::quantity")]
+        nonce: u64,
+        code: Bytes,
+        storage: BTreeMap<B256, U256>,
+    }
+    let bytes = std::fs::read(path)?;
+    ensure!(
+        keccak256(&bytes)
+            == b256!("3a9c954d0d9bf3939b7ad54fafcd26e62cdb957438c87741b52623dfe006ca09"),
+        "unrecognized compiled frame fixture"
+    );
+    let fixture: Fixture = serde_json::from_slice(&bytes)?;
+    ensure!(fixture.chain_id == 31337, "unexpected chain id");
+    let mut state = State::default();
+    for (address, account) in fixture.alloc {
+        let mut props = AccountProperties {
+            balance: account.balance,
+            nonce: account.nonce,
+            ..Default::default()
+        };
+        if !account.code.is_empty() {
+            let padded = zk_os_api_0_5_6::helpers::set_properties_code(&mut props, &account.code);
+            state
+                .preimages
+                .insert(B256::from(props.bytecode_hash.as_u8_array()), padded);
+        }
+        let hash = B256::from(props.compute_hash().as_u8_array());
+        state.values.insert(
+            B256::from(account_properties_key(&address.into_array()).as_u8_array()),
+            hash,
+        );
+        state.preimages.insert(hash, props.encoding().to_vec());
+        for (slot, value) in account.storage {
+            let flat =
+                derive_flat_storage_key(&U160::from_be_bytes(address.into_array()), &slot.0.into());
+            state.values.insert(
+                B256::from(flat.as_u8_array()),
+                B256::from(value.to_be_bytes::<32>()),
+            );
+        }
+    }
+    state.values.insert(
+        B256::from(marker_key().as_u8_array()),
+        B256::from(CANONICAL_MARKER),
+    );
+    Ok(state)
+}
+
 async fn apply(
     storage: &Storage,
     prev: &State,
@@ -260,18 +323,28 @@ async fn main() -> Result<()> {
     );
     let root = Path::new(&dir);
     std::fs::create_dir_all(root)?;
-    let raw = alloy::hex::decode(include_str!("private_fixtures/birth.hex").trim())?;
-    let (claim, _) = inspect_local_call(&raw, 31337).map_err(|_| anyhow::anyhow!("bad fixture"))?;
-    let sender = args
-        .next()
-        .map(|s| s.parse())
-        .transpose()?
-        .unwrap_or_else(|| Address::from(claim.sender));
-    ensure!(
-        sender != Address::ZERO && sender != Address::from(claim.recipient),
-        "invalid fixture funding address"
-    );
-    let state = genesis(sender, Address::from(claim.recipient));
+    let arg = args.next();
+    let general_frames = arg.as_deref() == Some("--frame-fixture");
+    let state = if general_frames {
+        let path = args
+            .next()
+            .context("specify the compiled node fixture JSON")?;
+        canonical_genesis(Path::new(&path))?
+    } else {
+        let raw = alloy::hex::decode(include_str!("private_fixtures/birth.hex").trim())?;
+        let (claim, _) =
+            inspect_local_call(&raw, 31337).map_err(|_| anyhow::anyhow!("bad fixture"))?;
+        let sender = arg
+            .map(|s| s.parse())
+            .transpose()?
+            .unwrap_or_else(|| Address::from(claim.sender));
+        ensure!(
+            sender != Address::ZERO && sender != Address::from(claim.recipient),
+            "invalid fixture funding address"
+        );
+        genesis(sender, Address::from(claim.recipient))
+    };
+    ensure!(args.next().is_none(), "unexpected fixture arguments");
     let entries: Vec<_> = state
         .values
         .iter()
@@ -292,9 +365,9 @@ async fn main() -> Result<()> {
     );
     let mut header = zksync_os_genesis::genesis_header().into_inner();
     header.state_root = expected;
-    header.gas_limit = context().gas_limit;
-    header.timestamp = context().timestamp;
-    header.base_fee_per_gas = Some(context().eip1559_basefee.to());
+    header.gas_limit = context(general_frames).gas_limit;
+    header.timestamp = context(general_frames).timestamp;
+    header.base_fee_per_gas = Some(context(general_frames).eip1559_basefee.to());
     let header = Sealed::new(header);
     let hash = header.hash();
     let repo = RepositoryInMemory::new(Sealed::new_unchecked(
@@ -307,7 +380,7 @@ async fn main() -> Result<()> {
     let replay = BlockReplayStorage::new_without_genesis(&root.join("wal"), 31337);
     if replay.get_context(0).is_none() {
         let r = ReplayRecord {
-            block_context: context(),
+            block_context: context(general_frames),
             transactions: vec![],
             previous_block_timestamp: 0,
             node_version: "0.1.0".parse()?,
@@ -390,7 +463,7 @@ async fn main() -> Result<()> {
             zksync_os_mempool::TransactionPool::remove_transactions(&pool, vec![*tx.hash()]);
             continue;
         }
-        let mut ctx = context();
+        let mut ctx = context(general_frames);
         ctx.block_number = height;
         ctx.timestamp = height;
         ctx.block_hashes = replay.get_context(height - 1).unwrap().block_hashes;
