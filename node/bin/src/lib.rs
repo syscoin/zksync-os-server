@@ -927,6 +927,15 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
                 .expect("cannot read certified genesis"),
             "local genesis differs from certified registration"
         );
+        assert_eq!(
+            repositories
+                .get_block_by_number(0)
+                .expect("cannot read RPC genesis")
+                .expect("missing RPC genesis")
+                .hash(),
+            genesis.state().await.header.hash(),
+            "RPC genesis differs from certified registration"
+        );
         // SYSCOIN: Startup can rewrite its replay suffix. Only the prefix below its first
         // replay block is stable until the local tree manager completes each replacement.
         let stable_prefix = starting_block
@@ -1085,6 +1094,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         run_en_pipeline(
             &config,
             replays_for_sequencer,
+            starting_block,
             completed_tree,
             committed_batch_provider.clone(),
             node_startup_state,
@@ -1682,6 +1692,7 @@ async fn run_main_node_pipeline(
 async fn run_en_pipeline(
     config: &Config,
     replays_for_sequencer: tokio::sync::mpsc::Receiver<ReplayRecord>,
+    starting_block: u64,
     completed_tree: Option<watch::Sender<u64>>,
     committed_batch_provider: CommittedBatchProvider,
     node_state_on_startup: NodeStateOnStartup,
@@ -1712,6 +1723,7 @@ async fn run_en_pipeline(
 
     let pipeline = Pipeline::new(runtime.clone())
         .pipe(ExternalNodeCommandSource {
+            next_block: starting_block,
             replays_for_sequencer,
             up_to_block: config.sequencer_config.en_sync_up_to_block,
             pipeline_gate,
