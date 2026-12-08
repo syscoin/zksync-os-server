@@ -571,8 +571,17 @@ mod tests {
         let (sender, nonce) = (first.signer(), first.nonce());
         assert_eq!((replacement.signer(), replacement.nonce()), (sender, nonce));
         assert_ne!(first.hash(), replacement.hash());
-        let (output, txs) = block_with_tx(1, &first);
+        let earlier_in_block = ZkTransaction::from(SystemTxEnvelope::set_sl_chain_id(8, 0));
+        let (mut output, mut txs) = block_with_tx(1, &first);
+        output.tx_results.push(output.tx_results[0].clone());
+        txs.insert(0, earlier_in_block);
         let (block1, _) = repository.populate_in_memory(output, txs);
+        assert_eq!(
+            repository
+                .get_transaction_hash_by_sender_nonce(sender, nonce)
+                .unwrap(),
+            Some(*first.hash())
+        );
         let (output, txs) = block_with_tx(2, &replacement);
         let (block2, _) = repository.populate_in_memory(output, txs);
         let (_, older_txs) = repository.get_block_and_transactions_by_number(1).unwrap();
