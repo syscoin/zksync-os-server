@@ -137,9 +137,10 @@ impl BlockOutput {
 #[cfg(test)]
 mod tests {
     use super::{BlockOutput, BlockPubdata};
-    use crate::{ExecutionVersion, ZkReceiptEnvelope};
+    use crate::ExecutionVersion;
     use alloy::consensus::{Header, Sealable};
-    use std::collections::BTreeMap;
+    use zksync_os_interface::error::InvalidTransaction;
+    use zksync_os_interface::types::{ExecutionResult, TxOutput};
 
     fn block_output(pubdata: BlockPubdata) -> BlockOutput {
         BlockOutput {
@@ -152,6 +153,48 @@ mod tests {
             pubdata,
             computational_native_used: 0,
         }
+    }
+
+    #[test]
+    fn frame_receipts_use_included_indices_after_rejections() {
+        let raw = alloy::primitives::hex!(
+            "06dd64940000000000000000000000000000000000000000c6c501c28080c0"
+        );
+        let mut block = block_output(BlockPubdata::Length(0));
+        let output = |gas_used| TxOutput {
+            execution_result: ExecutionResult::Revert(vec![]),
+            gas_used,
+            gas_refunded: 0,
+            computational_native_used: 0,
+            native_used: 0,
+            pubdata_used: 0,
+            contract_address: None,
+            logs: vec![],
+            l2_to_l1_logs: vec![],
+            storage_writes: vec![],
+        };
+        block.tx_results = vec![
+            Err(InvalidTransaction::FilteredByValidator),
+            Ok(output(40)),
+            Ok(output(60)),
+        ];
+        assert!(
+            block
+                .attach_frame_receipts(vec![(0, raw.to_vec())])
+                .is_err()
+        );
+        assert!(
+            block
+                .attach_frame_receipts(vec![(1, raw.to_vec())])
+                .is_err()
+        );
+        block
+            .attach_frame_receipts(vec![(2, raw.to_vec())])
+            .unwrap();
+        assert_eq!(
+            block.frame_receipts.keys().copied().collect::<Vec<_>>(),
+            [1]
+        );
     }
 
     #[test]
