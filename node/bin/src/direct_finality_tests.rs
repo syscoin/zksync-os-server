@@ -9,7 +9,7 @@ use alloy::sol_types::{SolCall, SolEvent, SolValue};
 use axum::{Json, Router, routing::post};
 use reth_tasks::Runtime;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zksync_os_contract_interface::l1_discovery::L1State;
@@ -29,6 +29,10 @@ struct Settlement {
     parent_chain: AtomicU64,
     latest: AtomicU64,
     executed: AtomicU64,
+    commit_history: Mutex<Vec<(u64, u64)>>,
+    legacy_numeric_only: AtomicBool,
+    change_anchor_on_tx_read: AtomicBool,
+    extend_tip_on_tx_read: AtomicU64,
     persisted_hash: Mutex<B256>,
     minor: AtomicU64,
     anchored_version_reads: AtomicU64,
@@ -197,6 +201,9 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
                     json!("0x01")
                 }
                 "eth_call" => {
+                    if params[1].is_object() && seen.legacy_numeric_only.load(Ordering::SeqCst) {
+                        return error();
+                    }
                     let input: Bytes = serde_json::from_value(params[0]["input"].clone()).unwrap();
                     let selector = &input[..4];
                     if selector == IZKChain::getTotalBatchesExecutedCall::SELECTOR
@@ -209,12 +216,15 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
                     } else if selector == IBridgehub::getZKChainCall::SELECTOR {
                         json!(address.into_word())
                     } else if selector == IZKChain::storedBatchHashCall::SELECTOR {
-                        if params[1].is_object() {
+                        if params[1].is_object() || !seen.commit_history.lock().unwrap().is_empty()
+                        {
                             json!(*seen.persisted_hash.lock().unwrap())
                         } else {
                             json!(genesis_hash)
                         }
-                    } else if selector == IZKChain::getTotalBatchesExecutedCall::SELECTOR {
+                    } else if selector == IZKChain::getTotalBatchesExecutedCall::SELECTOR
+                        || selector == IZKChain::getTotalBatchesCommittedCall::SELECTOR
+                    {
                         let height = if let Some(hash) = params[1].get("blockHash") {
                             serde_json::from_value::<B256>(hash.clone()).unwrap()[0] as u64
                         } else {
@@ -224,14 +234,21 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
                                 .and_then(|number| u64::from_str_radix(number, 16).ok())
                                 .unwrap_or(u64::MAX)
                         };
-                        json!(B256::from(
-                            U256::from(if height < 11 {
-                                0
-                            } else {
-                                seen.executed.load(Ordering::SeqCst)
-                            })
-                            .to_be_bytes::<32>()
-                        ))
+                        let count = if selector == IZKChain::getTotalBatchesCommittedCall::SELECTOR
+                        {
+                            seen.commit_history
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .rev()
+                                .find(|(h, _)| *h <= height)
+                                .map_or(0, |(_, c)| *c)
+                        } else if height < 11 {
+                            0
+                        } else {
+                            seen.executed.load(Ordering::SeqCst)
+                        };
+                        json!(B256::from(U256::from(count).to_be_bytes::<32>()))
                     } else if selector == IZKChain::getProtocolVersionCall::SELECTOR {
                         if params[1].is_object() {
                             seen.anchored_version_reads.fetch_add(1, Ordering::SeqCst);
@@ -262,7 +279,23 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
                             .collect::<Vec<_>>()
                     )
                 }
-                "eth_getTransactionByHash" => seen.transaction.lock().unwrap().clone(),
+                "eth_getTransactionByHash" => {
+                    if seen.change_anchor_on_tx_read.swap(false, Ordering::SeqCst) {
+                        seen.conflicting_height
+                            .store(seen.latest.load(Ordering::SeqCst), Ordering::SeqCst);
+                    }
+                    let extension = seen.extend_tip_on_tx_read.swap(0, Ordering::SeqCst);
+                    if extension != 0 {
+                        seen.latest.store(extension, Ordering::SeqCst);
+                    }
+                    let mut transaction = seen.transaction.lock().unwrap().clone();
+                    if params[0] == json!(B256::repeat_byte(8)) {
+                        transaction["hash"] = params[0].clone();
+                        transaction["blockNumber"] = json!("0x8");
+                        transaction["blockHash"] = json!(B256::repeat_byte(8));
+                    }
+                    transaction
+                }
                 _ => return error(),
             };
             Json(json!({"jsonrpc":"2.0","id":id,"result":value}))
@@ -575,7 +608,8 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
     let _ = old.await;
     network.minor.store(30, Ordering::SeqCst);
     let missing_report = tokio::spawn(
-        L1PersistBatchWatcher::create_watcher(config, chain.clone(), history.clone()).run(()),
+        L1PersistBatchWatcher::create_watcher(config.clone(), chain.clone(), history.clone())
+            .run(()),
     );
     assert!(
         tokio::time::timeout(Duration::from_secs(5), missing_report)
@@ -585,5 +619,154 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
             .is_panic()
     );
     assert_eq!(history.latest_batch(), 0);
+    // The two transactions carry identical calldata and stored hashes; only the later
+    // transaction remains live after the intervening rollback.
+    *network.persisted_hash.lock().unwrap() = executed_fixture(&network, address);
+    *network.commit_history.lock().unwrap() = vec![(8, 1), (9, 0), (10, 1)];
+    {
+        let mut events = network.logs.lock().unwrap();
+        events.retain(|log| log.block_number != Some(8));
+        let first: Vec<_> = events
+            .iter()
+            .filter(|log| log.block_number == Some(10))
+            .cloned()
+            .map(|mut log| {
+                log.block_number = Some(8);
+                log.block_hash = Some(B256::repeat_byte(8));
+                log.transaction_hash = Some(B256::repeat_byte(8));
+                log
+            })
+            .collect();
+        events.extend(first);
+        events.push(log_at(
+            address,
+            9,
+            IExecutor::BlocksRevert {
+                totalBatchesCommitted: U256::ZERO,
+                totalBatchesVerified: U256::ZERO,
+                totalBatchesExecuted: U256::ZERO,
+            },
+        ));
+        events.reverse();
+    }
+    network.scans.lock().unwrap().clear();
+    L1PersistBatchWatcher::create_watcher(config, chain.clone(), batches.clone())
+        .resolve(())
+        .await
+        .unwrap();
+    {
+        let scans = network.scans.lock().unwrap();
+        assert!(!scans.is_empty());
+        assert!(scans.iter().all(|(_, to)| {
+            u64::from_str_radix(to.as_str().unwrap().trim_start_matches("0x"), 16).unwrap() <= 11
+        }));
+    }
+    let (found, tx) = zksync_os_l1_watcher::fetch_live_committed_batch(chain, 1, 2)
+        .await
+        .unwrap();
+    assert_eq!(found.batch_info.hash(), hash);
+    assert_eq!(tx, B256::repeat_byte(10));
+    network
+        .change_anchor_on_tx_read
+        .store(true, Ordering::SeqCst);
+    assert!(
+        zksync_os_l1_watcher::fetch_live_committed_batch(chain, 1, 2)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("settlement anchor changed")
+    );
+    network.conflicting_height.store(0, Ordering::SeqCst);
+    network.legacy_numeric_only.store(true, Ordering::SeqCst);
+    assert_eq!(
+        zksync_os_l1_watcher::fetch_live_committed_batch(&before_upgrade, 1, 2)
+            .await
+            .unwrap()
+            .1,
+        tx
+    );
+    network.legacy_numeric_only.store(false, Ordering::SeqCst);
+    let prior_tip = network.latest.load(Ordering::SeqCst);
+    network
+        .extend_tip_on_tx_read
+        .store(prior_tip + 1, Ordering::SeqCst);
+    // A later native block with normal progress does not invalidate the commit.
+    assert_eq!(
+        zksync_os_l1_watcher::fetch_live_committed_batch(chain, 1, 2)
+            .await
+            .unwrap()
+            .1,
+        tx
+    );
+    network.logs.lock().unwrap().push(log_at(
+        address,
+        prior_tip + 2,
+        IExecutor::BlocksRevert {
+            totalBatchesCommitted: U256::ZERO,
+            totalBatchesVerified: U256::ZERO,
+            totalBatchesExecuted: U256::ZERO,
+        },
+    ));
+    network
+        .commit_history
+        .lock()
+        .unwrap()
+        .extend([(prior_tip + 2, 0), (prior_tip + 3, 1)]);
+    {
+        let mut logs = network.logs.lock().unwrap();
+        let replacement: Vec<_> = logs
+            .iter()
+            .filter(|log| log.block_number == Some(10))
+            .cloned()
+            .map(|mut log| {
+                let at = prior_tip + 3;
+                log.block_number = Some(at);
+                log.block_hash = Some(B256::repeat_byte(at as u8));
+                log.transaction_hash = Some(B256::repeat_byte(at as u8));
+                log
+            })
+            .collect();
+        logs.extend(replacement);
+    }
+    network
+        .extend_tip_on_tx_read
+        .store(prior_tip + 3, Ordering::SeqCst);
+    // The original tip remains canonical and the stored hash and latest counter are unchanged.
+    assert!(
+        zksync_os_l1_watcher::fetch_live_committed_batch(chain, 1, 2)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("was reverted after the commit snapshot")
+    );
+    // Repeat this scripted history through the startup sweep, including the delayed transaction read.
+    network.latest.store(prior_tip + 1, Ordering::SeqCst);
+    network
+        .extend_tip_on_tx_read
+        .store(prior_tip + 3, Ordering::SeqCst);
+    let mut loaded = state.clone();
+    loaded.last_committed_batch = 1;
+    loaded.last_proved_batch = 1;
+    loaded.last_executed_batch = 1;
+    loaded.last_finalized_executed_batch = 1;
+    assert!(
+        CommittedBatchProvider::new(&runtime, &loaded, 2, async || genesis.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("was reverted after the commit snapshot")
+    );
+    network
+        .commit_history
+        .lock()
+        .unwrap()
+        .push((prior_tip + 3, 0));
+    assert!(
+        zksync_os_l1_watcher::fetch_live_committed_batch(chain, 1, 2)
+            .await
+            .unwrap_err()
+            .chain()
+            .any(|error| error.to_string().contains("not committed on L1"))
+    );
     rpc.abort();
 }

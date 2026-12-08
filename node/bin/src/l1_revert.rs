@@ -1,5 +1,5 @@
 use alloy::eips::BlockId;
-use alloy::primitives::U256;
+use alloy::primitives::{B256, U256};
 use anyhow::Context as _;
 use backon::{ConstantBuilder, Retryable};
 use std::time::Duration;
@@ -17,6 +17,7 @@ struct RevertPlan {
     /// Revert all committed batches above this number on the settlement layer.
     last_l1_batch_to_keep: u64,
     l1_reverter_sk: SignerConfig,
+    expected_commit: Option<B256>,
 }
 
 /// Derives `last_l1_batch_to_keep` from `from_block_number` by scanning committed-only batches on L1.
@@ -29,6 +30,7 @@ struct RevertPlan {
 async fn derive_last_l1_batch_to_keep(
     from_block_number: u64,
     l1_state: &L1State,
+    max_blocks: u64,
 ) -> anyhow::Result<u64> {
     let last_committed_batch = l1_state.last_committed_batch;
     let last_executed_batch = l1_state.last_executed_batch;
@@ -42,7 +44,7 @@ async fn derive_last_l1_batch_to_keep(
     );
 
     let fetch_committed = |batch: u64| async move {
-        fetch_live_committed_batch(&l1_state.diamond_proxy_l1, batch)
+        fetch_live_committed_batch(&l1_state.diamond_proxy_l1, batch, max_blocks)
             .await
             .map(|(batch_data, _commit_tx_hash)| batch_data)
             .with_context(|| format!("failed to fetch committed batch {batch} from L1"))
@@ -100,6 +102,7 @@ async fn perform_l1_revert(
     l1_state: &L1State,
     chain_id: u64,
     l1_provider: &NodeProvider,
+    max_blocks: u64,
 ) -> anyhow::Result<()> {
     let mut l1_provider = l1_provider.clone();
 
@@ -129,6 +132,15 @@ async fn perform_l1_revert(
         "performing startup L1 revert"
     );
 
+    if let Some(expected) = plan.expected_commit {
+        let batch = plan.last_l1_batch_to_keep + 1;
+        let (_, actual) =
+            fetch_live_committed_batch(&l1_state.diamond_proxy_l1, batch, max_blocks).await?;
+        anyhow::ensure!(
+            actual == expected,
+            "batch {batch} commit changed during revert preflight"
+        );
+    }
     let revert_tx = validator_timelock
         .revertBatchesSharedBridge(
             *l1_state.diamond_proxy_l1.address(),
@@ -223,6 +235,7 @@ async fn ensure_revert(
 async fn plan_l1_revert(
     rebuild: &RebuildConfig,
     l1_state: &L1State,
+    max_blocks: u64,
 ) -> anyhow::Result<Option<RevertPlan>> {
     match rebuild {
         RebuildConfig::BlockRebuild { .. } => Ok(None),
@@ -238,12 +251,13 @@ async fn plan_l1_revert(
             );
 
             let last_l1_batch_to_keep =
-                derive_last_l1_batch_to_keep(bounds.from_block_number, l1_state)
+                derive_last_l1_batch_to_keep(bounds.from_block_number, l1_state, max_blocks)
                     .await
                     .context("failed to derive last_l1_batch_to_keep")?;
 
             Ok(Some(RevertPlan {
                 last_l1_batch_to_keep,
+                expected_commit: None,
                 l1_reverter_sk: l1_reverter_sk.clone(),
             }))
         }
@@ -270,12 +284,13 @@ async fn plan_l1_revert(
                 l1_state.last_executed_batch,
             );
 
-            let (_, on_chain_commit_tx_hash) =
-                fetch_live_committed_batch(&l1_state.diamond_proxy_l1, from_batch_number)
-                    .await
-                    .context(
-                        "failed to fetch on-chain commit tx hash for L1Revert from_batch_number",
-                    )?;
+            let (_, on_chain_commit_tx_hash) = fetch_live_committed_batch(
+                &l1_state.diamond_proxy_l1,
+                from_batch_number,
+                max_blocks,
+            )
+            .await
+            .context("failed to fetch on-chain commit tx hash for L1Revert from_batch_number")?;
 
             if on_chain_commit_tx_hash != *from_batch_commit_tx_hash {
                 tracing::info!(
@@ -297,6 +312,7 @@ async fn plan_l1_revert(
 
             Ok(Some(RevertPlan {
                 last_l1_batch_to_keep: from_batch_number - 1,
+                expected_commit: Some(*from_batch_commit_tx_hash),
                 l1_reverter_sk: l1_reverter_sk.clone(),
             }))
         }
@@ -319,12 +335,24 @@ pub async fn revert_l1_on_startup(
         .chain_id
         .context("`genesis.chain_id` is required for startup rebuild")?;
 
-    match plan_l1_revert(rebuild, l1_state).await? {
+    match plan_l1_revert(
+        rebuild,
+        l1_state,
+        config.l1_watcher_config.max_blocks_to_process,
+    )
+    .await?
+    {
         None => Ok(false),
         Some(plan) => {
-            perform_l1_revert(&plan, l1_state, chain_id, l1_provider)
-                .await
-                .context("failed to perform startup L1 revert")?;
+            perform_l1_revert(
+                &plan,
+                l1_state,
+                chain_id,
+                l1_provider,
+                config.l1_watcher_config.max_blocks_to_process,
+            )
+            .await
+            .context("failed to perform startup L1 revert")?;
             Ok(true)
         }
     }

@@ -2,6 +2,7 @@ use crate::traits::ProcessRawEvents;
 use crate::watcher::{L1WatcherError, StartResolver};
 use crate::{L1WatcherConfig, util};
 use alloy::eips::BlockId;
+use alloy::providers::Provider;
 use alloy::rpc::types::{Log, Topic};
 use alloy::sol_types::SolEvent;
 use anyhow::Context;
@@ -51,6 +52,7 @@ impl<BatchStorage: WriteBatch> L1PersistBatchWatcher<BatchStorage> {
         let provider = zk_chain.provider().clone();
         let address = (*zk_chain.address()).into();
 
+        let max_blocks = config.max_blocks_to_process;
         let resolve_start = move |()| async move {
             let last_persisted_batch = batch_storage.latest_batch();
             tracing::info!(
@@ -60,12 +62,55 @@ impl<BatchStorage: WriteBatch> L1PersistBatchWatcher<BatchStorage> {
 
             // Start at `last_persisted_batch` so we re-validate it on resume; at genesis batch 0
             // resolves to the deployment block, scanning the whole history.
-            let (start_block, _) =
-                util::find_l1_commit_block_by_batch_number(&zk_chain, last_persisted_batch)
-                    .await
-                    .with_context(|| {
-                        format!("failed to find L1 commit for batch #{last_persisted_batch}")
-                    })?;
+            let start_block = if last_persisted_batch == 0 {
+                zk_chain.deployment_block().await?
+            } else {
+                let persisted = batch_storage
+                    .get_batch_by_number(last_persisted_batch)?
+                    .context("latest persisted batch is missing")?;
+                // Execution is irreversible. Reverts after execution cannot change this commit.
+                let height = match persisted.execute_sl_block_number {
+                    Some(height) => height,
+                    None => {
+                        util::find_l1_execute_block_by_batch_number(&zk_chain, last_persisted_batch)
+                            .await?
+                    }
+                };
+                let execution = zk_chain
+                    .provider()
+                    .get_block_by_number(height.into())
+                    .await?
+                    .context("missing block for persisted execution")?
+                    .header;
+                anyhow::ensure!(
+                    persisted
+                        .execute_sl_block_hash
+                        .is_none_or(|hash| hash == execution.hash),
+                    "persisted execution block differs from canonical history"
+                );
+                let executed = zk_chain
+                    .get_total_batches_executed(util::commit_read_block(&zk_chain, &execution))
+                    .await?;
+                anyhow::ensure!(
+                    executed >= last_persisted_batch,
+                    "batch {last_persisted_batch} was not yet executed at its recorded height"
+                );
+                let (start, hash) = util::find_l1_commit_block_at(
+                    &zk_chain,
+                    last_persisted_batch,
+                    max_blocks,
+                    &execution,
+                )
+                .await
+                .with_context(|| {
+                    format!("failed to find L1 commit for persisted batch #{last_persisted_batch}")
+                })?;
+                anyhow::ensure!(
+                    hash == persisted.hash(),
+                    "persisted batch differs from settlement"
+                );
+                start
+            };
 
             let processor = Self {
                 batch_storage,
