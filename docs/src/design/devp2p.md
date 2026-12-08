@@ -33,7 +33,8 @@ connections.
   `GetBlockReplays` (0x00) and `BlockReplays` (0x01), using the v3 replay record encoding.
 - `zks/6` — peers on private chain 31337 with the canonical EIP-8141 genesis marker advertise
   only this capability. Its v5 record carries each transaction as its exact EIP-2718 bytes.
-  Main and external nodes select the profile from their own verified genesis. A peer without
+  Main and external nodes bind the marker to registered batch zero at a certified settlement head.
+  An external node pins its genesis file or the Bridgehub address and chain ID. A peer without
   that capability cannot sync the private chain. Replay still executes the frame in the guest.
 - `zks/0` — a bare-bones version kept in-tree for tests only. Its replay records carry just the
   block number, and the network service never registers it.
