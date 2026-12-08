@@ -25,13 +25,13 @@ fn binary_source_config(reference: &str) -> Option<BinarySourceConfig> {
     match reference {
         // The V6 VK was generated from the original v0.2.5 binaries; 0.2.x rebuild tags
         // produce different ones.
-        "v0.2.10-interface-v0.1.3-2026-02-10" | "eee951a44b8e252408bbe8ed277853b367dca987" => {
+        "v0.2.10-interface-v0.1.3-2026-02-10" | "ba23fc4c5ec417a4ea845adab2cf16f6b9db2b88" => {
             Some(BinarySourceConfig {
                 proving_version: "V6",
                 download_tag: "v0.2.5",
             })
         }
-        "v0.3.2-interface-v0.1.3" | "16d629a03f05591875d5990f07375ecd58ed62d7" => {
+        "v0.3.2-interface-v0.1.3" | "330092398960e21f4b125a083a56b1bb5060c2bf" => {
             Some(BinarySourceConfig {
                 proving_version: "V7",
                 download_tag: "v0.3.1-interface-v0.1.3",
