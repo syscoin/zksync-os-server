@@ -1255,9 +1255,8 @@ async fn run_main_node_pipeline(
         config.prover_api_config.max_assigned_batch_range,
     );
 
-    let prover_api_port = if config.prover_api_config.enabled {
-        let prover_listener = prebound_prover_api_listener
-            .expect("prover API is enabled but prover API listener was not prebound");
+    // Direct v33 proves against the finalized GKR receipt and has no HTTP job queue.
+    let prover_api_port = if let Some(prover_listener) = prebound_prover_api_listener {
         let port = prover_listener
             .local_addr()
             .expect("prover server local_addr")

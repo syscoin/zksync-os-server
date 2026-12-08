@@ -56,8 +56,9 @@ impl BoundListeners {
             .then_some(config.status_server_config.address.as_str());
         let prover_api_address = (config.general_config.node_role.is_main()
             && config.batcher_config.enabled
-            && config.prover_api_config.enabled)
-            .then_some(config.prover_api_config.address.as_str());
+            && config.prover_api_config.enabled
+            && config.batcher_config.direct_poda_rehearsal.is_none())
+        .then_some(config.prover_api_config.address.as_str());
 
         Self::bind(
             &config.rpc_config.address,
@@ -94,6 +95,10 @@ async fn bind_tcp_listener(address: &str, service: Service) -> anyhow::Result<Tc
     let addr: SocketAddr = address
         .parse()
         .with_context(|| format!("malformed {service} bind address {address:?}"))?;
+    anyhow::ensure!(
+        service != Service::ProverApi || addr.ip().is_loopback(),
+        "legacy prover API requires a loopback socket"
+    );
     let deadline = Instant::now() + BIND_RETRY_TIMEOUT;
     loop {
         match TcpListener::bind(addr).await {

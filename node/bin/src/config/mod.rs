@@ -1404,9 +1404,11 @@ pub struct L1WatcherConfig {
 #[derive(Clone, Debug, DescribeConfig, DeserializeConfig)]
 #[config(derive(Default))]
 pub struct MempoolConfig {
-    #[config(default_t = usize::MAX)]
+    /// Maximum pending transactions. RPC submissions share this budget.
+    #[config(default_t = 100_000)]
     pub max_pending_txs: usize,
-    #[config(default_t = usize::MAX)]
+    /// Maximum combined size of pending transactions in bytes.
+    #[config(default_t = 1024 * 1024 * 1024)]
     pub max_pending_size: usize,
     /// Minimal fee per gas (in WEI) for a transaction to be accepted by mempool
     /// Defaults to `7` which is the lowest possible value of base fee under mainnet EIP-1559 params
@@ -1541,8 +1543,15 @@ pub struct ProverApiConfig {
     #[config(default_t = true)]
     pub enabled: bool,
 
-    /// Prover API address to listen on.
-    #[config(default_t = "0.0.0.0:3124".into())]
+    /// Bind the legacy worker API behind an authenticated local reverse proxy.
+    #[config(default_t = "127.0.0.1:3124".into())]
+    #[config_validate(custom(
+        |root: &Config, value: &String| {
+            !root.prover_api_config.enabled || value.parse::<std::net::SocketAddr>()
+                .is_ok_and(|address| address.ip().is_loopback())
+        },
+        "must use a loopback socket for the legacy prover API"
+    ))]
     pub address: String,
 
     /// Pool of in-process fake FRI provers that instantly produce dummy proofs, bypassing real proving.
@@ -2282,11 +2291,14 @@ impl From<InteropFeeUpdaterConfig> for zksync_os_mempool::InteropFeeUpdaterConfi
 
 impl From<MempoolConfig> for zksync_os_mempool::PoolConfig {
     fn from(c: MempoolConfig) -> Self {
-        Self {
+        let mut pool = Self {
             pending_limit: SubPoolLimit::new(c.max_pending_txs, c.max_pending_size),
             minimal_protocol_basefee: c.minimal_protocol_basefee,
             ..Default::default()
-        }
+        };
+        // RPC submits to the local pool, including when the request came from a remote wallet.
+        pool.local_transactions_config.no_exemptions = true;
+        pool
     }
 }
 
@@ -2671,6 +2683,30 @@ mod tests {
             fee_config: FeeConfig::default(),
             backpressure_config: BackpressureConfig::default(),
         }
+    }
+
+    #[test]
+    fn public_rpc_uses_finite_pending_and_per_sender_limits() {
+        let config = MempoolConfig::default();
+        let pool: zksync_os_mempool::PoolConfig = config.into();
+        assert_eq!(pool.pending_limit.max_txs, 100_000);
+        assert_eq!(pool.pending_limit.max_size, 1024 * 1024 * 1024);
+        assert!(pool.local_transactions_config.no_exemptions);
+    }
+
+    #[tokio::test]
+    async fn legacy_prover_api_uses_loopback_only() {
+        let mut config = base_config(NodeRole::MainNode);
+        assert_eq!(config.prover_api_config.address, "127.0.0.1:3124");
+        config.prover_api_config.address = "0.0.0.0:3124".into();
+        assert!(
+            config
+                .validate()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("loopback")
+        );
     }
 
     #[tokio::test]

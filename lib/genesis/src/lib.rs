@@ -390,6 +390,13 @@ pub trait GenesisInputSource: Debug + Send + Sync + 'static {
     async fn genesis_input(&self) -> anyhow::Result<GenesisInput>;
 }
 
+#[async_trait::async_trait]
+impl GenesisInputSource for GenesisInput {
+    async fn genesis_input(&self) -> anyhow::Result<GenesisInput> {
+        Ok(self.clone())
+    }
+}
+
 #[derive(Debug)]
 pub struct FileGenesisInputSource {
     path: PathBuf,
