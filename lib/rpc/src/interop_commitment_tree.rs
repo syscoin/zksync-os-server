@@ -13,8 +13,39 @@ use alloy::eips::BlockId;
 use alloy::primitives::{B256, U256};
 use alloy::rpc::types::TransactionRequest;
 use alloy::sol_types::SolCall;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 use zksync_os_contract_interface::IL2InteropCommitmentTree;
 use zksync_os_types::L2_INTEROP_COMMITMENT_TREE_ADDRESS;
+
+// Shares capacity across all proof RPC methods and namespace instances in this process.
+static HISTORICAL_SCAN_SLOTS: Semaphore = Semaphore::const_new(2);
+const HISTORICAL_SCAN_BUDGET: Duration = Duration::from_secs(3);
+
+fn check_scan_budget(start: Instant) -> Result<(), InteropCommitmentTreeError> {
+    if start.elapsed() >= HISTORICAL_SCAN_BUDGET {
+        return Err(InteropCommitmentTreeError::ScanBudget);
+    }
+    Ok(())
+}
+
+async fn scan_on_worker<T: Send + 'static>(
+    work: impl FnOnce(Instant) -> Result<T, InteropCommitmentTreeError> + Send + 'static,
+) -> Result<T, InteropCommitmentTreeError> {
+    let permit = HISTORICAL_SCAN_SLOTS
+        .try_acquire()
+        .map_err(|_| InteropCommitmentTreeError::ScanBusy)?;
+    let start = Instant::now();
+    // A disconnected caller must not return this slot while its blocking work is running.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        check_scan_budget(start)?;
+        work(start)
+    })
+    .await
+    .map_err(InteropCommitmentTreeError::ScanWorker)?
+}
 
 /// Failure while reconstructing the atomic-interop commitment tree.
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +64,12 @@ pub enum InteropCommitmentTreeError {
     },
     #[error("commitment tree leaf count exceeds the RPC index range")]
     IndexOverflow,
+    #[error("historical commitment-tree proof workers are busy; retry later")]
+    ScanBusy,
+    #[error("historical commitment-tree lookup exceeded its work budget")]
+    ScanBudget,
+    #[error("historical commitment-tree proof worker stopped")]
+    ScanWorker(#[source] tokio::task::JoinError),
     #[error("commitment tree has no sentinel leaf")]
     MissingSentinel,
     #[error(
@@ -104,18 +141,24 @@ impl<RpcStorage: ReadRpcStorage> InteropCommitmentTreeReader<RpcStorage> {
         })
     }
 
-    pub(crate) fn find_leaf(
-        &self,
+    pub(crate) async fn find_leaf(
+        self: &Arc<Self>,
         block: BlockId,
-        predicate: impl Fn(&ImtLeaf) -> bool,
+        predicate: impl Fn(&ImtLeaf) -> bool + Send + 'static,
     ) -> Result<Option<(u64, ImtLeaf)>, InteropCommitmentTreeError> {
-        for index in 0..self.leaf_count(block)? {
-            let leaf = self.leaf_at(index, block)?;
-            if predicate(&leaf) {
-                return Ok(Some((index, leaf)));
+        let reader = Arc::clone(self);
+        scan_on_worker(move |start| {
+            for index in 0..reader.leaf_count(block)? {
+                check_scan_budget(start)?;
+                let leaf = reader.leaf_at(index, block)?;
+                check_scan_budget(start)?;
+                if predicate(&leaf) {
+                    return Ok(Some((index, leaf)));
+                }
             }
-        }
-        Ok(None)
+            Ok(None)
+        })
+        .await
     }
 
     pub(crate) fn merkle_path(
@@ -131,13 +174,36 @@ impl<RpcStorage: ReadRpcStorage> InteropCommitmentTreeReader<RpcStorage> {
         )
     }
 
-    pub(crate) fn read_legacy(
-        &self,
+    pub(crate) async fn read_legacy(
+        self: &Arc<Self>,
         block: BlockId,
     ) -> Result<IndexedMerkleTree, InteropCommitmentTreeError> {
-        let leaves = (0..self.leaf_count(block)?)
-            .map(|index| self.leaf_at(index, block))
-            .collect::<Result<_, _>>()?;
-        Ok(IndexedMerkleTree::new(leaves))
+        let reader = Arc::clone(self);
+        scan_on_worker(move |start| {
+            let mut leaves = Vec::new();
+            for index in 0..reader.leaf_count(block)? {
+                check_scan_budget(start)?;
+                leaves.push(reader.leaf_at(index, block)?);
+            }
+            check_scan_budget(start)?;
+            let tree = IndexedMerkleTree::new(leaves);
+            check_scan_budget(start)?;
+            Ok(tree)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_scan_budget_is_an_error_not_an_absent_leaf() {
+        let expired = Instant::now() - HISTORICAL_SCAN_BUDGET;
+        assert!(matches!(
+            check_scan_budget(expired),
+            Err(InteropCommitmentTreeError::ScanBudget)
+        ));
     }
 }
