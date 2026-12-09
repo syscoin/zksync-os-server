@@ -2,6 +2,7 @@ use crate::config::DirectGkrWorkerConfig;
 use alloy::eips::BlockId;
 use alloy::primitives::{Address, B256, U256, keccak256};
 use alloy::providers::Provider;
+use alloy::transports::{RpcError, TransportError};
 use anyhow::{Context, ensure};
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,6 +24,50 @@ alloy::sol! {
 }
 
 const RECEIPT_WAIT_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+const RECEIPT_GATEWAY_RETRY_DELAY: Duration = Duration::from_secs(2);
+const MAX_RECEIPT_GATEWAY_RETRIES: usize = 2;
+
+fn transient_gateway_status(error: &anyhow::Error) -> Option<u16> {
+    let transport = error
+        .downcast_ref::<TransportError>()
+        .or_else(|| match error.downcast_ref::<alloy::contract::Error>()? {
+            alloy::contract::Error::TransportError(transport) => Some(transport),
+            _ => None,
+        });
+    match transport {
+        Some(RpcError::Transport(kind)) => kind
+            .as_http_error()
+            .map(|http| http.status)
+            .filter(|status| matches!(status, 502..=504)),
+        _ => None,
+    }
+}
+
+async fn retry_gateway_read<T, Fut>(
+    mut read: impl FnMut() -> Fut,
+    delay: Duration,
+) -> anyhow::Result<T>
+where
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let mut retries = 0;
+    loop {
+        match read().await {
+            Err(error) => {
+                let Some(status) = transient_gateway_status(&error) else {
+                    return Err(error);
+                };
+                if retries == MAX_RECEIPT_GATEWAY_RETRIES {
+                    return Err(error);
+                }
+                retries += 1;
+                tracing::debug!(retry = retries, status, "retrying certified receipt read");
+                tokio::time::sleep(delay).await;
+            }
+            Ok(result) => return Ok(result),
+        }
+    }
+}
 
 // Keep the exact waiter alive: cancelling its consumer would drop the in-order batch.
 async fn report_while_waiting<T>(
@@ -103,9 +148,13 @@ impl DirectReceipts {
         loop {
             // Bind every read to one canonical block, even if finality advances between requests.
             let hash = finalized.borrow_and_update().hash;
-            if self
-                .check_at(hash, metadata.chain_address, batch.chain_id, statement)
-                .await?
+            // Gateway outages are not receipt absence. Retry only an explicitly
+            // transient HTTP failure at the exact same canonical block and statement.
+            if retry_gateway_read(
+                || self.check_at(hash, metadata.chain_address, batch.chain_id, statement),
+                RECEIPT_GATEWAY_RETRY_DELAY,
+            )
+            .await?
             {
                 return Ok(FriProof::DirectGkrReceipt {
                     statement,
@@ -184,6 +233,76 @@ mod tests {
         })
         .await;
         assert_eq!(result.unwrap(), 42);
+    }
+
+    use alloy::transports::TransportErrorKind;
+
+    #[tokio::test]
+    async fn transient_gateway_failure_can_resume_receipt_wait() {
+        let mut attempts = 0;
+        let proof = retry_gateway_read(
+            || {
+                attempts += 1;
+                let outcome = if attempts == 1 {
+                    Err(alloy::contract::Error::from(TransportErrorKind::http_error(
+                        503,
+                        String::new(),
+                    ))
+                    .into())
+                } else {
+                    Ok(true)
+                };
+                std::future::ready(outcome)
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(proof.unwrap());
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn absence_and_non_gateway_errors_do_not_retry() {
+        let mut attempts = 0;
+        let result = retry_gateway_read(
+            || {
+                attempts += 1;
+                std::future::ready(Ok(false))
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(!result.unwrap());
+        assert_eq!(attempts, 1);
+        let result = retry_gateway_read(
+            || {
+                attempts += 1;
+                std::future::ready(Err::<(), _>(
+                    TransportErrorKind::http_error(403, String::new()).into(),
+                ))
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn exhausted_gateway_retries_never_return_receipt_absence() {
+        let mut attempts = 0;
+        let result = retry_gateway_read(
+            || {
+                attempts += 1;
+                std::future::ready(Err::<bool, _>(
+                    TransportErrorKind::http_error(504, String::new()).into(),
+                ))
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 1 + MAX_RECEIPT_GATEWAY_RETRIES);
     }
 
     use alloy::network::EthereumWallet;
