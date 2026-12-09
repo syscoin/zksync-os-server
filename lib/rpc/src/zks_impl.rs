@@ -578,29 +578,22 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
             (end_block, IMT_END_ROOT_LEAF_INDEX)
         };
         let historical_block = boundary_block.into();
-        let hint = match kind {
-            ImtProofKind::Inclusion => {
-                historical_imt_index(self.storage.state_view_at(boundary_block)?, commit_value)
-            }
-            ImtProofKind::BeginTimeout | ImtProofKind::EndTimeout(_) => None,
-        };
-        let hinted_leaf = if let Some(index) = hint {
-            self.commitment_tree_reader
-                .leaf_at_if_present(index, historical_block)?
-                .filter(|leaf| kind.matches_leaf(commit_value, leaf))
-                .map(|leaf| (index, leaf))
-        } else {
-            None
-        };
-        let found = match hinted_leaf {
-            Some(leaf) => Some(leaf),
-            None => {
-                self.commitment_tree_reader
-                    .find_leaf(historical_block, move |leaf| kind.matches_leaf(commit_value, leaf))
-                    .await?
-            }
-        };
-        let Some((index, leaf)) = found else {
+        let storage = self.storage.clone();
+        let Some((index, leaf, path)) = self
+            .commitment_tree_reader
+            .find_leaf_with_path(
+                historical_block,
+                move || match kind {
+                    ImtProofKind::Inclusion => {
+                        let state = storage.state_view_at(boundary_block).ok()?;
+                        historical_imt_index(state, commit_value)
+                    }
+                    ImtProofKind::BeginTimeout | ImtProofKind::EndTimeout(_) => None,
+                },
+                move |leaf| kind.matches_leaf(commit_value, leaf),
+            )
+            .await?
+        else {
             return Ok(None);
         };
 
@@ -612,9 +605,6 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
         } else {
             end_root
         };
-        let path = self
-            .commitment_tree_reader
-            .merkle_path(index, historical_block)?;
         let membership = checked_imt_proof(index, leaf, path, boundary_root)?;
 
         let (logs, _) = self.batch_l2_to_l1_log_leaves(batch, None)?;

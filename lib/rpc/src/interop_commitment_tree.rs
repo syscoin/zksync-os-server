@@ -47,6 +47,49 @@ async fn scan_on_worker<T: Send + 'static>(
     .map_err(InteropCommitmentTreeError::ScanWorker)?
 }
 
+type LocatedLeafPath = (u64, ImtLeaf, Vec<B256>);
+
+// Runs inside one worker permit, including the optional hint and final path read.
+fn find_leaf_with_path(
+    start: Instant,
+    index_hint: impl FnOnce() -> Option<u64>,
+    leaf_count: impl FnOnce() -> Result<u64, InteropCommitmentTreeError>,
+    leaf_at: impl Fn(u64) -> Result<ImtLeaf, InteropCommitmentTreeError>,
+    merkle_path: impl FnOnce(u64) -> Result<Vec<B256>, InteropCommitmentTreeError>,
+    predicate: impl Fn(&ImtLeaf) -> bool,
+) -> Result<Option<LocatedLeafPath>, InteropCommitmentTreeError> {
+    let hint = index_hint();
+    check_scan_budget(start)?;
+    let count = leaf_count()?;
+    check_scan_budget(start)?;
+    let hinted = hint
+        .filter(|&index| index != 0 && index < count)
+        // A failed speculative lookup provides no evidence of absence.
+        .and_then(|index| leaf_at(index).ok().map(|leaf| (index, leaf)))
+        .filter(|(_, leaf)| predicate(leaf));
+    check_scan_budget(start)?;
+
+    let mut found = hinted;
+    if found.is_none() {
+        for index in 0..count {
+            check_scan_budget(start)?;
+            let leaf = leaf_at(index)?;
+            check_scan_budget(start)?;
+            if predicate(&leaf) {
+                found = Some((index, leaf));
+                break;
+            }
+        }
+    }
+    let Some((index, leaf)) = found else {
+        return Ok(None);
+    };
+    check_scan_budget(start)?;
+    let path = merkle_path(index)?;
+    check_scan_budget(start)?;
+    Ok(Some((index, leaf, path)))
+}
+
 /// Failure while reconstructing the atomic-interop commitment tree.
 #[derive(Debug, thiserror::Error)]
 pub enum InteropCommitmentTreeError {
@@ -141,17 +184,6 @@ impl<RpcStorage: ReadRpcStorage> InteropCommitmentTreeReader<RpcStorage> {
         })
     }
 
-    pub(crate) fn leaf_at_if_present(
-        &self,
-        index: u64,
-        block: BlockId,
-    ) -> Result<Option<ImtLeaf>, InteropCommitmentTreeError> {
-        if index >= self.leaf_count(block)? {
-            return Ok(None);
-        }
-        self.leaf_at(index, block).map(Some)
-    }
-
     pub(crate) async fn find_leaf(
         self: &Arc<Self>,
         block: BlockId,
@@ -172,7 +204,27 @@ impl<RpcStorage: ReadRpcStorage> InteropCommitmentTreeReader<RpcStorage> {
         .await
     }
 
-    pub(crate) fn merkle_path(
+    pub(crate) async fn find_leaf_with_path(
+        self: &Arc<Self>,
+        block: BlockId,
+        index_hint: impl FnOnce() -> Option<u64> + Send + 'static,
+        predicate: impl Fn(&ImtLeaf) -> bool + Send + 'static,
+    ) -> Result<Option<LocatedLeafPath>, InteropCommitmentTreeError> {
+        let reader = Arc::clone(self);
+        scan_on_worker(move |start| {
+            find_leaf_with_path(
+                start,
+                index_hint,
+                || reader.leaf_count(block),
+                |index| reader.leaf_at(index, block),
+                |index| reader.merkle_path(index, block),
+                predicate,
+            )
+        })
+        .await
+    }
+
+    fn merkle_path(
         &self,
         index: u64,
         block: BlockId,
@@ -208,6 +260,105 @@ impl<RpcStorage: ReadRpcStorage> InteropCommitmentTreeReader<RpcStorage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hint_leaf_and_path_all_run_off_the_async_executor() {
+        let caller = std::thread::current().id();
+        let assert_worker = move || assert_ne!(caller, std::thread::current().id());
+        let found = scan_on_worker(move |start| {
+            find_leaf_with_path(
+                start,
+                || {
+                    assert_worker();
+                    Some(1)
+                },
+                || {
+                    assert_worker();
+                    Ok(2)
+                },
+                |index| {
+                    assert_worker();
+                    assert_eq!(index, 1);
+                    Ok(ImtLeaf {
+                        value: U256::from(index),
+                        next_index: U256::ZERO,
+                        next_value: U256::ZERO,
+                    })
+                },
+                |index| {
+                    assert_worker();
+                    assert_eq!(index, 1);
+                    Ok(Vec::new())
+                },
+                |leaf| leaf.value == U256::from(1),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(found.0, 1);
+    }
+
+    #[test]
+    fn wrong_or_unreadable_hint_falls_back_and_keeps_the_matching_path() {
+        use std::cell::RefCell;
+
+        for hint in [None, Some(0), Some(2), Some(3), Some(99)] {
+            let reads = RefCell::new(Vec::new());
+            let found = find_leaf_with_path(
+                Instant::now(),
+                || hint,
+                || Ok(4),
+                |index| {
+                    reads.borrow_mut().push(index);
+                    if index == 3 {
+                        return Err(InteropCommitmentTreeError::IndexOverflow);
+                    }
+                    Ok(ImtLeaf {
+                        value: U256::from(index),
+                        next_index: U256::ZERO,
+                        next_value: U256::ZERO,
+                    })
+                },
+                |index| {
+                    assert_eq!(index, 1);
+                    Ok(vec![B256::repeat_byte(0x55)])
+                },
+                |leaf| leaf.value == U256::from(1),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(found.0, 1);
+            assert_eq!(found.2, vec![B256::repeat_byte(0x55)]);
+            assert!(reads.borrow().ends_with(&[0, 1]));
+        }
+    }
+
+    #[test]
+    fn positive_exact_hint_does_not_scan_but_path_error_is_not_absence() {
+        let result = find_leaf_with_path(
+            Instant::now(),
+            || Some(2),
+            || Ok(4),
+            |index| {
+                assert_eq!(index, 2);
+                Ok(ImtLeaf {
+                    value: U256::from(index),
+                    next_index: U256::ZERO,
+                    next_value: U256::ZERO,
+                })
+            },
+            |index| {
+                assert_eq!(index, 2);
+                Err(InteropCommitmentTreeError::IndexOverflow)
+            },
+            |leaf| leaf.value == U256::from(2),
+        );
+        assert!(matches!(
+            result,
+            Err(InteropCommitmentTreeError::IndexOverflow)
+        ));
+    }
 
     #[test]
     fn expired_scan_budget_is_an_error_not_an_absent_leaf() {
