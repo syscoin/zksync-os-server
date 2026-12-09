@@ -141,6 +141,17 @@ impl<RpcStorage: ReadRpcStorage> InteropCommitmentTreeReader<RpcStorage> {
         })
     }
 
+    pub(crate) fn leaf_at_if_present(
+        &self,
+        index: u64,
+        block: BlockId,
+    ) -> Result<Option<ImtLeaf>, InteropCommitmentTreeError> {
+        if index >= self.leaf_count(block)? {
+            return Ok(None);
+        }
+        self.leaf_at(index, block).map(Some)
+    }
+
     pub(crate) async fn find_leaf(
         self: &Arc<Self>,
         block: BlockId,

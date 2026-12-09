@@ -5,7 +5,7 @@ use crate::log_proof_utils::{
 };
 use crate::result::ToRpcResult;
 use crate::{EthCallHandler, ReadRpcStorage};
-use alloy::primitives::{Address, B256, BlockNumber, TxHash, U64, U256};
+use alloy::primitives::{Address, B256, BlockNumber, TxHash, U64, U256, keccak256};
 use alloy::providers::DynProvider;
 use alloy::rpc::types::Index;
 use anyhow::Context;
@@ -21,6 +21,7 @@ use zksync_os_batch_types::chain_batch_root::{
 };
 use zksync_os_contract_interface::IBridgehub;
 use zksync_os_genesis::{GenesisInput, GenesisInputSource};
+use zksync_os_interface::traits::ReadStorage;
 use zksync_os_merkle_tree_api::flat::StorageSlotProof;
 use zksync_os_mini_merkle_tree::MiniMerkleTree;
 use zksync_os_rpc_api::{
@@ -34,7 +35,10 @@ use zksync_os_rpc_api::{
 use zksync_os_storage_api::{
     PersistedBatch, RepositoryError, StateError, read_commitment_tree_root, read_multichain_root,
 };
-use zksync_os_types::{L2_TO_L1_LOG_SERIALIZE_SIZE, L2_TO_L1_TREE_SIZE, ProtocolSemanticVersion};
+use zksync_os_types::{
+    L2_INTEROP_COMMITMENT_TREE_ADDRESS, L2_TO_L1_LOG_SERIALIZE_SIZE, L2_TO_L1_TREE_SIZE,
+    ProtocolSemanticVersion,
+};
 
 const EIGHT_LEAF_BATCH_ROOT_VERSION: ProtocolSemanticVersion =
     ProtocolSemanticVersion::new(0, 33, 0);
@@ -44,6 +48,35 @@ enum ImtProofKind {
     Inclusion,
     BeginTimeout,
     EndTimeout(ImtEndTimeoutAnchor),
+}
+
+impl ImtProofKind {
+    fn matches_leaf(self, value: U256, leaf: &crate::imt::ImtLeaf) -> bool {
+        match self {
+            Self::Inclusion => leaf.value == value,
+            Self::BeginTimeout | Self::EndTimeout(_) => leaf.precedes(value),
+        }
+    }
+}
+
+/// Era v0.33.2 and Syscoin Era #26 put the IMT at slot zero. Its FullTree occupies
+/// slots 0..=3, followed by leaves (4) and valueToIndex (5). This word is only a
+/// hint: a different layout or zero word cannot establish that a value is absent.
+fn imt_value_to_index_slot(value: U256) -> B256 {
+    let mut key = [0; 64];
+    key[..32].copy_from_slice(&value.to_be_bytes::<32>());
+    key[63] = 5;
+    keccak256(key)
+}
+
+fn historical_imt_index(mut state: impl ReadStorage, value: U256) -> Option<u64> {
+    let contract = B160::from_be_bytes(L2_INTEROP_COMMITMENT_TREE_ADDRESS.into_array());
+    let slot = imt_value_to_index_slot(value);
+    let flat_key = derive_flat_storage_key(&contract, &slot.0.into());
+    let word = state.read(flat_key.as_u8_array().into())?;
+    let index: u64 = U256::from_be_bytes(word.0).try_into().ok()?;
+    // Index zero is the sentinel, never a positive valueToIndex entry.
+    (index != 0).then_some(index)
 }
 
 fn checked_log_root_siblings(
@@ -545,17 +578,29 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
             (end_block, IMT_END_ROOT_LEAF_INDEX)
         };
         let historical_block = boundary_block.into();
-        let Some((index, leaf)) = self
-            .commitment_tree_reader
-            .find_leaf(historical_block, move |leaf| {
-                if matches!(kind, ImtProofKind::Inclusion) {
-                    leaf.value == commit_value
-                } else {
-                    leaf.precedes(commit_value)
-                }
-            })
-            .await?
-        else {
+        let hint = match kind {
+            ImtProofKind::Inclusion => {
+                historical_imt_index(self.storage.state_view_at(boundary_block)?, commit_value)
+            }
+            ImtProofKind::BeginTimeout | ImtProofKind::EndTimeout(_) => None,
+        };
+        let hinted_leaf = if let Some(index) = hint {
+            self.commitment_tree_reader
+                .leaf_at_if_present(index, historical_block)?
+                .filter(|leaf| kind.matches_leaf(commit_value, leaf))
+                .map(|leaf| (index, leaf))
+        } else {
+            None
+        };
+        let found = match hinted_leaf {
+            Some(leaf) => Some(leaf),
+            None => {
+                self.commitment_tree_reader
+                    .find_leaf(historical_block, move |leaf| kind.matches_leaf(commit_value, leaf))
+                    .await?
+            }
+        };
+        let Some((index, leaf)) = found else {
             return Ok(None);
         };
 
@@ -781,6 +826,30 @@ pub enum ZksError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v33_imt_value_index_uses_solidity_mapping_slot_five() {
+        assert_eq!(
+            imt_value_to_index_slot(U256::from(9)),
+            alloy::primitives::b256!("c0a4a8be475dfebc377ebef2d7c4ff47656f572a08dd92b81017efcdba0febe1")
+        );
+    }
+
+    #[test]
+    fn v33_imt_hint_must_match_exact_value_or_strict_predecessor() {
+        let leaf = crate::imt::ImtLeaf {
+            value: U256::from(5),
+            next_index: U256::from(2),
+            next_value: U256::from(9),
+        };
+        assert!(ImtProofKind::Inclusion.matches_leaf(U256::from(5), &leaf));
+        assert!(!ImtProofKind::Inclusion.matches_leaf(U256::from(7), &leaf));
+        assert!(ImtProofKind::BeginTimeout.matches_leaf(U256::from(7), &leaf));
+        for not_bracketed in [4, 5, 9, 10] {
+            assert!(!ImtProofKind::BeginTimeout.matches_leaf(U256::from(not_bracketed), &leaf));
+        }
+    }
+
     use alloy::primitives::{b256, keccak256};
 
     #[test]
