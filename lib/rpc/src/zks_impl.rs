@@ -108,7 +108,7 @@ pub struct ZksNamespace<RpcStorage> {
     l2_chain_id: u64,
     /// Queries the deployed L1 MessageRoot when an interop proof needs its aggregation segments.
     l1_provider: DynProvider,
-    commitment_tree_reader: InteropCommitmentTreeReader<RpcStorage>,
+    commitment_tree_reader: Arc<InteropCommitmentTreeReader<RpcStorage>>,
 }
 
 impl<RpcStorage> ZksNamespace<RpcStorage> {
@@ -129,7 +129,7 @@ impl<RpcStorage> ZksNamespace<RpcStorage> {
             genesis_input_source,
             l2_chain_id,
             l1_provider,
-            commitment_tree_reader: InteropCommitmentTreeReader::new(eth_call_handler),
+            commitment_tree_reader: Arc::new(InteropCommitmentTreeReader::new(eth_call_handler)),
         }
     }
 }
@@ -385,14 +385,15 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
 
     /// Index of the low-nullifier leaf for `value` (the predecessor used when inserting `value`)
     /// against the commitment tree as of `block_number`. `None` if no such leaf exists.
-    fn get_imt_low_nullifier_index_impl(
+    async fn get_imt_low_nullifier_index_impl(
         &self,
         value: U256,
         block_number: u64,
     ) -> ZksResult<Option<u64>> {
         let low = self
             .commitment_tree_reader
-            .find_leaf(block_number.into(), |leaf| leaf.precedes(value))?;
+            .find_leaf(block_number.into(), move |leaf| leaf.precedes(value))
+            .await?;
         Ok(low.map(|(index, _)| index))
     }
 
@@ -488,14 +489,15 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
         Ok((leaves, located))
     }
 
-    fn historical_imt_inclusion_proof(
+    async fn historical_imt_inclusion_proof(
         &self,
         commit_value: U256,
         block_number: u64,
     ) -> ZksResult<Option<ImtInclusionProof>> {
         let tree = self
             .commitment_tree_reader
-            .read_legacy(block_number.into())?;
+            .read_legacy(block_number.into())
+            .await?;
         let Some(index) = tree.find_value_index(commit_value) else {
             return Ok(None);
         };
@@ -543,15 +545,16 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
             (end_block, IMT_END_ROOT_LEAF_INDEX)
         };
         let historical_block = boundary_block.into();
-        let Some((index, leaf)) =
-            self.commitment_tree_reader
-                .find_leaf(historical_block, |leaf| {
-                    if matches!(kind, ImtProofKind::Inclusion) {
-                        leaf.value == commit_value
-                    } else {
-                        leaf.precedes(commit_value)
-                    }
-                })?
+        let Some((index, leaf)) = self
+            .commitment_tree_reader
+            .find_leaf(historical_block, move |leaf| {
+                if matches!(kind, ImtProofKind::Inclusion) {
+                    leaf.value == commit_value
+                } else {
+                    leaf.precedes(commit_value)
+                }
+            })
+            .await?
         else {
             return Ok(None);
         };
@@ -614,7 +617,8 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
     ) -> ZksResult<Option<ImtInclusionResponse>> {
         if self.protocol_version_at(block_number)? < EIGHT_LEAF_BATCH_ROOT_VERSION {
             return Ok(self
-                .historical_imt_inclusion_proof(commit_value, block_number)?
+                .historical_imt_inclusion_proof(commit_value, block_number)
+                .await?
                 .map(ImtInclusionResponse::Historical));
         }
         let batch = self
@@ -728,6 +732,7 @@ impl<RpcStorage: ReadRpcStorage> ZksApiServer for ZksNamespace<RpcStorage> {
         block_number: u64,
     ) -> RpcResult<Option<u64>> {
         self.get_imt_low_nullifier_index_impl(value, block_number)
+            .await
             .to_rpc_result()
     }
 }
