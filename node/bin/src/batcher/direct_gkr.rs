@@ -4,7 +4,7 @@ use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use zksync_os_batch_types::PendingBatchInfo;
 use zksync_os_contract_interface::models::StoredBatchInfo;
@@ -32,10 +32,9 @@ fn json_file(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn write_worker_input(path: &Path, words: &[u32]) -> anyhow::Result<()> {
+fn encode_worker_input(mut out: impl Write, words: &[u32]) -> io::Result<()> {
     // The Airbender CLI accepts standard padded base64 over little-endian words.
-    // Stream it so large jobs do not allocate a second witness or encoded string.
-    let mut out = BufWriter::new(File::create_new(path)?);
+    // Share the exact on-disk encoding with the retry path's streaming hash.
     out.write_all(br#"{"prover_input":""#)?;
     let mut encoder = EncoderWriter::new(&mut out, &STANDARD);
     let mut bytes = [0u8; 4096];
@@ -47,7 +46,12 @@ fn write_worker_input(path: &Path, words: &[u32]) -> anyhow::Result<()> {
     }
     encoder.finish()?;
     drop(encoder);
-    out.write_all(br#""}"#)?;
+    out.write_all(br#""}"#)
+}
+
+fn write_worker_input(path: &Path, words: &[u32]) -> anyhow::Result<()> {
+    let mut out = BufWriter::new(File::create_new(path)?);
+    encode_worker_input(&mut out, words)?;
     out.flush()?;
     out.get_ref().sync_all()?;
     Ok(())
@@ -61,6 +65,41 @@ fn file_digest(path: &Path) -> anyhow::Result<B256> {
     let mut hash = Sha256::new();
     std::io::copy(&mut File::open(path)?, &mut hash)?;
     Ok(B256::from_slice(&hash.finalize()))
+}
+
+#[derive(Default)]
+struct HashWriter(Sha256);
+
+impl Write for HashWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl HashWriter {
+    fn finish(self) -> B256 {
+        B256::from_slice(&self.0.finalize())
+    }
+}
+
+fn validate_existing_job(dest: &Path, job: &Job<'_>) -> anyhow::Result<()> {
+    ensure!(
+        fs::symlink_metadata(dest)?.is_dir(),
+        "invalid existing GKR job directory"
+    );
+    let mut expected = HashWriter::default();
+    serde_json::to_writer(&mut expected, job)?;
+    ensure!(
+        file_digest(&dest.join("manifest.json"))? == expected.finish()
+            && file_digest(&dest.join("prover-input.json"))? == job.worker_json_sha256,
+        "existing GKR job differs from sealed batch"
+    );
+    Ok(())
 }
 
 /// Workers see the manifest and witness together. A retry may reuse only the same job.
@@ -84,6 +123,38 @@ pub(super) fn export_job(
         root.canonicalize()? == *root && root.is_dir(),
         "GKR jobs require an existing canonical directory"
     );
+    // An uncommitted batch can be resealed at the same height with a different statement.
+    let dest = root.join(format!(
+        "{core_genesis}-{}-{diamond}-{}-{public_input}",
+        batch.sl_chain_id, batch.batch_number
+    ));
+    let job = |worker_json_sha256| Job {
+        schema: 1,
+        core_genesis,
+        diamond,
+        guest_sha256: config.guest_sha256,
+        adapter: config.adapter,
+        adapter_code_hash: config.adapter_code_hash,
+        verification_key_hash: config.verification_key_hash,
+        public_input,
+        worker_json_sha256,
+        previous,
+        batch,
+    };
+    match fs::symlink_metadata(&dest) {
+        Ok(_) => {
+            // Reuse only after verifying the exact same encoded witness and manifest.
+            // There is no staging write or staging fsync on this path.
+            let mut witness = HashWriter::default();
+            encode_worker_input(&mut witness, words)?;
+            validate_existing_job(&dest, &job(witness.finish()))?;
+            File::open(root)?.sync_all()?;
+            return Ok(dest);
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e).context("inspect existing direct GKR worker job"),
+    };
+
     let mut builder = tempfile::Builder::new();
     builder.prefix(".gkr-");
     #[cfg(unix)]
@@ -94,30 +165,9 @@ pub(super) fn export_job(
     let staging = builder.tempdir_in(root)?;
     let witness = staging.path().join("prover-input.json");
     write_worker_input(&witness, words)?;
-    let input_digest = file_digest(&witness)?;
-    let manifest = staging.path().join("manifest.json");
-    json_file(
-        &manifest,
-        &Job {
-            schema: 1,
-            core_genesis,
-            diamond,
-            guest_sha256: config.guest_sha256,
-            adapter: config.adapter,
-            adapter_code_hash: config.adapter_code_hash,
-            verification_key_hash: config.verification_key_hash,
-            public_input,
-            worker_json_sha256: input_digest,
-            previous,
-            batch,
-        },
-    )?;
+    let job = job(file_digest(&witness)?);
+    json_file(&staging.path().join("manifest.json"), &job)?;
     File::open(staging.path())?.sync_all()?;
-    // An uncommitted batch can be resealed at the same height with a different statement.
-    let dest = root.join(format!(
-        "{core_genesis}-{}-{diamond}-{}-{public_input}",
-        batch.sl_chain_id, batch.batch_number
-    ));
     match fs::rename(staging.path(), &dest) {
         Ok(()) => (),
         Err(e)
@@ -126,15 +176,7 @@ pub(super) fn export_job(
                 ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
             ) =>
         {
-            ensure!(
-                fs::symlink_metadata(&dest)?.is_dir(),
-                "invalid existing GKR job directory"
-            );
-            ensure!(
-                file_digest(&dest.join("manifest.json"))? == file_digest(&manifest)?
-                    && file_digest(&dest.join("prover-input.json"))? == input_digest,
-                "existing GKR job differs from sealed batch"
-            );
+            validate_existing_job(&dest, &job)?;
         }
         Err(e) => return Err(e).context("publish direct GKR worker job"),
     }
@@ -146,6 +188,17 @@ pub(super) fn export_job(
 mod tests {
     use super::*;
     use crate::config::DirectGkrWorkerConfig;
+
+    #[test]
+    fn retry_hash_matches_staged_witness_across_encoding_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prover-input.json");
+        let words: Vec<_> = (0..4097).collect();
+        write_worker_input(&path, &words).unwrap();
+        let mut expected = HashWriter::default();
+        encode_worker_input(&mut expected, &words).unwrap();
+        assert_eq!(file_digest(&path).unwrap(), expected.finish());
+    }
 
     #[test]
     fn restart_reuses_only_identical_worker_jobs() {
