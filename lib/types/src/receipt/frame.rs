@@ -5,7 +5,7 @@ use alloy_rlp::{RlpDecodable, RlpEncodable};
 use serde::{Deserialize, Serialize};
 
 use super::{ZkReceipt, ZkReceiptEnvelope};
-use crate::L2ToL1Log;
+use crate::{FrameFeeAsset, L2ToL1Log};
 
 const FRAME_TYPE: u8 = 6;
 const MAX_FRAMES: usize = 64;
@@ -34,6 +34,8 @@ pub struct FrameReceiptData<T> {
     /// Derived RPC metadata, excluded from the EIP-2718 receipt payload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_fee_paid: Option<U256>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_fee_asset: Option<FrameFeeAsset>,
     pub frame_receipts: Vec<FrameOutcome<T>>,
 }
 
@@ -42,6 +44,7 @@ impl<T> FrameReceiptData<T> {
         FrameReceiptData {
             payer: self.payer,
             frame_fee_paid: self.frame_fee_paid,
+            frame_fee_asset: self.frame_fee_asset,
             frame_receipts: self
                 .frame_receipts
                 .into_iter()
@@ -103,6 +106,7 @@ impl ZkReceiptEnvelope {
                 frames: Some(FrameReceiptData {
                     payer: receipt.payer,
                     frame_fee_paid: None,
+                    frame_fee_asset: None,
                     frame_receipts: receipt.frames,
                 }),
             }
@@ -189,6 +193,31 @@ mod tests {
                 .encoded_2718();
         assert!(ZkReceiptEnvelope::decode_2718(&mut &legacy[..]).is_ok());
         assert!(ZkReceiptEnvelope::from_frame_bytes(&legacy, vec![]).is_err());
+    }
+
+    #[test]
+    fn observed_fee_asset_is_optional_rpc_metadata_only() {
+        let mut receipt = ZkReceiptEnvelope::from_frame_bytes(REVERTED, vec![]).unwrap();
+        let old_json = serde_json::to_value(&receipt).unwrap();
+        assert!(old_json.get("frameFeeAsset").is_none());
+        let frames = receipt
+            .as_receipt_with_bloom_mut()
+            .unwrap()
+            .receipt
+            .frames
+            .as_mut()
+            .unwrap();
+        let tank = Address::new([0x58; 20]);
+        frames.frame_fee_paid = Some(U256::from(125));
+        frames.frame_fee_asset = Some(FrameFeeAsset::PrepaidZkSys { tank });
+        assert_eq!(receipt.encoded_2718(), REVERTED);
+        let json = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(json["frameFeePaid"], "0x7d");
+        assert_eq!(json["frameFeeAsset"]["kind"], "prepaidZkSys");
+        assert_eq!(
+            json["frameFeeAsset"]["tank"],
+            serde_json::to_value(tank).unwrap()
+        );
     }
 
     #[test]

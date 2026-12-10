@@ -200,6 +200,7 @@ impl TryFrom<v5::ReplayRecord> for StorageReplayRecord {
                 "unsupported canonical replay context",
             )));
         }
+        let chain_id = value.block_context.chain_id;
         let transactions = value
             .transactions
             .into_iter()
@@ -210,6 +211,11 @@ impl TryFrom<v5::ReplayRecord> for StorageReplayRecord {
                     let frame = FrameEnvelope::parse_general(raw).map_err(|reason| {
                         RecoveryError::from_source(alloy_rlp::Error::Custom(reason))
                     })?;
+                    if alloy::consensus::Transaction::chain_id(&frame) != Some(chain_id) {
+                        return Err(RecoveryError::from_source(alloy_rlp::Error::Custom(
+                            "frame chain differs from replay context",
+                        )));
+                    }
                     Ok(ZkEnvelope::L2(L2Envelope::Frame(frame)))
                 } else {
                     let mut remaining = raw.as_ref();

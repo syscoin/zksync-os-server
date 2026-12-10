@@ -10,7 +10,9 @@ use zksync_os_interface::types::ExecutionResult;
 use zksync_os_storage_api::{
     LogIndex, ReadRepository, RepositoryBlock, RepositoryResult, StoredTxData, TxMeta,
 };
-use zksync_os_types::{BlockOutput, L2ToL1Log, ZkReceipt, ZkReceiptEnvelope, ZkTransaction};
+use zksync_os_types::{
+    BlockOutput, L2ToL1Log, ObservedFrameFee, ZkReceipt, ZkReceiptEnvelope, ZkTransaction,
+};
 
 /// In-memory repositories that store node data required for RPC but not for VM execution.
 ///
@@ -66,7 +68,8 @@ impl RepositoryInMemory {
         &self,
         mut block_output: BlockOutput,
         transactions: Vec<ZkTransaction>,
-    ) -> (Arc<RepositoryBlock>, HashMap<TxHash, Arc<StoredTxData>>) {
+    ) -> RepositoryResult<(Arc<RepositoryBlock>, HashMap<TxHash, Arc<StoredTxData>>)> {
+        block_output.validate_frame_fee_transactions(&transactions)?;
         let total_latency_observer = REPOSITORIES_METRICS.insert_block[&"total"].start();
         let block_number = block_output.header.number;
         let tx_count = transactions.len();
@@ -76,6 +79,7 @@ impl RepositoryInMemory {
             .collect();
 
         let mut frame_receipts = std::mem::take(&mut block_output.frame_receipts);
+        let mut frame_fee_payments = std::mem::take(&mut block_output.frame_fee_payments);
         // Drop rejected transactions from the block output
         block_output.tx_results.retain(|result| result.is_ok());
 
@@ -94,8 +98,9 @@ impl RepositoryInMemory {
                 log_index,
                 cumulative_gas_used,
                 frame_receipts.remove(&tx_index),
+                frame_fee_payments.remove(&tx_index),
                 tx,
-            ));
+            )?);
             log_index += stored_tx.receipt.logs().len() as u64;
             cumulative_gas_used += stored_tx.meta.gas_used;
             block_bloom.accrue_bloom(stored_tx.receipt.logs_bloom());
@@ -181,7 +186,7 @@ impl RepositoryInMemory {
             "stored block in memory",
         );
 
-        (block, stored_txs)
+        Ok((block, stored_txs))
     }
 
     pub fn get_block_and_transactions_by_number(
@@ -425,8 +430,9 @@ fn transaction_to_api_data(
     number_of_logs_before_this_tx: u64,
     cumulative_gas_used_before_this_tx: u64,
     frame_receipt: Option<ZkReceiptEnvelope>,
+    frame_fee: Option<ObservedFrameFee>,
     tx: ZkTransaction,
-) -> StoredTxData {
+) -> RepositoryResult<StoredTxData> {
     let tx_output = block_output.tx_results[index].as_ref().ok().unwrap();
 
     let receipt = frame_receipt.unwrap_or_else(|| {
@@ -466,10 +472,15 @@ fn transaction_to_api_data(
         gas_used: tx_output.gas_used,
         contract_address: tx_output.contract_address,
         frame_fee_bytes: None,
+        frame_fee_asset_bytes: None,
     };
-    meta.set_frame_fee(&tx, block_output.header.base_fee_per_gas);
+    if let Some(fee) = frame_fee {
+        meta.set_observed_frame_fee(fee)?;
+    } else {
+        meta.set_frame_fee(&tx, block_output.header.base_fee_per_gas);
+    }
 
-    StoredTxData { tx, receipt, meta }
+    Ok(StoredTxData { tx, receipt, meta })
 }
 
 #[cfg(test)]
@@ -500,6 +511,7 @@ mod tests {
             .seal_slow(),
             tx_results: vec![Ok(tx_output)],
             frame_receipts: Default::default(),
+            frame_fee_payments: Default::default(),
             storage_writes: vec![],
             account_diffs: vec![],
             published_preimages: vec![],
@@ -532,8 +544,12 @@ mod tests {
         let (first_block, first_txs) = block_with_tx(1, &tx);
         let (later_block, later_txs) = block_with_tx(2, &tx);
 
-        let (first, _) = repository.populate_in_memory(first_block, first_txs);
-        let (later, _) = repository.populate_in_memory(later_block, later_txs);
+        let (first, _) = repository
+            .populate_in_memory(first_block, first_txs)
+            .unwrap();
+        let (later, _) = repository
+            .populate_in_memory(later_block, later_txs)
+            .unwrap();
 
         repository.remove_block_and_transactions(1, &first.body.transactions);
 
@@ -577,7 +593,7 @@ mod tests {
         let (mut output, mut txs) = block_with_tx(1, &first);
         output.tx_results.push(output.tx_results[0].clone());
         txs.insert(0, earlier_in_block);
-        let (block1, _) = repository.populate_in_memory(output, txs);
+        let (block1, _) = repository.populate_in_memory(output, txs).unwrap();
         assert_eq!(
             repository
                 .get_transaction_hash_by_sender_nonce(sender, nonce)
@@ -585,7 +601,7 @@ mod tests {
             Some(*first.hash())
         );
         let (output, txs) = block_with_tx(2, &replacement);
-        let (block2, _) = repository.populate_in_memory(output, txs);
+        let (block2, _) = repository.populate_in_memory(output, txs).unwrap();
         let (_, older_txs) = repository.get_block_and_transactions_by_number(1).unwrap();
         db.write_block(&block1, &older_txs);
         repository.remove_block_and_transactions(1, &block1.body.transactions);

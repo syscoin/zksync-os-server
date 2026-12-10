@@ -39,3 +39,7 @@ url.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 test-casing.workspace = true
+
+[features]
+# Only with the coordinated local V8 API/forward/guest source overlay.
+v33-frame-admission-rehearsal = []

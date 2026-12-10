@@ -50,5 +50,8 @@ pub use token_price::{TokenApiRatio, TokenPricesForFees};
 mod block_output;
 pub use block_output::{BlockOutput, BlockPubdata};
 
+mod frame_fee;
+pub use frame_fee::{FrameFeeAsset, ObservedFrameFee};
+
 mod fee_params;
 pub use fee_params::FeeParams;

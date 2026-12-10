@@ -19,6 +19,10 @@ use zksync_os_storage_api::BlockContext;
 
 mod adapter;
 pub mod apps;
+#[cfg(feature = "v33-frame-admission-rehearsal")]
+pub mod frame_fee_admission;
+#[cfg(feature = "v33-frame-admission-rehearsal")]
+mod frame_fee_observation;
 
 pub use adapter::AbiTxSource;
 use zksync_os_types::{BlockOutput, BlockPubdata, ExecutionVersion};
@@ -29,6 +33,7 @@ macro_rules! into_legacy_block_output {
             header: output.header,
             tx_results: output.tx_results,
             frame_receipts: Default::default(),
+            frame_fee_payments: Default::default(),
             storage_writes: output.storage_writes,
             account_diffs: output.account_diffs,
             published_preimages: output.published_preimages,
@@ -45,6 +50,7 @@ macro_rules! into_pubdata_used_block_output {
             header: output.header,
             tx_results: output.tx_results,
             frame_receipts: Default::default(),
+            frame_fee_payments: Default::default(),
             storage_writes: output.storage_writes,
             account_diffs: output.account_diffs,
             published_preimages: output.published_preimages,
@@ -86,8 +92,10 @@ impl AdmittedFrame {
             anyhow::bail!("expected a frame envelope");
         };
         anyhow::ensure!(
-            frame.is_general() && frame.claimed_sender() == tx.signer(),
-            "unexpected frame sender"
+            frame.is_general()
+                && frame.claimed_sender() == tx.signer()
+                && frame.chain_id() == Some(context.chain_id),
+            "unexpected frame sender or chain"
         );
         let wire = zk_os_api_0_5_6::frame_wire::FrameTransaction::decode(frame.raw())
             .map_err(|_| anyhow::anyhow!("invalid frame wire"))?;
@@ -275,6 +283,8 @@ pub fn run_block<
                 )
                 .map_err(|err| anyhow::anyhow!(err))
                 .and_then(|(output, receipts)| {
+                    #[cfg(feature = "v33-frame-admission-rehearsal")]
+                    let fees = frame_fee_observation::from_v8(&output.frame_fee_payments);
                     let mut block = into_pubdata_used_block_output!(output);
                     let attempts = frame_attempts.borrow();
                     let admitted = attempts
@@ -295,7 +305,10 @@ pub fn run_block<
                             "inactive frame profile admitted a frame transaction"
                         ),
                     }
+                    #[cfg(not(feature = "v33-frame-admission-rehearsal"))]
                     block.attach_frame_receipts(receipts)?;
+                    #[cfg(feature = "v33-frame-admission-rehearsal")]
+                    block.attach_observed_frame_receipts(receipts, fees)?;
                     Ok(block)
                 })
         }

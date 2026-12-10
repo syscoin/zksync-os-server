@@ -926,6 +926,7 @@ mod tests {
             header,
             tx_results: vec![],
             frame_receipts: Default::default(),
+            frame_fee_payments: Default::default(),
             storage_writes: vec![],
             account_diffs: vec![],
             published_preimages: vec![],

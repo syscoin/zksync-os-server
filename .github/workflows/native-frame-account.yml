@@ -6,6 +6,7 @@ on:
       - contracts/src/pali/**
       - contracts/test/**
       - contracts/test-frame-account.sh
+      - contracts/frame-bootstrap.py
       - .github/workflows/native-frame-account.yml
   workflow_dispatch:
 
@@ -65,6 +66,9 @@ jobs:
           ln -s "$deps/node_modules" reference-wallet/node_modules
           "$EELS_PYTHON" contracts/test/eels/run.py --emit-template "$SOLC" > "$RUNNER_TEMP/account-template.hex"
           hash=$(cast keccak "$(cat "$RUNNER_TEMP/account-template.hex")")
+          python3 contracts/frame-bootstrap.py --solc "$SOLC" > "$RUNNER_TEMP/frame-bootstrap.json"
+          test "$(jq -r '.perAccount.frameAccount.initCodePrefix' "$RUNNER_TEMP/frame-bootstrap.json")" = "$(cat "$RUNNER_TEMP/account-template.hex")"
+          echo "2234b3b7048d0aea2c32b0bf8a2c0c28b029aa4035858879a0e31630a502f7ab  $RUNNER_TEMP/frame-bootstrap.json" | sha256sum --check
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy > "$RUNNER_TEMP/native-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/native-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-node-fixture.json"
