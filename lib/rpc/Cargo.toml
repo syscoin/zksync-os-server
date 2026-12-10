@@ -73,6 +73,7 @@ httpmock.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [features]
-# Private unit-test harness only, used with the coordinated local V8 overlay.
-v33-tank-estimate-fixture = ["zk_os_forward_system_0_5_6/dev-frame-vm", "zk_os_api_0_5_6/dev-frame-vm"]
 jemalloc = ["dep:tikv-jemalloc-ctl", "tikv-jemalloc-ctl/stats"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("v33-tank-estimate-fixture"))'] }

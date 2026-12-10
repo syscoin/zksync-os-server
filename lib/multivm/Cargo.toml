@@ -40,6 +40,5 @@ url.workspace = true
 tempfile.workspace = true
 test-casing.workspace = true
 
-[features]
-# Only with the coordinated local V8 API/forward/guest source overlay.
-v33-frame-admission-rehearsal = []
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("v33-frame-admission-rehearsal"))'] }

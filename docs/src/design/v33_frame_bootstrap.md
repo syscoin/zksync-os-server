@@ -95,12 +95,14 @@ The owned server rehearsal is a unit-test-only call through
 `EthCallHandler::estimate_gas_impl` using an exact-numbered snapshot. Its
 tank is not part of server configuration, and pending/overridden views
 are not eligible. The policy replay uses that snapshot and the same
-priced adapter. Exercise it with
-`cargo test -p zksync_os_rpc --features v33-tank-estimate-fixture --lib estimate_tank_fixture`
-only in a disposable workspace overlay pointing all four V8 OS aliases
-at the staged priced-estimate implementation. This does not change the
-default server dependencies or public replay and does not provide a
-signed-transaction admission ticket.
+priced adapter. Exercise it from the committed Server checkout with
+`python3 scripts/check-v33-frame-fee-overlay.py`. It creates a disposable
+workspace, moves all four V8 aliases to the exact zkOS #31 candidate,
+checks the resolution against the staged lock, and runs the multivm and
+estimate fixture tests with nightly-2026-08-09. The rehearsal features are
+generated only in that workspace, so the ordinary all-features job does not
+try to build them with the stock OS. The checker leaves default dependencies,
+guest/VK pins and public replay unchanged and issues no admission ticket.
 
 ### Fee asset observation and same-parent holds
 
