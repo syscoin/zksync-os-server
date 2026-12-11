@@ -73,8 +73,9 @@ def main() -> None:
     checkout = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(prefix="v33-frame-fees-") as scratch:
         root = Path(scratch)
-        # Only the committed checkout enters the disposable workspace.
-        with subprocess.Popen(["git", "archive", "--format=tar", "HEAD"], cwd=checkout, stdout=subprocess.PIPE) as archive:
+        # The V33 rehearsal has no dependency on historical V32 fixture files.
+        archive_cmd = ["git", "archive", "--format=tar", "HEAD", "--", ".", ":(exclude)local-chains/v32.0"]
+        with subprocess.Popen(archive_cmd, cwd=checkout, stdout=subprocess.PIPE) as archive:
             with tarfile.open(fileobj=archive.stdout, mode="r|") as tar:
                 tar.extractall(root, filter="data")
             if archive.wait():
