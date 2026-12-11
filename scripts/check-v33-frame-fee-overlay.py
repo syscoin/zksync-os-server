@@ -3,17 +3,14 @@ import argparse
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tarfile
 import tempfile
 import tomllib
 
 OS_URL = "https://github.com/syscoin/zksync-os"
-STOCK_REV = "2b7a82e741f85c31ea46587174d046cddf0b326c"
-# zkOS #31, V33 tank-first Frame execution and paid fees.
-CANDIDATE_REV = "d093bc08aab366e7dd1015229c441d8bf040ec12"
-TOOLCHAIN = "nightly-2026-08-09"
+CANDIDATE_REV = "854bebf631a37da7fd30811ce3b2b84bc8043423"
+CANDIDATE_SOURCE = f"git+{OS_URL}?rev={CANDIDATE_REV}#{CANDIDATE_REV}"
 ALIASES = {
     "zk_os_api_0_5_6": "zksync_os_api",
     "zk_os_forward_system_0_5_6": "forward_system",
@@ -26,41 +23,18 @@ RPC_VM_FEATURES = ["zk_os_forward_system_0_5_6/dev-frame-vm", "zk_os_api_0_5_6/d
 
 
 def prepare_overlay(root: Path) -> None:
-    manifest = root / "Cargo.toml"
-    raw = manifest.read_text()
-    deps = tomllib.loads(raw)["workspace"]["dependencies"]
+    deps = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["dependencies"]
     for alias, package in ALIASES.items():
         entry = deps[alias]
-        if (entry["package"], entry["git"], entry["rev"]) != (package, OS_URL, STOCK_REV):
-            raise ValueError(f"unexpected stock V8 source for {alias}; review the candidate pin")
-        raw, replaced = re.subn(
-            rf'^(?P<prefix>{alias}\s*=\s*\{{[^\n]*\brev\s*=\s*"){STOCK_REV}"',
-            rf'\g<prefix>{CANDIDATE_REV}"', raw, flags=re.MULTILINE,
-        )
-        if replaced != 1:
-            raise ValueError(f"cannot stage an exact overlay for {alias}")
-    manifest.write_text(raw)
+        if (entry["package"], entry["git"], entry["rev"]) != (package, OS_URL, CANDIDATE_REV):
+            raise ValueError(f"unexpected V33 source for {alias}; review the candidate pin")
 
-    # Only rewrite source identities. Cargo's --locked check refuses any
-    # unreviewed dependency-graph change rather than updating the resolver.
-    lockfile = root / "Cargo.lock"
-    raw = lockfile.read_text()
-    source_prefix = f"git+{OS_URL}?rev="
-    old_source = f"{source_prefix}{STOCK_REV}#{STOCK_REV}"
-    new_source = f"{source_prefix}{CANDIDATE_REV}#{CANDIDATE_REV}"
-    old_packages = {
-        p["name"] for p in tomllib.loads(raw)["package"] if p.get("source") == old_source
-    }
-    if not set(ALIASES.values()) <= old_packages:
-        raise ValueError("the ordinary server lock does not contain all four V8 aliases")
-    raw = raw.replace(old_source, new_source)
-    # Dependency references in Cargo.lock encode a rev selector without the
-    # trailing commit hash. The exact repo/rev prevents touching legacy lanes.
-    raw = raw.replace(f"{source_prefix}{STOCK_REV}", f"{source_prefix}{CANDIDATE_REV}")
-    lockfile.write_text(raw)
+    lock = tomllib.loads((root / "Cargo.lock").read_text())
+    pinned = {p["name"] for p in lock["package"] if p.get("source") == CANDIDATE_SOURCE}
+    if not set(ALIASES.values()) <= pinned:
+        raise ValueError("the server lock does not contain all four V33 aliases")
 
-    # Do not advertise these features to ordinary --all-features CI. They
-    # compile against, and may be enabled only with, this matched V8 source.
+    # Keep private admission fixtures out of ordinary --all-features builds.
     multivm = root / "lib/multivm/Cargo.toml"
     text = multivm.read_text()
     if "features" in tomllib.loads(text):
@@ -74,7 +48,6 @@ def prepare_overlay(root: Path) -> None:
 
 
 def assert_resolved(metadata: dict) -> None:
-    expected = f"git+{OS_URL}?rev={CANDIDATE_REV}#{CANDIDATE_REV}"
     packages = {p["id"]: p for p in metadata["packages"]}
     aliases = {}
     # The four direct workspace aliases, not a similarly named legacy crate.
@@ -86,11 +59,11 @@ def assert_resolved(metadata: dict) -> None:
             if dep["name"] not in ALIASES:
                 continue
             package = packages[dep["pkg"]]
-            if package["name"] != ALIASES[dep["name"]] or package["source"] != expected:
+            if package["name"] != ALIASES[dep["name"]] or package["source"] != CANDIDATE_SOURCE:
                 raise ValueError(f"{dep['name']} did not resolve to the exact candidate")
             aliases[dep["name"]] = package["name"]
     if aliases != ALIASES:
-        raise ValueError("metadata did not resolve all four coordinated V8 aliases")
+        raise ValueError("metadata did not resolve all four coordinated V33 aliases")
 
 
 def main() -> None:
@@ -110,7 +83,7 @@ def main() -> None:
         print(f"zkOS fee candidate: {CANDIDATE_REV}", flush=True)
         if args.prepare_only:
             return
-        cargo = ["cargo", f"+{TOOLCHAIN}"]
+        cargo = ["cargo"]
         env = dict(os.environ, CARGO_TARGET_DIR=str(root / "target"),
                    CARGO_PROFILE_TEST_DEBUG="false", ZKSYNC_USE_CUDA_STUBS="true")
         metadata = json.loads(subprocess.check_output(

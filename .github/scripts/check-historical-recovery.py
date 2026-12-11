@@ -14,7 +14,8 @@ def main():
     for package in packages:
         name = package["name"]
         source = package.get("source", "")
-        if name == "crypto" or (name == "airbender-crypto" and "aedd616f8dd49d448099271c284e9df21d489e49" not in source):
+        # The v0.4 adapter is the only platform crate used by historical lanes.
+        if name == "crypto" or (name == "airbender-crypto" and source.endswith("#38a465a2570c9d57285223cd6dde14d3c24fd361")):
             git_url, revision = source.rsplit("#", 1)
             lanes[f"{git_url}#{name}@{package['version']}"] = revision
     if len(lanes) != 5:

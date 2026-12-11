@@ -33,7 +33,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes libclang-dev libssl-dev pkg-config
-          rustup toolchain install nightly-2026-08-09 --profile minimal --component rust-src
+          rustup component add rust-src
       - name: Compile and exercise the exact V33 fee candidate
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"

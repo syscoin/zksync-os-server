@@ -1,0 +1,12 @@
+[package]
+name = "ruzstd"
+version = "0.8.3"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+ruzstd_reader = { package = "ruzstd", version = "=0.9.1" }

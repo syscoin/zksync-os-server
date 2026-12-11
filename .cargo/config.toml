@@ -7,3 +7,13 @@ rustflags = ["--cfg", "tokio_unstable"]
 WORKSPACE_DIR = { value = "./", relative = true, force = false }
 # Proof generation has deep call stacks (worst in debug builds); 256 MiB matches WORKER_THREAD_STACK_SIZE in node/bin.
 RUST_MIN_STACK = { value = "268435456", force = false }
+
+[unstable]
+profile-rustflags = true
+
+# Only RC1 uses cfg_select! before its stabilization in the newer guest toolchain.
+[profile.dev.package."git+https://github.com/matter-labs/zksync-airbender?tag=v0.7.0-rc.1#riscv_common@0.1.0"]
+rustflags = ["-Zcrate-attr=feature(cfg_select)"]
+
+[profile.release.package."git+https://github.com/matter-labs/zksync-airbender?tag=v0.7.0-rc.1#riscv_common@0.1.0"]
+rustflags = ["-Zcrate-attr=feature(cfg_select)"]

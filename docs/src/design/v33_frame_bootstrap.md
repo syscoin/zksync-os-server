@@ -67,10 +67,9 @@ send that moves the entire liquid balance independently of tank fees.
 
 ### Priced application estimate migration
 
-The current server source pins OS `2b7a82e741f8`; the 5757-specific staging
-base `c940df22599a` is seven descendant commits ahead. Do not update just one
-of the API, forward VM, storage helpers, guest, or proof artifact pins to
-pick up estimator support. Compose and test a matched release snapshot.
+The four V33 host dependencies pin OS `854bebf631a3`. The guest and verifier
+artifacts still require separate qualification against the same execution
+profile before public admission.
 
 For an ordinary `eth_estimateGas` application request, normalize the fees
 first. Preserve the effective execution price observed in `GASPRICE` and use
@@ -97,12 +96,11 @@ tank is not part of server configuration, and pending/overridden views
 are not eligible. The policy replay uses that snapshot and the same
 priced adapter. Exercise it from the committed Server checkout with
 `python3 scripts/check-v33-frame-fee-overlay.py`. It creates a disposable
-workspace, moves all four V8 aliases to the exact zkOS #31 candidate,
-checks the resolution against the staged lock, and runs the multivm and
-estimate fixture tests with nightly-2026-08-09. The rehearsal features are
-generated only in that workspace, so the ordinary all-features job does not
-try to build them with the stock OS. The checker leaves default dependencies,
-guest/VK pins and public replay unchanged and issues no admission ticket.
+workspace, verifies all four V33 aliases against zkOS #33 and the committed
+lock, and runs the multivm and estimate tests with the pinned host toolchain.
+The checker only adds private test features to the disposable manifests.
+It leaves the dependency graph, guest/VK pins and public replay unchanged
+and issues no admission ticket.
 
 ### Fee asset observation and same-parent holds
 

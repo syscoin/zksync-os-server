@@ -821,7 +821,9 @@ mod tests {
     fn v33_imt_value_index_uses_solidity_mapping_slot_five() {
         assert_eq!(
             imt_value_to_index_slot(U256::from(9)),
-            alloy::primitives::b256!("c0a4a8be475dfebc377ebef2d7c4ff47656f572a08dd92b81017efcdba0febe1")
+            alloy::primitives::b256!(
+                "c0a4a8be475dfebc377ebef2d7c4ff47656f572a08dd92b81017efcdba0febe1"
+            )
         );
     }
 

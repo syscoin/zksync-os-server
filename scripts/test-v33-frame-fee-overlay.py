@@ -28,27 +28,19 @@ class OverlayTests(unittest.TestCase):
     def test_exact_source_and_legacy_pins_unchanged(self):
         manifest = self.root / "Cargo.toml"
         lock = self.root / "Cargo.lock"
-        old_deps = tomllib.loads(manifest.read_text())["workspace"]["dependencies"]
-        old_lock = lock.read_text()
+        old_manifest = manifest.read_bytes()
+        old_lock = lock.read_bytes()
         overlay.prepare_overlay(self.root)
-        new_deps = tomllib.loads(manifest.read_text())["workspace"]["dependencies"]
-        self.assertEqual(set(new_deps), set(old_deps))
-        for alias, previous in old_deps.items():
-            if alias in overlay.ALIASES:
-                self.assertEqual(new_deps[alias], dict(previous, rev=overlay.CANDIDATE_REV))
-            else:
-                self.assertEqual(new_deps[alias], previous)
-        self.assertEqual(
-            lock.read_text().replace(overlay.CANDIDATE_REV, overlay.STOCK_REV), old_lock
-        )
+        self.assertEqual(manifest.read_bytes(), old_manifest)
+        self.assertEqual(lock.read_bytes(), old_lock)
         for crate, feature in [("multivm", overlay.MULTIVM_FEATURE), ("rpc", overlay.RPC_FEATURE)]:
             source = tomllib.loads((self.root / f"lib/{crate}/Cargo.toml").read_text())
             self.assertIn(feature, source["features"])
 
     def test_stale_candidate_ref_fails_closed(self):
         manifest = self.root / "Cargo.toml"
-        manifest.write_text(manifest.read_text().replace(overlay.STOCK_REV, "9" * 40, 1))
-        with self.assertRaisesRegex(ValueError, "unexpected stock V8 source"):
+        manifest.write_text(manifest.read_text().replace(overlay.CANDIDATE_REV, "9" * 40, 1))
+        with self.assertRaisesRegex(ValueError, "unexpected V33 source"):
             overlay.prepare_overlay(self.root)
 
     def test_requires_exact_resolved_source_for_all_four_aliases(self):
@@ -64,7 +56,7 @@ class OverlayTests(unittest.TestCase):
             "resolve": {"nodes": [{"id": "server-test", "deps": deps}]},
         }
         overlay.assert_resolved(metadata)
-        packages[-1]["source"] = source.replace(overlay.CANDIDATE_REV, overlay.STOCK_REV)
+        packages[-1]["source"] = source.replace(overlay.CANDIDATE_REV, "9" * 40)
         with self.assertRaisesRegex(ValueError, "did not resolve to the exact candidate"):
             overlay.assert_resolved(metadata)
         deps.pop()
@@ -73,7 +65,7 @@ class OverlayTests(unittest.TestCase):
 
     def test_refuses_partial_lock(self):
         lock = self.root / "Cargo.lock"
-        lock.write_text(lock.read_text().replace(overlay.STOCK_REV, "9" * 40))
+        lock.write_text(lock.read_text().replace(overlay.CANDIDATE_REV, "9" * 40))
         with self.assertRaisesRegex(ValueError, "does not contain all four"):
             overlay.prepare_overlay(self.root)
 
