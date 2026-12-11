@@ -20,6 +20,7 @@ pub struct FrameEnvelope {
     pub(crate) id: B256,
     pub(crate) signing_hash: B256,
     budget: U256,
+    chain_id: u64,
     nonce: u64,
     gas: u64,
     price: u128,
@@ -61,7 +62,7 @@ impl Serialize for FrameEnvelope {
         tx.serialize_field("raw", &self.raw)?;
         tx.serialize_field("hash", &self.id)?;
         tx.serialize_field("to", &self.rpc_to())?;
-        tx.serialize_field("chainId", &U256::from(31337))?;
+        tx.serialize_field("chainId", &U256::from(self.chain_id))?;
         tx.serialize_field("nonce", &U256::from(self.nonce))?;
         tx.serialize_field("gas", &U256::from(self.gas))?;
         tx.serialize_field("maxFeePerGas", &U256::from(self.price))?;
@@ -132,7 +133,11 @@ impl FrameEnvelope {
     pub fn parse_general(raw: Bytes) -> Result<Self, &'static str> {
         let wire = FrameTransaction::decode(&raw).map_err(|_| "invalid frame wire")?;
         let header = wire.header();
-        if header.chain_id != U256::from(31337) || wire.blob_hashes().len() != 0 {
+        // Structural readers must be able to decode already included 5757
+        // frames. This does not select a replay profile or admit them to RPC.
+        let known_domain =
+            header.chain_id == U256::from(31337) || header.chain_id == U256::from(5757);
+        if !known_domain || wire.blob_hashes().len() != 0 {
             return Err("unsupported frame chain or blob sidecar");
         }
         let limits = wire
@@ -156,6 +161,7 @@ impl FrameEnvelope {
             id: wire.transaction_hash().into(),
             signing_hash: wire.signature_hash().into(),
             budget: header.max_fee,
+            chain_id: header.chain_id.to::<u64>(),
             nonce: header.nonce,
             gas,
             price,
@@ -203,6 +209,7 @@ impl FrameEnvelope {
             id: c.transaction_id.into(),
             signing_hash: c.signature_hash.into(),
             budget: c.max_fee,
+            chain_id: 31337,
             nonce: c.nonce,
             gas: c.max_gas,
             price,
@@ -258,7 +265,7 @@ impl Decodable2718 for FrameEnvelope {
 }
 impl Transaction for FrameEnvelope {
     fn chain_id(&self) -> Option<u64> {
-        Some(31337)
+        Some(self.chain_id)
     }
     fn nonce(&self) -> u64 {
         self.nonce
@@ -328,7 +335,7 @@ mod tests {
     use zksync_os_interface::traits::EncodedTx;
     #[test]
     fn exact_final_fee_preserves_tight_cap_and_nonintegral_average() {
-        use alloy::rlp::{Encodable, PayloadView};
+        use alloy::rlp::PayloadView;
         let original = alloy::hex::decode(
             include_str!("../../tests/fixtures/eip8141-proxy-install.hex").trim(),
         )
@@ -358,6 +365,41 @@ mod tests {
         assert_eq!(frame.charged_fee(1, charged), Some(U256::from(cap)));
         assert_eq!(cap / charged, 2);
         assert_ne!(cap % charged, 0);
+    }
+
+    #[test]
+    fn structural_decode_recognizes_5757_without_admitting_other_domains() {
+        use alloy::rlp::PayloadView;
+        let original = alloy::hex::decode(
+            include_str!("../../tests/fixtures/eip8141-proxy-install.hex").trim(),
+        )
+        .unwrap();
+        let PayloadView::List(fields) = Header::decode_raw(&mut &original[1..]).unwrap() else {
+            panic!("expected frame list")
+        };
+        for (domain, supported) in [(5757u64, true), (5758, false)] {
+            let encoded_chain = alloy::rlp::encode(domain);
+            let mut raw = vec![6];
+            Header {
+                list: true,
+                payload_length: encoded_chain.len()
+                    + fields[1..].iter().map(|f| f.len()).sum::<usize>(),
+            }
+            .encode(&mut raw);
+            raw.extend_from_slice(&encoded_chain);
+            for field in &fields[1..] {
+                raw.extend_from_slice(field);
+            }
+            // Signature unchanged: only the structural reader is exercised.
+            let decoded = FrameEnvelope::parse_general(raw.into());
+            if supported {
+                let frame = decoded.unwrap();
+                assert_eq!(frame.chain_id(), Some(domain));
+                assert_eq!(serde_json::to_value(&frame).unwrap()["chainId"], "0x167d");
+            } else {
+                assert!(decoded.is_err());
+            }
+        }
     }
 
     #[test]

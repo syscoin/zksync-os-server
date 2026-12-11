@@ -315,6 +315,7 @@ async fn apply(
             .iter()
             .map(|(k, v)| (*k, v.clone())),
     );
+    block.validate_frame_fee_transactions(&record.transactions)?;
     if let Some(expected) = existing {
         ensure!(
             expected.hash() == hash && expected.transactions == record.transactions,
@@ -328,7 +329,9 @@ async fn apply(
     }
     let header = block.header.clone();
     let diffs = block.account_diffs.clone();
-    let (block, transactions) = storage.repo.populate_in_memory(block, record.transactions);
+    let (block, transactions) = storage
+        .repo
+        .populate_in_memory(block, record.transactions)?;
     storage.states.write().unwrap().push(next.clone());
     let _ = storage.notifications.send(BlockNotification {
         block,

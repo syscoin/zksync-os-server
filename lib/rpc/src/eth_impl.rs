@@ -903,6 +903,7 @@ pub fn build_api_receipt(
         .and_then(|r| r.receipt.frames.as_mut())
     {
         frames.frame_fee_paid = meta.frame_fee_paid();
+        frames.frame_fee_asset = meta.frame_fee_asset();
     }
     ZkTransactionReceipt {
         inner,

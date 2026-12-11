@@ -1,0 +1,40 @@
+name: V33 Frame fee rehearsal
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/v33-frame-fee-rehearsal.yml
+      - scripts/check-v33-frame-fee-overlay.py
+      - scripts/test-v33-frame-fee-overlay.py
+      - lib/multivm/**
+      - lib/rpc/**
+      - lib/types/**
+      - Cargo.toml
+      - Cargo.lock
+permissions:
+  contents: read
+
+jobs:
+  matching-candidate:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Check the overlay and preserve stock pins
+        run: |
+          python3 scripts/test-v33-frame-fee-overlay.py
+          python3 scripts/check-v33-frame-fee-overlay.py --prepare-only
+          git diff --exit-code -- Cargo.toml Cargo.lock lib/multivm/Cargo.toml lib/rpc/Cargo.toml
+      - name: Install the matched host toolchain and native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libclang-dev libssl-dev pkg-config
+          rustup toolchain install nightly-2026-08-09 --profile minimal --component rust-src
+      - name: Compile and exercise the exact V33 fee candidate
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: python3 scripts/check-v33-frame-fee-overlay.py

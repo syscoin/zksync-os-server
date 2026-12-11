@@ -1,4 +1,4 @@
-use crate::eth_call_handler::build_pending_block_context;
+use crate::eth_call_handler::{build_pending_block_context, pending_context};
 use crate::eth_impl::build_api_receipt;
 use crate::metrics::{TX_SUBMISSION, TxRejectionReason};
 use crate::tx_forwarder::{TxForwardError, TxForwarder};
@@ -137,7 +137,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
                 use zksync_os_interface::traits::ReadStorage as _;
                 let genesis_profile = crate::private_payments::checked_genesis(&storage, genesis)?;
-                let ctx = build_pending_block_context(&storage, 31337);
+                let ctx = build_pending_block_context(&storage, 31337)?;
                 let parent = ctx
                     .block_number
                     .checked_sub(1)
@@ -162,6 +162,10 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 if profile == FrameProfile::Canonical {
                     let frame = zksync_os_types::FrameEnvelope::parse_general(raw)
                         .map_err(anyhow::Error::msg)?;
+                    anyhow::ensure!(
+                        alloy::consensus::Transaction::chain_id(&frame) == Some(ctx.chain_id),
+                        "private frame chain mismatch"
+                    );
                     let sender = frame.claimed_sender();
                     let recovered = L2Transaction::new_unchecked(L2Envelope::Frame(frame), sender);
                     let admission = zksync_os_multivm::AdmittedFrame::execute(&recovered, ctx, state)
@@ -236,10 +240,9 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             // To be worth implementing it would also need to cover `eth_call` and
             // `eth_estimateGas`, which currently run under `#[method(blocking)]`.
             let sim = tokio::task::spawn_blocking(move || {
-                let block_context = last_block_ctx
-                    .unwrap_or_else(|| build_pending_block_context(&storage, chain_id));
-                let storage_view =
-                    storage.state_at_block_number_or_latest(block_context.block_number)?;
+                let pending = pending_context(&storage, chain_id, last_block_ctx)?;
+                let block_context = pending.block_context;
+                let storage_view = storage.state_view_at(pending.parent_block_number)?;
                 let mut policy_session = policy_client.session(AccessType::Write);
                 let mut tracer = policy_session.paired_tracer();
                 crate::sandbox::execute_with(

@@ -220,6 +220,7 @@ impl WriteRepository for RepositoryManager {
         transactions: Vec<ZkTransaction>,
         failed_transactions: Vec<(TxHash, InvalidTransaction)>,
     ) -> RepositoryResult<()> {
+        block_output.validate_frame_fee_transactions(&transactions)?;
         if !self.db_ready_to_process_blocks.load(Ordering::Relaxed) {
             if block_output.header.number > 0 {
                 self.db.rollback(block_output.header.number - 1)?;
@@ -240,7 +241,7 @@ impl WriteRepository for RepositoryManager {
             .await;
         let (block, transactions) = self
             .in_memory
-            .populate_in_memory(block_output, transactions);
+            .populate_in_memory(block_output, transactions)?;
 
         // todo: move notifications upstream of `RepositoryManager`
         let notification = BlockNotification {

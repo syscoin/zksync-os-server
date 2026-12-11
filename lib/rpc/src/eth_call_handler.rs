@@ -24,7 +24,7 @@ use zksync_os_interface::{
     types::{ExecutionResult, TxOutput},
 };
 use zksync_os_storage_api::{
-    BlockContext, BlockHashes, RepositoryError, StateError, ViewState,
+    BlockContext, RepositoryError, StateError, ViewState,
     state_override_view::{OverriddenStateView, StateOverrideError},
 };
 use zksync_os_tx_validators::policy_client::{AccessType, PolicyClient, PolicySession};
@@ -34,6 +34,10 @@ use zksync_os_types::{
     REQUIRED_L1_TO_L2_GAS_PER_PUBDATA_BYTE, SYSTEM_TX_TYPE_ID, UpgradeTxType, ZkEnvelope,
     ZkTransaction, ZkTxType,
 };
+
+#[cfg(all(test, feature = "v33-tank-estimate-fixture"))]
+#[path = "estimate_tank_fixture.rs"]
+mod estimate_tank_fixture;
 
 #[derive(Clone, Debug)]
 pub struct EthCallHandler<RpcStorage> {
@@ -46,6 +50,8 @@ pub struct EthCallHandler<RpcStorage> {
     /// route their simulation through it (admit + judge fired by the
     /// bootloader inside `simulate_tx`). Block-build remains authoritative.
     policy_client: Option<PolicyClient>,
+    #[cfg(all(test, feature = "v33-tank-estimate-fixture"))]
+    estimate_tank_fixture: Option<estimate_tank_fixture::PinnedTank>,
 }
 
 /// Lets the interop fee updater (in `zksync_os_mempool`) issue read-only local `eth_call`s
@@ -62,46 +68,63 @@ struct ExecutionEnv {
     transaction: ZkTransaction,
 }
 
-/// Builds new block context for theoretical pending block using current system state.
+pub(crate) struct PendingContext {
+    pub block_context: BlockContext,
+    pub parent_block_number: u64,
+    pub parent_timestamp: u64,
+}
+
+fn canonical_block_hash(
+    storage: &impl ReadRpcStorage,
+    height: u64,
+) -> Result<B256, RpcStorageError> {
+    if let Some(hash) = storage.replay_storage().canonical_hash(height) {
+        return Ok(hash);
+    }
+    // Legacy replay records may have no canonical-hash entry. The repository
+    // header's sealed hash is the fallback, never ReplayRecord::block_output_hash.
+    storage
+        .repository()
+        .get_block_by_number(height)?
+        .map(|block| block.hash())
+        .ok_or(RpcStorageError::BlockNotFound(BlockId::number(height)))
+}
+
+pub(crate) fn pending_context(
+    storage: &impl ReadRpcStorage,
+    chain_id: u64,
+    prepared: Option<BlockContext>,
+) -> Result<PendingContext, RpcStorageError> {
+    let replay = storage.replay_storage();
+    let height = replay.latest_record();
+    let missing_parent = || RpcStorageError::BlockNotFound(BlockId::number(height));
+    let header_hash = canonical_block_hash(storage, height)?;
+    let parent = replay.get_context(height).ok_or_else(missing_parent)?;
+    if parent.chain_id != chain_id
+        || parent.block_number != height
+        || replay.latest_record() != height
+        || canonical_block_hash(storage, height)? != header_hash
+    {
+        return Err(missing_parent());
+    }
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("incorrect system time")
+        .as_secs();
+    let block_context = crate::pending_parent::build(parent, header_hash, prepared, timestamp)
+        .ok_or_else(missing_parent)?;
+    Ok(PendingContext {
+        block_context,
+        parent_block_number: height,
+        parent_timestamp: parent.timestamp,
+    })
+}
+
 pub(crate) fn build_pending_block_context(
     storage: &impl ReadRpcStorage,
     chain_id: u64,
-) -> BlockContext {
-    let latest_block_number = storage.replay_storage().latest_record();
-    let latest_block = storage
-        .replay_storage()
-        .get_replay_record(latest_block_number)
-        .expect("latest block record must exist");
-    let latest_block_context = latest_block.block_context;
-
-    // Shift block hashes one to the left and append latest block's hash
-    let mut block_hashes = latest_block_context.block_hashes.0;
-    block_hashes.rotate_left(1);
-    block_hashes[255] = U256::from_be_bytes(latest_block.block_output_hash.0);
-
-    // Use current timestamp for pending block
-    let millis_since_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("incorrect system time")
-        .as_millis();
-    let timestamp = (millis_since_epoch / 1000) as u64;
-
-    BlockContext {
-        chain_id,
-        block_number: latest_block_number + 1,
-        block_hashes: BlockHashes(block_hashes),
-        timestamp,
-        // Presume all other fields are the same as latest block, subject to change in the future
-        eip1559_basefee: latest_block_context.eip1559_basefee,
-        pubdata_price: latest_block_context.pubdata_price,
-        native_price: latest_block_context.native_price,
-        coinbase: latest_block_context.coinbase,
-        gas_limit: latest_block_context.gas_limit,
-        pubdata_limit: latest_block_context.pubdata_limit,
-        mix_hash: latest_block_context.mix_hash,
-        execution_version: latest_block_context.execution_version,
-        blob_fee: latest_block_context.blob_fee,
-    }
+) -> Result<BlockContext, RpcStorageError> {
+    Ok(pending_context(storage, chain_id, None)?.block_context)
 }
 
 impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
@@ -118,6 +141,8 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
             chain_id,
             last_constructed_block_context,
             policy_client,
+            #[cfg(all(test, feature = "v33-tank-estimate-fixture"))]
+            estimate_tank_fixture: None,
         }
     }
 
@@ -274,17 +299,12 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
     ) -> Result<BlockContext, EthCallError> {
         let block_id = block_id.unwrap_or_default();
         if block_id.is_pending() {
-            let latest_block_number = self.storage.replay_storage().latest_record();
-            // Check if last constructed block context has been fully processed yet
-            if let Some(pending_block_context) = *self.last_constructed_block_context.borrow()
-                && pending_block_context.block_number > latest_block_number
-            {
-                // If it hasn't, it's the pending block we are looking for
-                Ok(pending_block_context)
-            } else {
-                // If it has, we build new block context using current system state
-                Ok(build_pending_block_context(&self.storage, self.chain_id))
-            }
+            Ok(pending_context(
+                &self.storage,
+                self.chain_id,
+                *self.last_constructed_block_context.borrow(),
+            )?
+            .block_context)
         } else {
             let Some(block_number) = self.storage.resolve_block_number(block_id)? else {
                 return Err(RpcStorageError::BlockNotFound(block_id).into());
@@ -471,6 +491,17 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         block_context.pubdata_price = U256::from(
             f64::from(block_context.pubdata_price) * self.config.estimate_gas_pubdata_price_factor,
         );
+
+        #[cfg(all(test, feature = "v33-tank-estimate-fixture"))]
+        if let Some(tank) = self.estimate_tank_fixture {
+            return self.estimate_with_fixture_tank(
+                request,
+                block,
+                block_context,
+                state_override,
+                tank,
+            );
+        }
 
         // Choose storage view (with optional overrides) once and reuse it throughout.
         let storage_view = self

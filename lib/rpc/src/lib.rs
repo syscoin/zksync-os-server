@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 mod eth_call_handler;
+mod pending_parent;
 pub use eth_call_handler::EthCallHandler;
 mod eth_fill_transaction_handler;
 mod eth_filter;

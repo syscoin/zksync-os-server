@@ -1,4 +1,4 @@
-use crate::eth_call_handler::{EthCallError, EthCallHandler, build_pending_block_context};
+use crate::eth_call_handler::{EthCallError, EthCallHandler, pending_context};
 use crate::eth_impl::{build_api_log, build_api_tx};
 use crate::result::RevertError;
 use crate::rpc_storage::{ReadRpcStorage, RpcStorageError};
@@ -181,16 +181,11 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
     ) -> Result<SimulationStartContext, EthCallError> {
         let block = block.unwrap_or_default();
         if block.is_latest() || block.is_pending() {
-            let parent_block = self.storage.replay_storage().latest_record();
-            let parent_context = self
-                .storage
-                .replay_storage()
-                .get_context(parent_block)
-                .ok_or(RpcStorageError::BlockNotFound(block))?;
+            let pending = pending_context(&self.storage, self.chain_id, None)?;
             return Ok(SimulationStartContext {
-                block_context: build_pending_block_context(&self.storage, self.chain_id),
-                parent_block_number: parent_block,
-                parent_timestamp: parent_context.timestamp,
+                block_context: pending.block_context,
+                parent_block_number: pending.parent_block_number,
+                parent_timestamp: pending.parent_timestamp,
             });
         }
 
@@ -684,6 +679,7 @@ impl SimulatedTx {
                 .inner()
                 .effective_gas_price(Some(block_context.eip1559_basefee.saturating_to())),
             frame_fee_bytes: None,
+            frame_fee_asset_bytes: None,
             number_of_logs_before_this_tx: self.number_of_logs_before_this_tx,
             gas_used: self.gas_used(),
             contract_address: match &self.result {
