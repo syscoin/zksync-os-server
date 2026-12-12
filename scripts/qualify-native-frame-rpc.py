@@ -1,0 +1,233 @@
+"""Qualify the private zkOS RPC fixture against the executed EELS/Pali reference."""
+import argparse
+import hashlib
+import json
+import subprocess
+import tempfile
+import time
+import urllib.request
+from contextlib import contextmanager
+from pathlib import Path
+
+FIXTURE_SHA256 = "98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef"
+PRICED_SHA256 = "087d97da2daa6ae6d94373ca1d2c2b56cf41acbc4c16ceccb86e6f0f53e5d903"
+BOOTLOADER = "0x0000000000000000000000000000000000008001"
+MARKER_SLOT = "0x0678b576bbd3b9af1682ceb1adf154bbfad21b773c6a087fc156df41ec0645fc"
+CANONICAL_MARKER = "0x9ce093d8469aca33737fb3f9d194c4e982319de91dc4f86237560fa12fd25662"
+RECOVERY = "0xaaaa000000000000000000000000000000000088"
+
+
+def check(value, expected, name):
+    if value != expected:
+        raise ValueError(f"{name} differs: expected {expected!r}, got {value!r}")
+
+
+class RpcError(Exception):
+    pass
+
+
+def rpc(url, method, *params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)}).encode()
+    req = urllib.request.Request(url, body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as response:
+        result = json.load(response)
+    if "error" in result:
+        raise RpcError(f"{method}: {result['error']!r}")
+    return result["result"]
+
+
+@contextmanager
+def node(binary, datadir, fixture, log, *, priced=False):
+    with log.open("wb") as output:
+        profile = "--frame-fixture-priced" if priced else "--frame-fixture"
+        child = subprocess.Popen([binary, datadir, "127.0.0.1:0", profile, fixture],
+                                 stdout=output, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if child.poll() is not None:
+                    raise RuntimeError(f"fixture exited {child.returncode}: {log.read_text()[-1600:]}")
+                lines = log.read_text().splitlines()
+                address = next((line.split()[1] for line in lines if line.startswith("PRIVATE_FIXTURE 127.0.0.1:")), None)
+                profile = next((line.removeprefix("PALI_FRAME_PROFILE ") for line in lines if line.startswith("PALI_FRAME_PROFILE ")), None)
+                if address and profile:
+                    yield "http://" + address, json.loads(profile)
+                    return
+                time.sleep(0.1)
+            raise TimeoutError("private fixture did not become ready")
+        finally:
+            child.terminate()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+def pinned(block_hash):
+    return {"blockHash": block_hash, "requireCanonical": True}
+
+
+def word(number):
+    return "0x" + int(number, 16).to_bytes(32, "big").hex()
+
+
+def check_genesis(url, fixture, descriptor):
+    check(rpc(url, "eth_chainId"), "0x7a69", "chain ID")
+    genesis = rpc(url, "eth_getBlockByNumber", "0x0", False)
+    check(rpc(url, "eth_getBlockByHash", genesis["hash"], False)["number"], "0x0", "genesis by hash")
+    check(rpc(url, "eth_getRawTransactionByHash", "0x" + "ff" * 32), None, "unknown raw transaction")
+    check(descriptor, {"schema": "private-native-frame-v1", "chainId": "0x7a69",
+                       "genesisBlockHash": genesis["hash"]}, "operator genesis block descriptor")
+    block = pinned(genesis["hash"])
+    check(rpc(url, "eth_getStorageAt", BOOTLOADER, MARKER_SLOT, block), CANONICAL_MARKER, "frame marker")
+    for account, data in fixture["alloc"].items():
+        check(rpc(url, "eth_getCode", account, block), data["code"], f"code at {account}")
+    sender = fixture["sender"]
+    check(rpc(url, "eth_getTransactionCount", sender, block), "0x0", "initial nonce")
+    check(rpc(url, "eth_getBalance", sender, block), fixture["alloc"][sender]["balance"], "initial balance")
+    check(rpc(url, "eth_call", {"to": RECOVERY, "data": "0x5dab2420"}, block),
+          word(sender), "guardian account()")
+    try:
+        rpc(url, "eth_getTransactionCount", sender, pinned("0x" + "ff" * 32))
+    except RpcError:
+        pass
+    else:
+        raise ValueError("a nonexistent block hash returned a nonce")
+    print(f"PASS private genesis, bytecode, marker, nonce and guardian eth_call at {genesis['hash']}", flush=True)
+
+
+def zk_singleton_root(leaf):
+    # zkOS commits transaction IDs and receipt hashes in a depth-32 BLAKE2s binary tree.
+    empty = bytes(32)
+    for _ in range(32):
+        leaf = hashlib.blake2s(leaf + empty).digest()
+        empty = hashlib.blake2s(empty + empty).digest()
+    return "0x" + leaf.hex()
+
+
+def check_included(url, sender, expected, paid_gas, gas_price):
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        receipt = rpc(url, "eth_getTransactionReceipt", expected["id"])
+        if receipt is not None:
+            break
+        time.sleep(0.15)
+    else:
+        raise TimeoutError(f"receipt missing for {expected['id']}")
+    check(receipt["transactionHash"], expected["id"], "receipt identification")
+    check(receipt["type"], "0x6", "receipt type")
+    check(receipt["effectiveGasPrice"], hex(gas_price), "paid price per gas")
+    check(receipt["frameFeePaid"], hex(gas_price * int(paid_gas, 16)), "exact fee charged")
+    check(receipt["gasUsed"], paid_gas, "paid gas after refunds")
+    check(receipt["cumulativeGasUsed"], paid_gas, "single-transaction cumulative paid gas")
+    check(receipt["payer"].lower(), expected["payer"], "payer")
+    check([{"status": fr["status"], **fr["gasUsed"]} for fr in receipt["frameReceipts"]],
+          expected["frameReceipts"], "frame status and gas")
+    check([fr["logs"] for fr in receipt["frameReceipts"]], [[] for _ in expected["frameReceipts"]], "frame logs")
+    check(receipt["logs"], [], "flattened logs")
+    check(receipt["status"], "0x1" if all(fr["status"] == "0x1" for fr in expected["frameReceipts"]) else "0x0",
+          "summary status")
+    header = rpc(url, "eth_getBlockByHash", receipt["blockHash"], True)
+    receipt_leaf = hashlib.blake2s(bytes.fromhex(expected["receipt"][2:])).digest()
+    check(header["receiptsRoot"], zk_singleton_root(receipt_leaf), "zkOS commitment to the EELS receipt")
+    check(header["transactionsRoot"], zk_singleton_root(bytes.fromhex(expected["id"][2:])),
+          "zkOS commitment to the EELS transaction ID")
+    check(header["gasUsed"], expected["headerGasUsed"], "two-dimensional header gas")
+    check([tx["hash"] for tx in header["transactions"]], [expected["id"]], "block transaction hashes")
+    check(rpc(url, "eth_getTransactionByHash", expected["id"])["hash"], expected["id"], "historical lookup")
+    check(rpc(url, "eth_getRawTransactionByHash", expected["id"]), expected["raw"], "raw transaction")
+    block = pinned(header["hash"])
+    check(rpc(url, "eth_getCode", sender, block), expected["accountCode"], "installed proxy")
+    check(rpc(url, "eth_getTransactionCount", sender, block), expected["nonce"], "canonical nonce")
+    check(rpc(url, "eth_getBalance", sender, block), expected["balance"], "charged balance")
+    for slot, value in expected["storage"].items():
+        check(rpc(url, "eth_getStorageAt", sender, slot, block), word(value), f"slot {slot}")
+    check(rpc(url, "eth_call", {"to": sender, "data": "0x91ee7961"}, block),
+          word(expected["storage"]["0x0"]), "ownerCommitment()")
+    print(f"PASS canonical {expected['id']} at {header['hash']}", flush=True)
+
+
+def qualify_pair(binary, source, digest, gas_price, *, priced, preflight_only=False):
+    contents = source.read_bytes()
+    check(hashlib.sha256(contents).hexdigest(), digest, "compiled reference fixture")
+    fixture = json.loads(contents)
+    # Both signed fixtures have zero net value transfer, so the account delta independently proves the fee.
+    balance = int(fixture["alloc"][fixture["sender"]]["balance"], 16)
+    transactions = []
+    for entry in fixture["transactions"]:
+        new_balance = int(entry["balance"], 16)
+        paid_gas, remainder = divmod(balance - new_balance, gas_price)
+        check(remainder, 0, "reference fee")
+        transactions.append((entry, hex(paid_gas)))
+        balance = new_balance
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        with node(binary, root / "data", source, root / "node.log", priced=priced) as (url, descriptor):
+            check_genesis(url, fixture, descriptor)
+            if preflight_only:
+                return descriptor
+            for entry, paid_gas in transactions:
+                check(rpc(url, "eth_sendRawTransaction", entry["raw"]), entry["id"], "submitted transaction ID")
+                check_included(url, fixture["sender"], entry, paid_gas, gas_price)
+                before = rpc(url, "eth_blockNumber")
+                try:
+                    rpc(url, "eth_sendRawTransaction", entry["raw"])
+                except RpcError:
+                    pass
+                else:
+                    raise ValueError("previously included frame was accepted again")
+                check(rpc(url, "eth_blockNumber"), before, "unchanged head after duplicate")
+        with node(binary, root / "data", source, root / "restored.log", priced=priced) as (url, descriptor):
+            check_genesis(url, fixture, descriptor)
+            for entry, paid_gas in transactions:
+                check_included(url, fixture["sender"], entry, paid_gas, gas_price)
+        print("PASS restart and replay", flush=True)
+        if priced:
+            return descriptor
+        with node(binary, root / "priced", source, root / "priced.log", priced=True) as (url, descriptor):
+            check_genesis(url, fixture, descriptor)
+            first = fixture["transactions"][0]
+            try:
+                rpc(url, "eth_sendRawTransaction", first["raw"])
+            except RpcError as error:
+                if "OutOfNativeResourcesDuringValidation" not in str(error):
+                    raise
+            else:
+                raise ValueError("the reference fee covered a priced native SHRINCS verification")
+            check(rpc(url, "eth_blockNumber"), "0x0", "unchanged priced head")
+            check(rpc(url, "eth_getTransactionReceipt", first["id"]), None, "priced rejection has no receipt")
+            check(rpc(url, "eth_getTransactionCount", fixture["sender"], "latest"), "0x0", "priced rejection nonce")
+            print("PASS priced native work requires sufficient signed fees", flush=True)
+        return descriptor
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("--priced-fixture", type=Path)
+    parser.add_argument("--preflight-only", action="store_true")
+    parser.add_argument("--descriptor-dir", type=Path, help="write the locally computed Pali profiles here")
+    args = parser.parse_args()
+    if not args.preflight_only and args.priced_fixture is None:
+        parser.error("--priced-fixture is required for complete qualification")
+    binary = args.binary.resolve()
+    profiles = {"reference": qualify_pair(binary, args.fixture.resolve(), FIXTURE_SHA256, 2,
+                                          priced=False, preflight_only=args.preflight_only)}
+    if args.priced_fixture is not None:
+        profiles["priced"] = qualify_pair(binary, args.priced_fixture.resolve(), PRICED_SHA256, 5001,
+                                          priced=True, preflight_only=args.preflight_only)
+    if args.descriptor_dir:
+        args.descriptor_dir.mkdir(parents=True, exist_ok=True)
+        for name, profile in profiles.items():
+            path = args.descriptor_dir / f"pali-{name}-profile.json"
+            if path.exists():
+                check(json.loads(path.read_text()), profile, "existing local descriptor")
+            else:
+                with path.open("x") as output:
+                    output.write(json.dumps(profile, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

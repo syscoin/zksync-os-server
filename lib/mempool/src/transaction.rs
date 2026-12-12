@@ -27,6 +27,7 @@ pub struct L2PooledTransaction {
     /// For EIP-4844 blob transactions: `max_fee_per_gas * gas_limit + tx_value +
     /// max_blob_fee_per_gas * blob_gas_used`.
     pub cost: U256,
+    pub(crate) frame_admission: Option<zksync_os_multivm::AdmittedFrame>,
 
     /// This is the RLP length of the transaction, computed when the transaction is added to the
     /// pool.
@@ -45,7 +46,7 @@ impl L2PooledTransaction {
         let mut blob_sidecar = EthBlobTransactionSidecar::None;
 
         let gas_cost = match transaction.inner() {
-            L2Envelope::PrivatePayment(payment) => payment.fee_budget(),
+            L2Envelope::Frame(payment) => payment.fee_budget(),
             _ => U256::from(transaction.max_fee_per_gas())
                 .saturating_mul(U256::from(transaction.gas_limit())),
         };
@@ -69,9 +70,21 @@ impl L2PooledTransaction {
         Self {
             transaction,
             cost,
+            frame_admission: None,
             encoded_length,
             blob_sidecar,
         }
+    }
+
+    pub(crate) fn from_frame_admission(
+        tx: L2Transaction,
+        admission: zksync_os_multivm::AdmittedFrame,
+    ) -> Self {
+        let len = tx.encode_2718_len();
+        let mut pooled = Self::new(tx, len);
+        pooled.cost = admission.reservation();
+        pooled.frame_admission = Some(admission);
+        pooled
     }
 
     /// Return the reference to the underlying transaction.

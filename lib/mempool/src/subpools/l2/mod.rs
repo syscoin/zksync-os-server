@@ -29,7 +29,7 @@ use zksync_os_storage_api::{ReadRepository, ReadStateHistory};
 use zksync_os_types::{FeeParams, L2Transaction, ProtocolSemanticVersion, ZkTransaction};
 
 pub(crate) type RethPool<State, Repository> = Pool<
-    ZkTransactionValidator<ZkProviderFactory<State, Repository>, L2PooledTransaction>,
+    ZkTransactionValidator<ZkProviderFactory<State, Repository>>,
     CoinbaseTipOrdering<L2PooledTransaction>,
     NoopBlobStore,
 >;
@@ -59,6 +59,17 @@ pub trait L2Subpool:
         self.add_transaction(
             TransactionOrigin::Local,
             L2PooledTransaction::from_pooled(transaction),
+        )
+    }
+
+    fn add_admitted_frame(
+        &self,
+        transaction: L2Transaction,
+        admission: zksync_os_multivm::AdmittedFrame,
+    ) -> impl Future<Output = PoolResult<AddedTransactionOutcome>> + Send {
+        self.add_transaction(
+            TransactionOrigin::Private,
+            L2PooledTransaction::from_frame_admission(transaction, admission),
         )
     }
 

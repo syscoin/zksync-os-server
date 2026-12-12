@@ -109,7 +109,11 @@ pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
                 && tx_forwarder.is_none(),
             "private payments require a local 31337 main node"
         );
-        private_payments::checked_genesis(&storage, genesis)?;
+        anyhow::ensure!(
+            private_payments::checked_genesis(&storage, genesis)?
+                == zk_os_api_0_5_6::frame_profile::FrameProfile::Legacy,
+            "general frames require the isolated ordinary fixture until peer replay supports their profile"
+        );
         private_payments::register(&mut rpc, storage.clone(), genesis, || true)?;
     }
     let eth_call_handler = EthCallHandler::new(
@@ -255,6 +259,34 @@ pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
     Ok(())
 }
 
+/// The local fixture advances one second per block. Admission and sealing must
+/// agree on the VM timestamp and the canonical parent hash, even after replay.
+pub fn ordinary_fixture_context(
+    replay: &dyn zksync_os_storage_api::ReadReplay,
+) -> anyhow::Result<BlockContext> {
+    use anyhow::Context as _;
+    let height = replay.latest_record();
+    let parent = replay
+        .get_context(height)
+        .context("missing fixture parent")?;
+    let hash = replay
+        .canonical_hash(height)
+        .context("missing fixture header hash")?;
+    anyhow::ensure!(
+        parent.block_number == height,
+        "fixture parent height mismatch"
+    );
+    Ok(BlockContext {
+        block_number: height.checked_add(1).context("fixture height overflow")?,
+        timestamp: parent
+            .timestamp
+            .checked_add(1)
+            .context("fixture timestamp overflow")?,
+        block_hashes: parent.block_hashes.push(hash),
+        ..parent
+    })
+}
+
 /// Normal Ethereum submission and receipt handlers used by the settlement-free local fixture.
 pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
     config: RpcConfig,
@@ -272,7 +304,7 @@ pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
             .is_loopback(),
         "expected loopback"
     );
-    private_payments::checked_genesis(&storage, genesis)?;
+    let profile = private_payments::checked_genesis(&storage, genesis)?;
     let fixture_limit = config.ordinary_fixture_max_blocks;
     let capacity_pool = pool.clone();
     let capacity_storage = storage.clone();
@@ -304,7 +336,7 @@ pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
         )
         .into_rpc(),
     )?;
-    let allowed = [
+    let mut allowed = vec![
         "eth_sendRawTransaction",
         "eth_getTransactionReceipt",
         "eth_getTransactionByHash",
@@ -315,6 +347,14 @@ pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
         "eth_chainId",
         "eth_blockNumber",
     ];
+    if profile == zk_os_api_0_5_6::frame_profile::FrameProfile::Canonical {
+        allowed.extend([
+            "eth_getCode",
+            "eth_call",
+            "eth_getBlockByHash",
+            "eth_getRawTransactionByHash",
+        ]);
+    }
     let unused: Vec<_> = module
         .method_names()
         .filter(|n| !allowed.contains(n))
@@ -322,6 +362,8 @@ pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
     for n in unused {
         module.remove_method(n);
     }
-    private_payments::register(&mut module, storage, genesis, has_capacity)?;
+    if profile == zk_os_api_0_5_6::frame_profile::FrameProfile::Legacy {
+        private_payments::register(&mut module, storage, genesis, has_capacity)?;
+    }
     Ok(module)
 }

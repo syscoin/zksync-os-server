@@ -1,5 +1,5 @@
-mod private_payment;
-pub use private_payment::PrivatePayment;
+mod frame;
+pub use frame::FrameEnvelope;
 mod encode;
 pub use encode::*;
 mod l1;
@@ -54,10 +54,10 @@ impl ZkEnvelope {
             Self::System(system_tx) => Ok(ZkTransaction::from(system_tx)),
             Self::Upgrade(upgrade_tx) => Ok(ZkTransaction::from(upgrade_tx)),
             Self::L1(l1_tx) => Ok(ZkTransaction::from(l1_tx)),
-            Self::L2(L2Envelope::PrivatePayment(payment)) => {
+            Self::L2(L2Envelope::Frame(payment)) => {
                 let sender = payment.claimed_sender();
                 Ok(ZkTransaction::from(L2Transaction::new_unchecked(
-                    L2Envelope::PrivatePayment(payment),
+                    L2Envelope::Frame(payment),
                     sender,
                 )))
             }
@@ -76,38 +76,69 @@ pub struct ZkTransaction {
     pub inner: Recovered<ZkEnvelope>,
 }
 
-/// `serde_with` adapter serializing a [`ZkTransaction`] as its canonical EIP-2718 encoding (hex in
-/// human-readable formats). Field-level JSON projections of transactions exist for RPC responses
-/// only and are lossy for non-Ethereum transaction types, while the 2718 encoding is lossless by
-/// construction: the transaction hash commits to it.
-///
-/// Applied explicitly at the JSON call sites (e.g. `#[serde_as(as = "Vec<Eip2718>")]`) rather than
-/// as a blanket `Serialize`/`Deserialize` on the type, so a serde consumer opts into this encoding
-/// deliberately.
-pub struct Eip2718;
+/// Lossless transaction representation used by local replay archives and block dumps.
+pub struct ReplayTransaction;
 
-impl serde_with::SerializeAs<ZkTransaction> for Eip2718 {
+/// Local records must select the decoder before reading a type-6 body. Network and
+/// guest encodings always use the unmodified EIP-2718 bytes.
+const GENERAL_FRAME_RECORD: [u8; 2] = [0, 1];
+
+impl ZkTransaction {
+    pub fn storage_bytes(&self) -> Vec<u8> {
+        let envelope = self.inner.inner();
+        let mut bytes = Vec::with_capacity(envelope.encode_2718_len() + 2);
+        if matches!(envelope, ZkEnvelope::L2(L2Envelope::Frame(tx)) if tx.is_general()) {
+            bytes.extend_from_slice(&GENERAL_FRAME_RECORD);
+        }
+        envelope.encode_2718(&mut bytes);
+        bytes
+    }
+
+    pub fn raw_stored_bytes(bytes: &[u8]) -> &[u8] {
+        bytes.strip_prefix(&GENERAL_FRAME_RECORD).unwrap_or(bytes)
+    }
+
+    pub fn from_storage_bytes(bytes: &[u8]) -> alloy::eips::eip2718::Eip2718Result<Self> {
+        let envelope = if let Some(raw) = bytes.strip_prefix(&GENERAL_FRAME_RECORD) {
+            let frame = FrameEnvelope::parse_general(Bytes::copy_from_slice(raw))
+                .map_err(alloy::rlp::Error::Custom)?;
+            ZkEnvelope::L2(L2Envelope::Frame(frame))
+        } else {
+            let mut remaining = bytes;
+            let envelope = ZkEnvelope::decode_2718(&mut remaining)?;
+            if !remaining.is_empty() {
+                return Err(alloy::rlp::Error::UnexpectedLength.into());
+            }
+            envelope
+        };
+        envelope
+            .try_into_recovered()
+            .map_err(|_| alloy::rlp::Error::Custom("invalid stored sender").into())
+    }
+
+    pub fn rpc_recipient(&self) -> Option<Address> {
+        match self.inner.inner() {
+            ZkEnvelope::L2(L2Envelope::Frame(tx)) => tx.rpc_to(),
+            _ => self.to(),
+        }
+    }
+}
+
+impl serde_with::SerializeAs<ZkTransaction> for ReplayTransaction {
     fn serialize_as<S: serde::Serializer>(
         source: &ZkTransaction,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        Bytes::from(source.inner.encoded_2718()).serialize(serializer)
+        Bytes::from(source.storage_bytes()).serialize(serializer)
     }
 }
 
-impl<'de> serde_with::DeserializeAs<'de, ZkTransaction> for Eip2718 {
+impl<'de> serde_with::DeserializeAs<'de, ZkTransaction> for ReplayTransaction {
     fn deserialize_as<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<ZkTransaction, D::Error> {
         let bytes = Bytes::deserialize(deserializer)?;
-        let mut remaining = bytes.as_ref();
-        let envelope = ZkEnvelope::decode_2718(&mut remaining).map_err(serde::de::Error::custom)?;
-        if bytes.first() == Some(&6) && !remaining.is_empty() {
-            return Err(serde::de::Error::custom("trailing private payment bytes"));
-        }
-        envelope
-            .try_into_recovered()
-            .map_err(serde::de::Error::custom)
+        ZkTransaction::from_storage_bytes(&bytes).map_err(serde::de::Error::custom)
     }
 }
 
@@ -116,7 +147,7 @@ impl bincode::Encode for ZkTransaction {
         &self,
         encoder: &mut E,
     ) -> Result<(), bincode::error::EncodeError> {
-        self.inner.encoded_2718().encode(encoder)
+        self.storage_bytes().encode(encoder)
     }
 }
 
@@ -125,23 +156,8 @@ impl<Context> bincode::Decode<Context> for ZkTransaction {
         decoder: &mut D,
     ) -> Result<Self, bincode::error::DecodeError> {
         let bytes = Vec::<u8>::decode(decoder)?;
-        let mut remaining = bytes.as_slice();
-        let envelope = ZkEnvelope::decode_2718(&mut remaining).map_err(|_| {
-            bincode::error::DecodeError::OtherString(
-                "Failed to decode 2718 transaction".to_string(),
-            )
-        })?;
-        if bytes.first() == Some(&6) && !remaining.is_empty() {
-            return Err(bincode::error::DecodeError::Other(
-                "trailing private payment bytes",
-            ));
-        }
-        let recovered = envelope.try_into_recovered().map_err(|_| {
-            bincode::error::DecodeError::OtherString(
-                "Failed to recover transaction's signer".to_string(),
-            )
-        })?;
-        Ok(recovered)
+        Self::from_storage_bytes(&bytes)
+            .map_err(|error| bincode::error::DecodeError::OtherString(error.to_string()))
     }
 }
 
@@ -271,7 +287,7 @@ mod tests {
         )
     }
 
-    /// The replay archive (and block dumps) round-trip transactions through the [`Eip2718`]
+    /// The replay archive (and block dumps) round-trip transactions through the [`ReplayTransaction`]
     /// `serde_as` adapter; the canonical EIP-2718 encoding is the only representation that is
     /// lossless for every transaction variant, so that is what the adapter must use.
     #[test]
@@ -279,7 +295,7 @@ mod tests {
         #[serde_with::serde_as]
         #[derive(Serialize, Deserialize)]
         struct Wrapper {
-            #[serde_as(as = "Vec<Eip2718>")]
+            #[serde_as(as = "Vec<ReplayTransaction>")]
             txs: Vec<ZkTransaction>,
         }
 

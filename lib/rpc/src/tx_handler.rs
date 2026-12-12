@@ -86,7 +86,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             ));
         }
 
-        // Sample pending before height: the fixture publishes the WAL record before
+        // Sample pending before height: the fixture publishes the applied head before
         // removing the sealed transaction. Concurrent sealing can only overcount.
         let _fixture_guard = if let Some(max) = self.config.ordinary_fixture_max_blocks {
             let guard = self.fixture_insertion.lock().await;
@@ -105,7 +105,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             None
         };
 
-        let l2_tx = if tx_bytes.first() == Some(&6) {
+        let (l2_tx, frame_admission) = if tx_bytes.first() == Some(&6) {
             if self.chain_id != 31337
                 || self.config.local_private_payments_genesis.is_none()
                 || self.tx_forwarder.is_some()
@@ -121,6 +121,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 .config
                 .local_private_payments_genesis
                 .expect("checked above");
+            let fixture = self.config.ordinary_fixture_max_blocks.is_some();
             let raw = tx_bytes.clone();
             let storage = self.storage.clone();
             let permit = self
@@ -128,10 +129,16 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| EthSendRawTransactionError::PrivateVerificationBusy)?;
-            let work = tokio::task::spawn_blocking(move || -> anyhow::Result<L2Transaction> {
+            let work = tokio::task::spawn_blocking(move || -> anyhow::Result<(L2Transaction, Option<zksync_os_multivm::AdmittedFrame>)> {
                 let _permit = permit;
-                crate::private_payments::checked_genesis(&storage, genesis)?;
-                let ctx = build_pending_block_context(&storage, 31337);
+                use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
+                use zksync_os_interface::traits::ReadStorage as _;
+                let genesis_profile = crate::private_payments::checked_genesis(&storage, genesis)?;
+                let ctx = if fixture {
+                    crate::ordinary_fixture_context(storage.replay_storage())?
+                } else {
+                    build_pending_block_context(&storage, 31337)
+                };
                 let parent = ctx
                     .block_number
                     .checked_sub(1)
@@ -146,6 +153,23 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                     "private chain context mismatch"
                 );
                 let mut state = storage.state_view_at(parent)?;
+                let key = B256::from(frame_profile::marker_key().as_u8_array());
+                let profile =
+                    frame_profile::from_marker(ctx.chain_id, state.read(key).unwrap_or_default().0);
+                anyhow::ensure!(
+                    profile == genesis_profile,
+                    "block-start frame profile mismatch"
+                );
+                if profile == FrameProfile::Canonical {
+                    let frame = zksync_os_types::FrameEnvelope::parse_general(raw)
+                        .map_err(anyhow::Error::msg)?;
+                    let sender = frame.claimed_sender();
+                    let recovered = L2Transaction::new_unchecked(L2Envelope::Frame(frame), sender);
+                    let admission = zksync_os_multivm::AdmittedFrame::execute(&recovered, ctx, state)
+                        .map_err(EthSendRawTransactionError::FrameRejected)?;
+                    return Ok((recovered, Some(admission)));
+                }
+                anyhow::ensure!(profile == FrameProfile::Legacy, "unsupported frame profile");
                 let mut preimages = state.clone();
                 let verified = zk_os_api_0_5_6::dev_frame::VerifiedLocalCall::parse(&raw, 31337)
                     .map_err(|_| anyhow::anyhow!("invalid private payment signature"))?;
@@ -160,23 +184,27 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 verified
                     .authorize_from_storage(ctx.eip1559_basefee, &mut state, &mut preimages)
                     .map_err(|_| anyhow::anyhow!("private payment authorization failed"))?;
-                let tx = zksync_os_types::PrivatePayment::from_verified(&verified)
+                let tx = zksync_os_types::FrameEnvelope::from_verified(&verified)
                     .map_err(anyhow::Error::msg)?;
                 let sender = tx.claimed_sender();
-                Ok(L2Transaction::new_unchecked(
-                    L2Envelope::PrivatePayment(tx),
-                    sender,
-                ))
+                Ok((L2Transaction::new_unchecked(L2Envelope::Frame(tx), sender), None))
             });
             work.await
                 .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?
-                .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?
+                .map_err(|error| {
+                    error
+                        .downcast()
+                        .unwrap_or(EthSendRawTransactionError::InvalidTransactionSignature)
+                })?
         } else {
             let transaction = L2Envelope::decode_2718(&mut tx_bytes.as_ref())
                 .map_err(|_| EthSendRawTransactionError::FailedToDecodeSignedTransaction)?;
-            transaction
-                .try_into_recovered()
-                .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?
+            (
+                transaction
+                    .try_into_recovered()
+                    .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?,
+                None,
+            )
         };
         let hash = *l2_tx.hash();
         if self.config.l2_signer_blacklist.contains(&l2_tx.signer()) {
@@ -233,13 +261,14 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             // every insertion path — this one and, once consensus lands, gossip — is covered by
             // the same gate. Its rejection is carried through `PoolError` and unpacked here into
             // the dedicated variant so `retryAfterMs` still reaches the caller.
-            self.mempool
-                .add_l2_transaction(l2_tx)
-                .await
-                .map_err(|err| match gas_rate_limit_retry_after(&err) {
-                    Some(retry_after) => EthSendRawTransactionError::GasRateLimited { retry_after },
-                    None => EthSendRawTransactionError::PoolError(err),
-                })?;
+            let submitted = match frame_admission {
+                Some(approval) => self.mempool.add_admitted_frame(l2_tx, approval).await,
+                None => self.mempool.add_l2_transaction(l2_tx).await,
+            };
+            submitted.map_err(|err| match gas_rate_limit_retry_after(&err) {
+                Some(retry_after) => EthSendRawTransactionError::GasRateLimited { retry_after },
+                None => EthSendRawTransactionError::PoolError(err),
+            })?;
         }
         Ok(hash)
     }
@@ -384,6 +413,8 @@ pub enum EthSendRawTransactionError {
     /// When the transaction signature is invalid
     #[error("invalid transaction signature")]
     InvalidTransactionSignature,
+    #[error("frame transaction rejected: {0}")]
+    FrameRejected(#[source] anyhow::Error),
     /// When the node is not accepting new transactions
     #[error("{}", .0.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("; "))]
     NotAcceptingTransactions(Vec<NotAcceptingReason>),
@@ -420,6 +451,7 @@ impl From<&EthSendRawTransactionError> for TxRejectionReason {
         match err {
             EthSendRawTransactionError::FailedToDecodeSignedTransaction => Self::DecodeFailed,
             EthSendRawTransactionError::InvalidTransactionSignature => Self::InvalidSignature,
+            EthSendRawTransactionError::FrameRejected(_) => Self::FrameRejected,
             EthSendRawTransactionError::NotAcceptingTransactions(_)
             | EthSendRawTransactionError::PrivateVerificationBusy
             | EthSendRawTransactionError::PrivateFixtureCapacity => Self::NotAccepting,

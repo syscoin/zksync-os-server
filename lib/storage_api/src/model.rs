@@ -1,4 +1,4 @@
-use alloy::primitives::{Address, B256, U256};
+use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy::rlp::{RlpDecodable, RlpEncodable};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -6,7 +6,7 @@ use zksync_os_batch_types::BlockMerkleTreeData;
 use zksync_os_interface::traits::AnyBlockContext;
 use zksync_os_pipeline::HasBlockRangeEnd;
 use zksync_os_types::{
-    BlockOutput, BlockStartCursors, Eip2718, ProtocolSemanticVersion, ZkEnvelope,
+    BlockOutput, BlockStartCursors, ProtocolSemanticVersion, ReplayTransaction, ZkEnvelope,
     ZkReceiptEnvelope, ZkTransaction,
 };
 
@@ -21,6 +21,30 @@ pub struct TxMeta {
     pub number_of_logs_before_this_tx: u64,
     pub gas_used: u64,
     pub contract_address: Option<Address>,
+    /// Final frame charge, which can leave a remainder when divided by gas used.
+    pub frame_fee_bytes: Option<Bytes>,
+}
+
+impl TxMeta {
+    pub fn frame_fee_paid(&self) -> Option<U256> {
+        self.frame_fee_bytes
+            .as_ref()
+            .and_then(|v| U256::try_from_be_slice(v))
+    }
+
+    pub fn set_frame_fee(&mut self, tx: &ZkTransaction, base_fee: Option<u64>) {
+        let ZkEnvelope::L2(zksync_os_types::L2Envelope::Frame(frame)) = tx.inner.inner() else {
+            return;
+        };
+        if let Some(paid) = base_fee.and_then(|base| frame.charged_fee(base, self.gas_used)) {
+            // Optional RLP fields encode absence as an empty string. A fixed-width value
+            // preserves an explicit zero fee and still decodes earlier compact positive fees.
+            self.frame_fee_bytes = Some(Bytes::copy_from_slice(&paid.to_be_bytes::<32>()));
+            if let Some(average) = paid.checked_div(U256::from(self.gas_used)) {
+                self.effective_gas_price = average.saturating_to();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -35,7 +59,7 @@ pub struct StoredTxData {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReplayRecord {
     pub block_context: BlockContext,
-    #[serde_as(as = "Vec<Eip2718>")]
+    #[serde_as(as = "Vec<ReplayTransaction>")]
     pub transactions: Vec<ZkTransaction>,
     /// The field is used to generate the prover input for the block in ProverInputGenerator.
     /// Will be moved to the BlockContext at some point
@@ -270,5 +294,53 @@ impl AnyBlockContext for BlockContext {
     fn is_gateway(&self) -> bool {
         // This node never runs a Gateway chain; the VM interface still requires the flag.
         false
+    }
+}
+
+#[cfg(test)]
+mod fee_metadata_tests {
+    use super::*;
+    use alloy::rlp::{Decodable, Encodable};
+
+    #[test]
+    fn exact_fee_is_an_optional_trailing_field_in_historical_metadata() {
+        let mut meta = TxMeta {
+            block_hash: B256::ZERO,
+            block_number: 1,
+            block_timestamp: 2,
+            tx_index_in_block: 0,
+            effective_gas_price: 2,
+            number_of_logs_before_this_tx: 0,
+            gas_used: 3,
+            contract_address: None,
+            frame_fee_bytes: None,
+        };
+        #[derive(RlpEncodable)]
+        struct Prior(B256, u64, u64, u64, u128, u64, u64);
+        let old = alloy::rlp::encode(Prior(B256::ZERO, 1, 2, 0, 2, 0, 3));
+        let mut bytes = vec![];
+        meta.encode(&mut bytes);
+        assert_eq!(bytes, old);
+        assert_eq!(
+            TxMeta::decode(&mut old.as_slice())
+                .unwrap()
+                .frame_fee_paid(),
+            None
+        );
+        meta.frame_fee_bytes = Some(Bytes::from_static(&[7]));
+        let compact = alloy::rlp::encode(&meta);
+        assert_eq!(
+            TxMeta::decode(&mut compact.as_slice())
+                .unwrap()
+                .frame_fee_paid(),
+            Some(U256::from(7))
+        );
+        for fee in [U256::ZERO, U256::from(7)] {
+            meta.frame_fee_bytes = Some(Bytes::copy_from_slice(&fee.to_be_bytes::<32>()));
+            let encoded = alloy::rlp::encode(&meta);
+            let decoded = TxMeta::decode(&mut encoded.as_slice()).unwrap();
+            assert_eq!(decoded.contract_address, None);
+            assert_eq!(decoded.frame_fee_paid(), Some(fee));
+        }
     }
 }

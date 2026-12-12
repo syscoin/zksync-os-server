@@ -16,7 +16,7 @@ use zksync_os_rocksdb::db::{NamedColumnFamily, WriteBatch};
 use zksync_os_storage_api::{
     ReadRepository, RepositoryBlock, RepositoryResult, StoredTxData, TxMeta,
 };
-use zksync_os_types::{ZkEnvelope, ZkReceiptEnvelope, ZkTransaction};
+use zksync_os_types::{ZkReceiptEnvelope, ZkTransaction};
 
 mod log_index;
 
@@ -240,8 +240,7 @@ impl RepositoryDb {
         block_number: u64,
     ) -> RepositoryResult<()> {
         let tx_hash = tx.tx.hash();
-        let mut tx_bytes = Vec::new();
-        tx.tx.inner.encode_2718(&mut tx_bytes);
+        let tx_bytes = tx.tx.storage_bytes();
         batch.put_cf(RepositoryCF::Tx, tx_hash.as_slice(), &tx_bytes);
 
         let receipt_bytes = encode_stored_receipt(&tx.receipt);
@@ -367,16 +366,21 @@ impl ReadRepository for RepositoryDb {
     }
 
     fn get_raw_transaction(&self, hash: TxHash) -> RepositoryResult<Option<Vec<u8>>> {
-        Ok(self.db.get_cf(RepositoryCF::Tx, &hash.0)?)
+        Ok(self.db.get_cf(RepositoryCF::Tx, &hash.0)?.map(|mut bytes| {
+            let prefix = bytes.len() - ZkTransaction::raw_stored_bytes(&bytes).len();
+            bytes.drain(..prefix);
+            bytes
+        }))
     }
 
     fn get_transaction(&self, hash: TxHash) -> RepositoryResult<Option<ZkTransaction>> {
         let Some(tx_bytes) = self.db.get_cf(RepositoryCF::Tx, &hash.0)? else {
             return Ok(None);
         };
-        let tx = ZkEnvelope::decode_2718(&mut tx_bytes.as_slice())?
-            .try_into_recovered()
-            .expect("transaction saved in DB is not EC recoverable");
+        let tx = ZkTransaction::from_storage_bytes(&tx_bytes)?;
+        if *tx.hash() != hash {
+            return Err(alloy::rlp::Error::Custom("stored transaction hash mismatch").into());
+        }
         Ok(Some(tx))
     }
 
@@ -424,9 +428,15 @@ impl ReadRepository for RepositoryDb {
         let Some(receipt) = self.get_transaction_receipt(hash)? else {
             return Ok(None);
         };
-        let Some(meta) = self.get_transaction_meta(hash)? else {
+        let Some(mut meta) = self.get_transaction_meta(hash)? else {
             return Ok(None);
         };
+        if meta.frame_fee_paid().is_none()
+            && receipt.as_receipt().is_some_and(|r| r.frames.is_some())
+            && let Some(block) = self.get_block_by_hash(meta.block_hash)?
+        {
+            meta.set_frame_fee(&tx, block.base_fee_per_gas);
+        }
         Ok(Some(StoredTxData { tx, receipt, meta }))
     }
 

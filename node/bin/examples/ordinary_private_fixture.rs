@@ -64,6 +64,32 @@ struct Storage {
     batch: ExecutedBatchStorage,
     tree: Arc<MerkleTree<RocksDBWrapper>>,
 }
+impl Storage {
+    fn new(
+        root: &Path,
+        state: State,
+        repo: RepositoryInMemory,
+        replay: BlockReplayStorage,
+        tree: MerkleTree<RocksDBWrapper>,
+    ) -> Self {
+        Storage {
+            states: Arc::new(RwLock::new(vec![state])),
+            notifications: broadcast::channel(8).0,
+            repo,
+            replay,
+            tree: Arc::new(tree),
+            batch: ExecutedBatchStorage::new(&root.join("batch")),
+            finality: Finality::new(FinalityStatus {
+                last_committed_block: 0,
+                last_committed_batch: 0,
+                last_executed_block: 0,
+                last_executed_batch: 0,
+                last_finalized_executed_block: 0,
+                last_finalized_executed_batch: 0,
+            }),
+        }
+    }
+}
 impl ReadStateHistory for Storage {
     fn state_view_at(&self, h: u64) -> StateResult<impl ViewState> {
         self.states
@@ -82,6 +108,28 @@ impl SubscribeToBlocks for Storage {
         self.notifications.subscribe()
     }
 }
+// The WAL is durable before the repository and state snapshot are installed.
+// RPC readers must only observe the fully applied prefix, including on restart.
+impl ReadReplay for Storage {
+    fn latest_record(&self) -> u64 {
+        *self.block_range_available().end()
+    }
+    fn get_context(&self, height: u64) -> Option<BlockContext> {
+        self.replay
+            .get_context(height)
+            .filter(|_| height <= self.latest_record())
+    }
+    fn canonical_hash(&self, height: u64) -> Option<B256> {
+        self.replay
+            .canonical_hash(height)
+            .filter(|_| height <= self.latest_record())
+    }
+    fn get_replay_record_by_key(&self, height: u64, key: Option<Vec<u8>>) -> Option<ReplayRecord> {
+        self.replay
+            .get_replay_record_by_key(height, key)
+            .filter(|_| height <= self.latest_record())
+    }
+}
 impl ReadRpcStorage for Storage {
     fn repository(&self) -> &dyn ReadRepository {
         &self.repo
@@ -90,7 +138,7 @@ impl ReadRpcStorage for Storage {
         self
     }
     fn replay_storage(&self) -> &dyn ReadReplay {
-        &self.replay
+        self
     }
     fn finality(&self) -> &dyn ReadFinality {
         &self.finality
@@ -102,16 +150,16 @@ impl ReadRpcStorage for Storage {
         self.tree.as_ref()
     }
 }
-fn context() -> BlockContext {
+fn context(general_frames: bool, reference_fees: bool) -> BlockContext {
     BlockContext {
         chain_id: 31337,
         gas_limit: 100_000_000,
         pubdata_limit: 2_000_000,
         execution_version: zksync_os_types::ExecutionVersion::V8 as u32,
-        coinbase: Address::repeat_byte(0x96),
-        eip1559_basefee: U256::from(100_000),
-        pubdata_price: U256::from(10),
-        native_price: U256::ONE,
+        coinbase: Address::repeat_byte(if general_frames { 0xab } else { 0x96 }),
+        eip1559_basefee: U256::from(if general_frames { 1 } else { 100_000 }),
+        pubdata_price: U256::from(if reference_fees { 0 } else { 10 }),
+        native_price: U256::from(u8::from(!reference_fees)),
         blob_fee: U256::ONE,
         ..Default::default()
     }
@@ -149,6 +197,72 @@ fn genesis(sender: Address, contract: Address) -> State {
     );
     state
 }
+/// Compiled by account PR 423 and executed against the pinned Bogota implementation.
+fn canonical_genesis(path: &Path, reference_fees: bool) -> Result<State> {
+    use alloy::primitives::{Bytes, b256, keccak256, ruint::aliases::B160};
+    use zk_ee_0_5_6::common_structs::derive_flat_storage_key;
+    use zk_os_api_0_5_6::frame_profile::{CANONICAL_MARKER, marker_key};
+
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        #[serde(rename = "chainId")]
+        chain_id: u64,
+        alloc: BTreeMap<Address, Account>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Account {
+        balance: U256,
+        #[serde(with = "alloy::serde::quantity")]
+        nonce: u64,
+        code: Bytes,
+        storage: BTreeMap<B256, U256>,
+    }
+    let bytes = std::fs::read(path)?;
+    let digest = keccak256(&bytes);
+    ensure!(
+        digest == b256!("3a9c954d0d9bf3939b7ad54fafcd26e62cdb957438c87741b52623dfe006ca09")
+            || (!reference_fees
+                && digest
+                    == b256!("9664d5a3a95c86ef95b408d79681843ddedfe8414c9a4ac73e7cb7a17106a1b5")),
+        "unrecognized compiled frame fixture"
+    );
+    let fixture: Fixture = serde_json::from_slice(&bytes)?;
+    ensure!(fixture.chain_id == 31337, "unexpected chain id");
+    let mut state = State::default();
+    for (address, account) in fixture.alloc {
+        let mut props = AccountProperties {
+            balance: account.balance,
+            nonce: account.nonce,
+            ..Default::default()
+        };
+        if !account.code.is_empty() {
+            let padded = zk_os_api_0_5_6::helpers::set_properties_code(&mut props, &account.code);
+            state
+                .preimages
+                .insert(B256::from(props.bytecode_hash.as_u8_array()), padded);
+        }
+        let hash = B256::from(props.compute_hash().as_u8_array());
+        state.values.insert(
+            B256::from(account_properties_key(&address.into_array()).as_u8_array()),
+            hash,
+        );
+        state.preimages.insert(hash, props.encoding().to_vec());
+        for (slot, value) in account.storage {
+            let flat =
+                derive_flat_storage_key(&B160::from_be_bytes(address.into_array()), &slot.0.into());
+            state.values.insert(
+                B256::from(flat.as_u8_array()),
+                B256::from(value.to_be_bytes::<32>()),
+            );
+        }
+    }
+    state.values.insert(
+        B256::from(marker_key().as_u8_array()),
+        B256::from(CANONICAL_MARKER),
+    );
+    Ok(state)
+}
+
 async fn apply(
     storage: &Storage,
     prev: &State,
@@ -222,8 +336,10 @@ async fn apply(
     }
     let header = block.header.clone();
     let diffs = block.account_diffs.clone();
+    let mut states = storage.states.write().unwrap();
     let (block, transactions) = storage.repo.populate_in_memory(block, record.transactions);
-    storage.states.write().unwrap().push(next.clone());
+    states.push(next.clone());
+    drop(states);
     let _ = storage.notifications.send(BlockNotification {
         block,
         transactions,
@@ -260,18 +376,30 @@ async fn main() -> Result<()> {
     );
     let root = Path::new(&dir);
     std::fs::create_dir_all(root)?;
-    let raw = alloy::hex::decode(include_str!("private_fixtures/birth.hex").trim())?;
-    let (claim, _) = inspect_local_call(&raw, 31337).map_err(|_| anyhow::anyhow!("bad fixture"))?;
-    let sender = args
-        .next()
-        .map(|s| s.parse())
-        .transpose()?
-        .unwrap_or_else(|| Address::from(claim.sender));
-    ensure!(
-        sender != Address::ZERO && sender != Address::from(claim.recipient),
-        "invalid fixture funding address"
-    );
-    let state = genesis(sender, Address::from(claim.recipient));
+    let arg = args.next();
+    let reference_fees = arg.as_deref() == Some("--frame-fixture");
+    let general_frames = reference_fees || arg.as_deref() == Some("--frame-fixture-priced");
+    let initial_context = context(general_frames, reference_fees);
+    let state = if general_frames {
+        let path = args
+            .next()
+            .context("specify the compiled node fixture JSON")?;
+        canonical_genesis(Path::new(&path), reference_fees)?
+    } else {
+        let raw = alloy::hex::decode(include_str!("private_fixtures/birth.hex").trim())?;
+        let (claim, _) =
+            inspect_local_call(&raw, 31337).map_err(|_| anyhow::anyhow!("bad fixture"))?;
+        let sender = arg
+            .map(|s| s.parse())
+            .transpose()?
+            .unwrap_or_else(|| Address::from(claim.sender));
+        ensure!(
+            sender != Address::ZERO && sender != Address::from(claim.recipient),
+            "invalid fixture funding address"
+        );
+        genesis(sender, Address::from(claim.recipient))
+    };
+    ensure!(args.next().is_none(), "unexpected fixture arguments");
     let entries: Vec<_> = state
         .values
         .iter()
@@ -292,9 +420,9 @@ async fn main() -> Result<()> {
     );
     let mut header = zksync_os_genesis::genesis_header().into_inner();
     header.state_root = expected;
-    header.gas_limit = context().gas_limit;
-    header.timestamp = context().timestamp;
-    header.base_fee_per_gas = Some(context().eip1559_basefee.to());
+    header.gas_limit = initial_context.gas_limit;
+    header.timestamp = initial_context.timestamp;
+    header.base_fee_per_gas = Some(initial_context.eip1559_basefee.to());
     let header = Sealed::new(header);
     let hash = header.hash();
     let repo = RepositoryInMemory::new(Sealed::new_unchecked(
@@ -305,9 +433,16 @@ async fn main() -> Result<()> {
         hash,
     ));
     let replay = BlockReplayStorage::new_without_genesis(&root.join("wal"), 31337);
-    if replay.get_context(0).is_none() {
+    if let Some(saved) = replay.get_context(0) {
+        ensure!(
+            saved.native_price == initial_context.native_price
+                && saved.pubdata_price == initial_context.pubdata_price
+                && saved.coinbase == initial_context.coinbase,
+            "fixture fee context differs from stored genesis"
+        );
+    } else {
         let r = ReplayRecord {
-            block_context: context(),
+            block_context: initial_context,
             transactions: vec![],
             previous_block_timestamp: 0,
             node_version: "0.1.0".parse()?,
@@ -322,22 +457,7 @@ async fn main() -> Result<()> {
         replay.canonical_hash(0) == Some(hash),
         "datadir genesis header mismatch"
     );
-    let storage = Storage {
-        states: Arc::new(RwLock::new(vec![state.clone()])),
-        notifications: broadcast::channel(8).0,
-        repo: repo.clone(),
-        replay: replay.clone(),
-        tree: Arc::new(tree),
-        batch: ExecutedBatchStorage::new(&root.join("batch")),
-        finality: Finality::new(FinalityStatus {
-            last_committed_block: 0,
-            last_committed_batch: 0,
-            last_executed_block: 0,
-            last_executed_batch: 0,
-            last_finalized_executed_block: 0,
-            last_finalized_executed_batch: 0,
-        }),
-    };
+    let storage = Storage::new(root, state.clone(), repo.clone(), replay.clone(), tree);
     ensure!(
         replay.latest_record() <= max_blocks,
         "fixture history limit exceeded"
@@ -378,6 +498,14 @@ async fn main() -> Result<()> {
         zksync_os_rpc::ordinary_private_fixture_rpc(config, storage.clone(), pool.clone())?;
     let http = ServerBuilder::default().build(listen).await?;
     println!("PRIVATE_FIXTURE {} {expected}", http.local_addr()?);
+    if general_frames {
+        println!(
+            "PALI_FRAME_PROFILE {}",
+            serde_json::json!({
+                "schema": "private-native-frame-v1", "chainId": "0x7a69", "genesisBlockHash": hash
+            })
+        );
+    }
     let _server = http.start(module);
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(seal_ms)).await;
@@ -385,17 +513,11 @@ async fn main() -> Result<()> {
         let Some(Some(tx)) = futures::FutureExt::now_or_never(stream.next()) else {
             continue;
         };
-        let height = replay.latest_record() + 1;
-        if height > max_blocks {
+        let ctx = zksync_os_rpc::ordinary_fixture_context(storage.replay_storage())?;
+        if ctx.block_number > max_blocks {
             zksync_os_mempool::TransactionPool::remove_transactions(&pool, vec![*tx.hash()]);
             continue;
         }
-        let mut ctx = context();
-        ctx.block_number = height;
-        ctx.timestamp = height;
-        ctx.block_hashes = replay.get_context(height - 1).unwrap().block_hashes;
-        ctx.block_hashes.0.rotate_left(1);
-        ctx.block_hashes.0[255] = U256::from_be_bytes(replay.canonical_hash(height - 1).unwrap().0);
         let hash = *tx.hash();
         let Some((new_state, header, diffs)) = apply(&storage, &state, vec![tx], ctx, None).await?
         else {
@@ -405,4 +527,64 @@ async fn main() -> Result<()> {
         state = new_state;
         zksync_os_mempool::update_local_l2_head(&pool, header, &diffs, vec![hash]);
     }
+}
+
+#[tokio::test]
+async fn rpc_reads_only_applied_blocks_while_the_wal_is_ahead() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let state = State::default();
+    let tree = MerkleTree::<RocksDBWrapper>::new(RocksDBWrapper::new(&root.join("tree"))?)?;
+    let header = zksync_os_genesis::genesis_header();
+    let repo = RepositoryInMemory::new(Sealed::new_unchecked(
+        Block {
+            header: header.clone().into_inner(),
+            body: BlockBody::default(),
+        },
+        header.hash(),
+    ));
+    let replay = BlockReplayStorage::new_without_genesis(&root.join("wal"), 31337);
+    for height in 0..=1 {
+        let record = ReplayRecord {
+            block_context: BlockContext {
+                block_number: height,
+                timestamp: 70 + height,
+                ..context(true, false)
+            },
+            transactions: vec![],
+            previous_block_timestamp: 69 + height,
+            node_version: "0.1.0".parse()?,
+            protocol_version: ProtocolSemanticVersion::new(0, 33, 2),
+            block_output_hash: B256::ZERO,
+            force_preimages: vec![],
+            starting_cursors: BlockStartCursors::default(),
+        };
+        let hash = if height == 0 {
+            header.hash()
+        } else {
+            !header.hash()
+        };
+        replay
+            .write(Sealed::new_unchecked(record, hash), false)
+            .await?;
+    }
+    let storage = Storage::new(root, state.clone(), repo, replay.clone(), tree);
+    let rpc = storage.replay_storage();
+    assert_eq!(replay.latest_record(), 1);
+    assert_eq!(rpc.latest_record(), 0);
+    assert!(rpc.get_context(1).is_none());
+    assert!(rpc.get_replay_record(1).is_none());
+    assert!(rpc.canonical_hash(1).is_none());
+    let next = zksync_os_rpc::ordinary_fixture_context(rpc)?;
+    assert_eq!(next.timestamp, 71);
+    assert_eq!(next.block_number, 1);
+    assert_eq!(
+        next.block_hashes.0[255],
+        U256::from_be_bytes(header.hash().0)
+    );
+    storage.states.write().unwrap().push(state);
+    assert_eq!(rpc.latest_record(), 1);
+    assert_eq!(rpc.canonical_hash(1), Some(!header.hash()));
+    assert!(rpc.get_context(1).is_some());
+    Ok(())
 }

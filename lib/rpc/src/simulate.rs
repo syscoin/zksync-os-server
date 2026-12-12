@@ -682,6 +682,7 @@ impl SimulatedTx {
                 .inner
                 .inner()
                 .effective_gas_price(Some(block_context.eip1559_basefee.saturating_to())),
+            frame_fee_bytes: None,
             number_of_logs_before_this_tx: self.number_of_logs_before_this_tx,
             gas_used: self.gas_used(),
             contract_address: match &self.result {

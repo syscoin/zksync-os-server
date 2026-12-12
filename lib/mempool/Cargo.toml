@@ -12,6 +12,7 @@ categories.workspace = true
 [dependencies]
 zksync_os_types = { workspace = true, features = ["reth"] }
 zksync_os_storage_api.workspace = true
+zksync_os_multivm.workspace = true
 zksync_os_reth_compat.workspace = true
 zksync_os_base_token_adjuster.workspace = true
 zksync_os_contract_interface.workspace = true
