@@ -191,8 +191,7 @@ impl CorePublication for Core {
     }
 
     async fn submit(&self, id: B256, data: &[u8]) -> anyhow::Result<Option<B256>> {
-        self.submit_journaled(id, data).await?;
-        Ok(Some(id))
+        self.submit_journaled(id, data).await
     }
 }
 
@@ -265,7 +264,7 @@ impl Core {
         }
     }
 
-    async fn submit_journaled(&self, id: B256, data: &[u8]) -> anyhow::Result<()> {
+    async fn submit_journaled(&self, id: B256, data: &[u8]) -> anyhow::Result<Option<B256>> {
         let lease = std::fs::File::options()
             .read(true)
             .write(true)
@@ -289,33 +288,33 @@ impl Core {
         let pending_path = self
             .journal
             .join(format!("{}-pending.json", hex::encode(self.genesis)));
-        match std::fs::read(&pending_path) {
-            Ok(bytes) => {
-                let pending: PendingPublication = serde_json::from_slice(&bytes)?;
-                self.finish_pending(&pending).await?;
-                std::fs::remove_file(&pending_path)?;
-                std::fs::File::open(&self.journal)?.sync_all()?;
-                if pending.id == id {
-                    return Ok(());
+        loop {
+            let pending = match std::fs::read(&pending_path) {
+                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    let pending = PendingPublication {
+                        genesis: self.genesis,
+                        wallet: self.rpc.wallet_name().to_owned(),
+                        id,
+                        data: hex::encode(data),
+                    };
+                    persist(&pending_path, &serde_json::to_vec(&pending)?, false)?;
+                    pending
                 }
+                Err(error) => return Err(error.into()),
+            };
+            if !self.finish_pending(&pending).await? {
+                return Ok(None);
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            std::fs::remove_file(&pending_path)?;
+            std::fs::File::open(&self.journal)?.sync_all()?;
+            if pending.id == id {
+                return Ok(Some(id));
+            }
         }
-        let pending = PendingPublication {
-            genesis: self.genesis,
-            wallet: self.rpc.wallet_name().to_owned(),
-            id,
-            data: hex::encode(data),
-        };
-        persist(&pending_path, &serde_json::to_vec(&pending)?, false)?;
-        self.finish_pending(&pending).await?;
-        std::fs::remove_file(&pending_path)?;
-        std::fs::File::open(&self.journal)?.sync_all()?;
-        Ok(())
     }
 
-    async fn finish_pending(&self, pending: &PendingPublication) -> anyhow::Result<()> {
+    async fn finish_pending(&self, pending: &PendingPublication) -> anyhow::Result<bool> {
         let data = hex::decode(&pending.data)?;
         let id = B256::from_slice(&Blake2s256::digest(&data));
         anyhow::ensure!(
@@ -325,15 +324,23 @@ impl Core {
             "pending PoDA publication identity mismatch"
         );
         let action = self.state(id).await?;
-        if matches!(
-            action,
-            PublicationAction::WaitForPublisher(_)
-                | PublicationAction::Wait
-                | PublicationAction::Complete
-        ) {
-            return Ok(());
-        }
         let path = self.signed_path(id);
+        match action {
+            PublicationAction::Complete | PublicationAction::WaitForPublisher(_) => {
+                return Ok(true);
+            }
+            PublicationAction::Wait => {
+                // A foreign transaction for these bytes can disappear before ChainLock.
+                // Keep the fence unless our own transaction reserves the saved inputs.
+                return match std::fs::read(&path) {
+                    Ok(bytes) if bytes.is_empty() => Ok(false),
+                    Ok(bytes) => self.in_mempool(self.read_signed(id, &bytes)?.txid).await,
+                    Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+                    Err(error) => Err(error.into()),
+                };
+            }
+            PublicationAction::FundOrRecover | PublicationAction::RelaySaved => {}
+        }
         let signed = loop {
             let legacy = match std::fs::read(&path) {
                 Ok(bytes) if bytes.is_empty() => true,
@@ -385,7 +392,7 @@ impl Core {
                         && action == PublicationAction::RelaySaved
                         && self.in_mempool(signed.txid).await?
                     {
-                        return Ok(());
+                        return Ok(true);
                     }
                     break signed;
                 }
@@ -428,8 +435,10 @@ impl Core {
                     Ok(receipt) => match receipt_state(&receipt, id)
                         .with_context(|| format!("after PoDA relay failed: {error}"))?
                     {
-                        BlobFinalityState::Confirmed { .. } | BlobFinalityState::Finalized => {
-                            return Ok(());
+                        BlobFinalityState::Finalized => return Ok(true),
+                        BlobFinalityState::Confirmed { .. } => {
+                            return Ok(receipt["txid"].as_str().and_then(|tx| core_hash(tx).ok())
+                                == Some(signed.txid));
                         }
                         _ => return Err(error),
                     },
@@ -445,7 +454,7 @@ impl Core {
             core_hash(result.as_str().context("missing relayed txid")?)? == signed.txid,
             "Core relayed a different transaction"
         );
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1051,6 +1060,40 @@ mod tests {
         persist(&signed_path, &serde_json::to_vec(&signed).unwrap(), false).unwrap();
         persist(&pending_path, &serde_json::to_vec(&pending).unwrap(), false).unwrap();
 
+        let competing = vec![
+            RpcStep("getblockhash", json!([0]), Ok(json!(hex::encode(genesis)))),
+            blob_step(id, other_tx, None, false),
+            pool_step(other_tx, true),
+            pool_step(signed_tx, false),
+            blob_step(id, other_tx, Some(12), false),
+            pool_step(signed_tx, false),
+            blob_step(id, other_tx, None, false),
+            pool_step(other_tx, false),
+            pool_step(signed_tx, false),
+            RpcStep(
+                "syscoinrelaynevmblob",
+                json!(["abcd", hex::encode(signed_tx), hex::encode(chunk)]),
+                Err((-25, "relay raced mining".into())),
+            ),
+            blob_step(id, other_tx, Some(13), false),
+            blob_step(id, other_tx, Some(13), true),
+        ];
+        let (config, remaining, server) = scripted_core(competing, dir.path(), genesis).await;
+        let core = Core::connect(&config).await.unwrap();
+        let next = B256::from_slice(&Blake2s256::digest([2]));
+        for _ in 0..3 {
+            assert_eq!(core.submit(next, &[2]).await.unwrap(), None);
+            assert_eq!(
+                std::fs::read(&pending_path).unwrap(),
+                serde_json::to_vec(&pending).unwrap()
+            );
+        }
+        assert_eq!(core.submit(id, chunk).await.unwrap(), Some(id));
+        assert!(!pending_path.exists());
+        assert!(remaining.lock().unwrap().is_empty());
+        server.abort();
+
+        persist(&pending_path, &serde_json::to_vec(&pending).unwrap(), false).unwrap();
         let steps = vec![
             RpcStep("getblockhash", json!([0]), Ok(json!(hex::encode(genesis)))),
             blob_step(id, other_tx, None, false),
