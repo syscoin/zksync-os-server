@@ -7,6 +7,9 @@ on:
     paths:
       - '.github/workflows/direct-nevm-recovery.yml'
       - 'node/bin/src/batcher/direct_poda.rs'
+      - 'node/bin/src/batcher/direct_range.rs'
+      - 'node/bin/src/batcher/mod.rs'
+      - 'node/bin/src/prover_api/direct_receipts.rs'
       - 'node/bin/src/local_finality*.rs'
       - 'node/bin/src/local_finality/**'
       - 'node/bin/src/lib.rs'
@@ -64,6 +67,8 @@ jobs:
           check zksync_os_batch_verification v33_ --ignored
           check zksync_os_server local_finality
           check zksync_os_server batcher::direct_poda::tests
+          check zksync_os_server batcher::direct_range::tests
+          check zksync_os_server prover_api::direct_receipts::tests
           check zksync_os_server direct_finality_tests
           check zksync_os_server replay_profile_tests
       - name: Exercise five historical scalar implementations

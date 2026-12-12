@@ -214,7 +214,7 @@ struct SignedPublication {
     hex: String,
 }
 
-fn persist(path: &Path, bytes: &[u8], replace: bool) -> anyhow::Result<()> {
+pub(super) fn persist(path: &Path, bytes: &[u8], replace: bool) -> anyhow::Result<()> {
     let journal = path.parent().context("publication journal path")?;
     let mut staged = tempfile::NamedTempFile::new_in(journal)?;
     staged.write_all(bytes)?;
