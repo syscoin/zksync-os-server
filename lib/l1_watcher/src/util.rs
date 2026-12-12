@@ -1,18 +1,22 @@
 use crate::watcher::L1WatcherError;
 use alloy::consensus::Transaction;
+use alloy::eips::BlockId;
 use alloy::primitives::{B256, BlockNumber, Log, TxHash, U256};
 use alloy::providers::Provider;
 use alloy::rpc::types::Filter;
 use alloy::sol_types::SolEvent;
+use anyhow::Context;
 use backon::{ConstantBuilder, Retryable};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use zksync_os_batch_types::{CommittedBatchInfo, DiscoveredCommittedBatch};
 use zksync_os_contract_interface::IExecutor::ReportCommittedBatchRangeZKsyncOS;
 use zksync_os_contract_interface::calldata::CommitCalldata;
-use zksync_os_contract_interface::models::CommitBatchInfo;
+use zksync_os_contract_interface::models::{CommitBatchInfo, DACommitmentScheme};
 use zksync_os_contract_interface::{Bridgehub, IExecutor, MessageRoot, ZkChain};
 use zksync_os_provider::NodeProvider;
+use zksync_os_types::ProtocolSemanticVersion;
 
 /// Retry policy for data that can transiently lag right after a commit is observed on a
 /// load-balanced RPC.
@@ -211,6 +215,242 @@ pub async fn fetch_stored_batch_data(
     )))
 }
 
+/// Resolves the executed range from the last canonical commit before execution. A
+/// revert can replace a range even when the contract's stored batch hash is unchanged.
+pub async fn reported_executed_batch(
+    chain: &ZkChain<NodeProvider>,
+    batch: u64,
+    execution_height: u64,
+    anchor: BlockId,
+    max_blocks_to_process: u64,
+) -> anyhow::Result<Option<DiscoveredCommittedBatch>> {
+    let strict = chain.provider().requires_finalized_tag();
+    let version = ProtocolSemanticVersion::try_from(
+        chain
+            .get_raw_protocol_version(execution_height.into())
+            .await?,
+    )?;
+    if version < ProtocolSemanticVersion::new(0, 30, 0)
+        || (!strict && version < ProtocolSemanticVersion::new(0, 33, 0))
+    {
+        return Ok(None);
+    }
+    let chain = ZkChain::new(
+        *chain.address(),
+        chain.provider().clone().without_logs_cache(),
+    );
+    let filter = Filter::new()
+        .address(*chain.address())
+        .event_signature(ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH)
+        .topic1(U256::from(batch));
+    let mut end = execution_height;
+    let log = loop {
+        let start = end.saturating_sub(max_blocks_to_process.saturating_sub(1));
+        if let Some(log) = chain
+            .provider()
+            .get_logs(&filter.clone().from_block(start).to_block(end))
+            .await?
+            .pop()
+        {
+            break log;
+        }
+        anyhow::ensure!(
+            start > 0,
+            "no canonical commit range for executed batch {batch}"
+        );
+        end = start - 1;
+    };
+    let report = ReportCommittedBatchRangeZKsyncOS::decode_log(&log.inner)?.data;
+    let height = log
+        .block_number
+        .ok_or_else(|| anyhow::anyhow!("commit log without height"))?;
+    let tx = log
+        .transaction_hash
+        .ok_or_else(|| anyhow::anyhow!("commit log without transaction hash"))?;
+    let committed = fetch_committed_batch_data(&chain, tx, height, batch).await?;
+    require_poda_finality(strict, committed.commit_info.l2_da_commitment_scheme)?;
+    if !strict {
+        // The batch used the network's previous DA scheme. Its existing finality policy applies.
+        return Ok(None);
+    }
+    validate_commit_report(&committed.commit_info, &report)?;
+    let stored = committed.into_stored();
+    anyhow::ensure!(
+        chain.stored_batch_hash(batch, anchor).await? == stored.hash(),
+        "canonical commit for executed batch {batch} disagrees with settlement"
+    );
+    Ok(Some(DiscoveredCommittedBatch {
+        batch_info: stored,
+        block_range: report.firstBlockNumber..=report.lastBlockNumber,
+    }))
+}
+
+pub(crate) fn validate_commit_report(
+    commit: &CommitBatchInfo,
+    report: &ReportCommittedBatchRangeZKsyncOS,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        commit.batch_number == report.batchNumber
+            && report.firstBlockNumber <= report.lastBlockNumber
+            && commit.first_block_number == Some(report.firstBlockNumber)
+            && commit.last_block_number == Some(report.lastBlockNumber),
+        "committed calldata and reported block range disagree for batch {}",
+        commit.batch_number
+    );
+    Ok(())
+}
+
+pub(crate) fn require_poda_finality(
+    strict: bool,
+    scheme: DACommitmentScheme,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        strict || scheme != DACommitmentScheme::SyscoinPoDA,
+        "Syscoin PoDA batch requires certified settlement finality; restart with the direct provider"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_execution_event(
+    batch: &DiscoveredCommittedBatch,
+    event: &IExecutor::BlockExecution,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        U256::from(batch.number()) == event.batchNumber
+            && batch.batch_info.state_commitment == event.batchHash
+            && batch.batch_info.commitment == event.commitment,
+        "execute event disagrees with committed batch {}",
+        batch.number()
+    );
+    Ok(())
+}
+
+pub async fn execution_counts_at(
+    chain: &ZkChain<NodeProvider>,
+    height: u64,
+    hash: B256,
+) -> anyhow::Result<(u64, u64)> {
+    let header = chain
+        .provider()
+        .get_block_by_number(height.into())
+        .await?
+        .context("missing execution block")?
+        .header;
+    anyhow::ensure!(
+        header.number == height && header.hash == hash,
+        "noncanonical execution anchor at height {height}"
+    );
+    let parent = BlockId::hash_canonical(header.parent_hash);
+    let before = if height == 0 || !chain.code_exists_at_block(parent).await? {
+        0
+    } else {
+        chain.get_total_batches_executed(parent).await?
+    };
+    let after = chain
+        .get_total_batches_executed(BlockId::hash_canonical(hash))
+        .await?;
+    Ok((before, after))
+}
+
+/// Check a complete execution-log window before changing the frontier or cursor. The
+/// settlement provider must serve one coherent history; these checks detect observable
+/// inconsistencies, including an empty log response despite a certified counter change.
+pub async fn check_certified_execution_scan(
+    chain: &ZkChain<NodeProvider>,
+    from: u64,
+    to: u64,
+    certified: (u64, B256),
+    logs: &[alloy::rpc::types::Log],
+) -> anyhow::Result<()> {
+    let (tip, tip_hash) = certified;
+    anyhow::ensure!(
+        from <= to && to <= tip,
+        "execution scan outside certified history"
+    );
+    let mut expected = BTreeMap::from([(tip, tip_hash)]);
+    let mut previous_position = None;
+    for log in logs {
+        let height = log.block_number.context("missing settlement log height")?;
+        let hash = log.block_hash.context("missing settlement log hash")?;
+        let position = (height, log.log_index.context("missing mined log index")?);
+        anyhow::ensure!(
+            previous_position.is_none_or(|prior| prior < position),
+            "out-of-order or duplicate settlement log position"
+        );
+        previous_position = Some(position);
+        anyhow::ensure!(
+            !log.removed && (from..=to).contains(&height) && log.address() == *chain.address(),
+            "invalid settlement log in certified scan"
+        );
+        if let Some(previous) = expected.insert(height, hash) {
+            anyhow::ensure!(
+                previous == hash,
+                "conflicting block hashes at settlement height {height}"
+            );
+        }
+    }
+    let canonical_hash = async |height: u64| -> anyhow::Result<B256> {
+        Ok(chain
+            .provider()
+            .get_block_by_number(height.into())
+            .await?
+            .context("missing settlement block")?
+            .header
+            .hash)
+    };
+    for (&height, &hash) in &expected {
+        anyhow::ensure!(
+            canonical_hash(height).await? == hash,
+            "settlement RPC disagrees with certified scan at height {height}"
+        );
+    }
+    let executed = async |height: u64| -> anyhow::Result<u64> {
+        let hash = match expected.get(&height) {
+            Some(hash) => *hash,
+            None => canonical_hash(height).await?,
+        };
+        let anchor = BlockId::hash_canonical(hash);
+        if !chain.code_exists_at_block(anchor).await? {
+            return Ok(0);
+        }
+        Ok(chain.get_total_batches_executed(anchor).await?)
+    };
+    let mut count = if from == 0 {
+        0
+    } else {
+        executed(from - 1).await?
+    };
+    let mut executions_at_height = BTreeMap::new();
+    for log in logs
+        .iter()
+        .filter(|log| log.topic0() == Some(&IExecutor::BlockExecution::SIGNATURE_HASH))
+    {
+        count = count.checked_add(1).context("execution count overflow")?;
+        let event = IExecutor::BlockExecution::decode_log(&log.inner)?.data;
+        anyhow::ensure!(
+            event.batchNumber == U256::from(count),
+            "missing or reordered execution event for batch {count}"
+        );
+        let height = log.block_number.expect("already checked");
+        executions_at_height
+            .entry(height)
+            .or_insert((count, count))
+            .1 = count;
+    }
+    anyhow::ensure!(
+        count == executed(to).await?,
+        "execution logs disagree with the certified batch count at block {to}"
+    );
+    for (height, (first, last)) in executions_at_height {
+        let (before, after) = execution_counts_at(chain, height, expected[&height]).await?;
+        anyhow::ensure!(
+            before == first - 1 && after == last,
+            "execution events do not match their reported block {height}"
+        );
+    }
+    Ok(())
+}
+
 /// Finds the `ReportCommittedBatchRangeZKsyncOS` commit event for `batch_number` in
 /// `l1_block_number`, returning the decoded event together with the hash of the transaction that
 /// emitted it, or `None` if no matching event is present in that block.
@@ -281,9 +521,8 @@ pub async fn fetch_committed_batch_data(
                 .await
                 .map_err(|e| L1WatcherError::Other(e.into()))?
                 .into_iter()
-                // Take the *last* event in the block — same-block re-commit handling, see
-                // `find_commit_log`.
-                .next_back()
+                // Each same-block re-commit can have its own BlockCommit event.
+                .rfind(|log| !zk_chain.provider().requires_finalized_tag() || log.transaction_hash == Some(tx_hash))
                 .ok_or_else(|| {
                     L1WatcherError::Other(anyhow::anyhow!(
                         "`BlockCommit` event for batch {batch_number} not found in L1 block {l1_block_number}"
