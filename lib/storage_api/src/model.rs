@@ -6,8 +6,8 @@ use zksync_os_batch_types::BlockMerkleTreeData;
 use zksync_os_interface::traits::AnyBlockContext;
 use zksync_os_pipeline::HasBlockRangeEnd;
 use zksync_os_types::{
-    BlockOutput, BlockStartCursors, ProtocolSemanticVersion, ReplayTransaction, ZkEnvelope,
-    ZkReceiptEnvelope, ZkTransaction,
+    BlockOutput, BlockStartCursors, FrameFeeAsset, ObservedFrameFee, ProtocolSemanticVersion,
+    ReplayTransaction, ZkEnvelope, ZkReceiptEnvelope, ZkTransaction,
 };
 
 #[derive(Debug, Clone, RlpEncodable, RlpDecodable)]
@@ -23,6 +23,8 @@ pub struct TxMeta {
     pub contract_address: Option<Address>,
     /// Final frame charge, which can leave a remainder when divided by gas used.
     pub frame_fee_bytes: Option<Bytes>,
+    /// Observed asset for new canonical Frames. Old records remain unknown.
+    pub frame_fee_asset_bytes: Option<Bytes>,
 }
 
 impl TxMeta {
@@ -32,17 +34,39 @@ impl TxMeta {
             .and_then(|v| U256::try_from_be_slice(v))
     }
 
+    pub fn frame_fee_asset(&self) -> Option<FrameFeeAsset> {
+        self.frame_fee_paid()?;
+        self.frame_fee_asset_bytes
+            .as_ref()
+            .and_then(|bytes| FrameFeeAsset::from_metadata_bytes(bytes))
+    }
+
+    /// Intended for validated, paired metadata from BlockOutput.
+    pub fn set_observed_frame_fee(&mut self, fee: ObservedFrameFee) -> alloy::rlp::Result<()> {
+        let paid = fee
+            .paid()
+            .ok_or(alloy::rlp::Error::Custom("invalid observed frame fee"))?;
+        self.set_frame_fee_paid(paid);
+        self.frame_fee_asset_bytes = Some(fee.asset.metadata_bytes());
+        Ok(())
+    }
+
+    fn set_frame_fee_paid(&mut self, paid: U256) {
+        // Fixed width distinguishes an explicit zero from absent trailing metadata.
+        self.frame_fee_bytes = Some(Bytes::copy_from_slice(&paid.to_be_bytes::<32>()));
+        if let Some(average) = paid.checked_div(U256::from(self.gas_used)) {
+            self.effective_gas_price = average.saturating_to();
+        }
+    }
+
     pub fn set_frame_fee(&mut self, tx: &ZkTransaction, base_fee: Option<u64>) {
         let ZkEnvelope::L2(zksync_os_types::L2Envelope::Frame(frame)) = tx.inner.inner() else {
             return;
         };
         if let Some(paid) = base_fee.and_then(|base| frame.charged_fee(base, self.gas_used)) {
-            // Optional RLP fields encode absence as an empty string. A fixed-width value
-            // preserves an explicit zero fee and still decodes earlier compact positive fees.
-            self.frame_fee_bytes = Some(Bytes::copy_from_slice(&paid.to_be_bytes::<32>()));
-            if let Some(average) = paid.checked_div(U256::from(self.gas_used)) {
-                self.effective_gas_price = average.saturating_to();
-            }
+            // Historical fallback: amount only. There is no persisted observation.
+            self.frame_fee_asset_bytes = None;
+            self.set_frame_fee_paid(paid);
         }
     }
 }
@@ -314,6 +338,7 @@ mod fee_metadata_tests {
             gas_used: 3,
             contract_address: None,
             frame_fee_bytes: None,
+            frame_fee_asset_bytes: None,
         };
         #[derive(RlpEncodable)]
         struct Prior(B256, u64, u64, u64, u128, u64, u64);
@@ -341,6 +366,62 @@ mod fee_metadata_tests {
             let decoded = TxMeta::decode(&mut encoded.as_slice()).unwrap();
             assert_eq!(decoded.contract_address, None);
             assert_eq!(decoded.frame_fee_paid(), Some(fee));
+            assert_eq!(decoded.frame_fee_asset(), None);
         }
+    }
+
+    #[test]
+    fn observed_fee_and_asset_roundtrip_without_guessing_legacy_asset() {
+        let mut meta = TxMeta {
+            block_hash: B256::ZERO,
+            block_number: 4,
+            block_timestamp: 9,
+            tx_index_in_block: 1,
+            effective_gas_price: 200,
+            number_of_logs_before_this_tx: 0,
+            gas_used: 3,
+            contract_address: None,
+            frame_fee_bytes: None,
+            frame_fee_asset_bytes: None,
+        };
+        let tank = Address::new([0x58; 20]);
+        let fee = ObservedFrameFee {
+            tx_hash: B256::with_last_byte(2),
+            payer: Address::new([0x77; 20]),
+            asset: FrameFeeAsset::PrepaidZkSys { tank },
+            reserved: U256::from(19),
+            base: U256::from(10),
+            tip: U256::from(1),
+            refund: U256::from(8),
+        };
+        meta.set_observed_frame_fee(fee).unwrap();
+        let encoded = alloy::rlp::encode(&meta);
+        let decoded = TxMeta::decode(&mut encoded.as_slice()).unwrap();
+        assert_eq!(decoded.frame_fee_paid(), Some(U256::from(11)));
+        assert_eq!(decoded.effective_gas_price, 3);
+        assert_eq!(
+            decoded.frame_fee_asset(),
+            Some(FrameFeeAsset::PrepaidZkSys { tank })
+        );
+
+        meta.set_observed_frame_fee(ObservedFrameFee {
+            asset: FrameFeeAsset::NativeSys,
+            reserved: U256::ZERO,
+            base: U256::ZERO,
+            tip: U256::ZERO,
+            refund: U256::ZERO,
+            ..fee
+        })
+        .unwrap();
+        let encoded = alloy::rlp::encode(&meta);
+        let decoded = TxMeta::decode(&mut encoded.as_slice()).unwrap();
+        assert_eq!(decoded.frame_fee_asset(), Some(FrameFeeAsset::NativeSys));
+        assert_eq!(decoded.frame_fee_paid(), Some(U256::ZERO));
+        meta.frame_fee_bytes = None;
+        assert_eq!(meta.frame_fee_asset(), None);
+        meta.frame_fee_bytes = Some(Bytes::from_static(&[11]));
+        meta.frame_fee_asset_bytes = Some(Bytes::from_static(&[0xff]));
+        assert_eq!(meta.frame_fee_paid(), Some(U256::from(11)));
+        assert_eq!(meta.frame_fee_asset(), None);
     }
 }

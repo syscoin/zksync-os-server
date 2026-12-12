@@ -68,7 +68,12 @@ boa_gc.workspace = true
 tikv-jemalloc-ctl = { workspace = true, optional = true }
 
 [dev-dependencies]
+zk_os_forward_system_0_5_6.workspace = true
+httpmock.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [features]
 jemalloc = ["dep:tikv-jemalloc-ctl", "tikv-jemalloc-ctl/stats"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("v33-tank-estimate-fixture"))'] }

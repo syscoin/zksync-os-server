@@ -396,6 +396,13 @@ pub async fn execute_block_in_vm<V: ViewState>(
     })?;
     let unique_reads_count = output_with_reads.read_keys().len();
     let output = output_with_reads.inner_mut();
+    output
+        .validate_frame_fee_transactions(&executed_txs)
+        .map_err(|e| BlockDump {
+            ctx,
+            txs: all_processed_txs.clone(),
+            error: format!("frame fee metadata at seal: {e}"),
+        })?;
 
     // Since we've overridden the state, we need to insert any forced preimages into the output as well.
     // Note: the fact that we're doing it here, would also affect the block output hash,

@@ -27,6 +27,7 @@
   - [State Model](design/state.md)
   - [Merkle Tree Structure](design/tree.md)
   - [Genesis Process](design/genesis.md)
+  - [zkSYS V33 Frame bootstrap](design/v33_frame_bootstrap.md)
   - [Base token price updater](design/base_token_price_updater.md)
   - [Fees](design/fees.md)
   - [zks_getProof](design/zks_getProof.md)

@@ -464,6 +464,32 @@ mod frame_receipt_tests {
         let dir = tempfile::tempdir().unwrap();
         let key_a = B256::repeat_byte(0xa);
         let key_b = B256::repeat_byte(0xb);
+        let tank = alloy::primitives::Address::new([0x58; 20]);
+        let mut meta = TxMeta {
+            block_hash: B256::ZERO,
+            block_number: 1,
+            block_timestamp: 10,
+            tx_index_in_block: 0,
+            effective_gas_price: 0,
+            number_of_logs_before_this_tx: 0,
+            gas_used: 10,
+            contract_address: None,
+            frame_fee_bytes: None,
+            frame_fee_asset_bytes: None,
+        };
+        use alloy::primitives::U256;
+        use zksync_os_types::{FrameFeeAsset, ObservedFrameFee};
+        let asset = FrameFeeAsset::PrepaidZkSys { tank };
+        meta.set_observed_frame_fee(ObservedFrameFee {
+            tx_hash: key_a,
+            payer: frame.as_receipt().unwrap().frames.as_ref().unwrap().payer,
+            asset,
+            reserved: U256::from(140),
+            base: U256::from(100),
+            tip: U256::from(13),
+            refund: U256::from(27),
+        })
+        .unwrap();
         {
             let db = RocksDB::<RepositoryCF>::new(dir.path()).unwrap();
             let mut batch = db.new_write_batch();
@@ -477,6 +503,11 @@ mod frame_receipt_tests {
                 key_b.as_slice(),
                 &prior.encoded_2718(),
             );
+            batch.put_cf(
+                RepositoryCF::TxMeta,
+                key_a.as_slice(),
+                &alloy::rlp::encode(&meta),
+            );
             db.write(batch).unwrap();
         }
         let db = RocksDB::<RepositoryCF>::new(dir.path()).unwrap();
@@ -488,6 +519,9 @@ mod frame_receipt_tests {
         let restored = repo.get_transaction_receipt(key_a).unwrap().unwrap();
         assert_eq!(restored.encoded_2718(), raw);
         assert_eq!(restored.l2_to_l1_logs(), &[bridge_log]);
+        let meta = repo.get_transaction_meta(key_a).unwrap().unwrap();
+        assert_eq!(meta.frame_fee_paid(), Some(U256::from(113)));
+        assert_eq!(meta.frame_fee_asset(), Some(asset));
         assert_eq!(repo.get_transaction_receipt(key_b).unwrap().unwrap(), prior);
     }
 }
