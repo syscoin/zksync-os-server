@@ -27,6 +27,7 @@ pub mod batch_builder;
 mod batch_deadline_policy;
 mod direct_gkr;
 mod direct_poda;
+mod direct_range;
 mod seal_criteria;
 pub mod util;
 
@@ -222,6 +223,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
 
         let batch_number = prev_batch_info.batch_number + 1;
         let mut blocks = vec![];
+        let mut replay = None;
         let mut accumulator = BatchInfoAccumulator::new(
             self.batcher_config.tx_per_batch_limit,
             self.pubdata_limit_bytes,
@@ -250,6 +252,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                     state_reporter.enter_state(GenericComponentState::Active);
                     match should_seal {
                         Some(true) if !blocks.is_empty() => {
+                            anyhow::ensure!(replay.is_none(), "saved PoDA batch no longer fits seal limits");
                             // some of the limits was reached, start sealing the batch
                             break;
                         }
@@ -281,6 +284,24 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                                 block_number,
                                 "Adding block to a pending batch."
                             );
+
+                            if blocks.is_empty()
+                                && block.record.protocol_version.is_direct_poda_v33()
+                                && let Some(config) = &self.batcher_config.direct_poda_rehearsal
+                            {
+                                let path = direct_range::path(config, self.chain_id, self.chain_address, prev_batch_info.hash())?;
+                                replay = direct_range::Selection::load(&path)?;
+                            }
+                            // The sequencer may have persisted more blocks while waiting for Core.
+                            // Only the saved boundary can reproduce a timeout-sealed opening.
+                            if let Some(saved) = &mut replay {
+                                accumulator.add(&block.output, &block.record);
+                                blocks.push(block);
+                                if saved.replay(block_number)? {
+                                    break;
+                                }
+                                continue;
+                            }
 
                             // Always record the first block's timestamp as the stable deadline
                             // anchor. This must happen before the last_persisted_block check so
@@ -366,6 +387,16 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
         );
         let (chain_id, sl_chain_id, diamond) =
             (self.chain_id, self.sl_chain_id, self.chain_address);
+        let selection = if committed.is_none() {
+            Some(direct_range::path(
+                deployment,
+                chain_id,
+                diamond,
+                previous.hash(),
+            )?)
+        } else {
+            None
+        };
         let previous = previous.clone();
         let state = self.read_state.clone();
         let tree = self.merkle_tree.clone();
@@ -386,6 +417,18 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                     batch.clone().into_stored().hash() == expected,
                     "replayed direct batch differs from its settlement commitment"
                 );
+            }
+            if let Some(path) = selection {
+                direct_range::Selection::pin(
+                    &path,
+                    batch
+                        .first_block_number
+                        .context("missing first direct block")?,
+                    batch
+                        .last_block_number
+                        .context("missing last direct block")?,
+                    &batch.operator_da_input,
+                )?;
             }
             let view = state.state_view_at(
                 blocks
