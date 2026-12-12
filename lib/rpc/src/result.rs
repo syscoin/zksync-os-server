@@ -127,6 +127,7 @@ impl<Ok> ToRpcResult<Ok, EthCallError> for Result<Ok, EthCallError> {
                 revert.output.as_ref().map(|out| out.as_ref()),
             ),
             EthCallError::SimulateInvalidParams(_)
+            | EthCallError::StateOverride(_)
             | EthCallError::SimulateInvalidBlockOverride(_) => {
                 invalid_params_rpc_err(err.to_string())
             }

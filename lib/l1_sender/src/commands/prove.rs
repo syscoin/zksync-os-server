@@ -3,15 +3,53 @@ use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy::sol_types::SolCall;
 use std::collections::HashMap;
 use std::fmt::Display;
+use zksync_os_batch_types::PendingBatchInfo;
 use zksync_os_batch_types::batcher_model::{FriProof, SignedBatchEnvelope, SnarkProof};
 use zksync_os_batcher_metrics::BatchExecutionStage;
 use zksync_os_contract_interface::IExecutor;
 use zksync_os_contract_interface::IExecutor::{proofPayloadCall, proveBatchesSharedBridgeCall};
-use zksync_os_contract_interface::models::StoredBatchInfo;
+use zksync_os_contract_interface::models::{DACommitmentScheme, StoredBatchInfo};
 
 const OHBENDER_PROOF_TYPE: u32 = 2;
 const FAKE_PROOF_TYPE: u32 = 3;
 const FAKE_PROOF_MAGIC_VALUE: u32 = 13;
+
+/// Encodes the single-batch call for a settlement verifier that checks an existing GKR receipt.
+pub fn direct_gkr_prove_call(
+    chain_address: Address,
+    previous: &StoredBatchInfo,
+    batch: &PendingBatchInfo,
+    chain_config_hash: B256,
+    guest_statement: B256,
+) -> anyhow::Result<Bytes> {
+    anyhow::ensure!(chain_address != Address::ZERO, "missing settlement diamond");
+    anyhow::ensure!(
+        batch.protocol_version.is_direct_poda_v33()
+            && batch.l2_da_commitment_scheme == DACommitmentScheme::SyscoinPoDA,
+        "expected a direct v33 PoDA batch"
+    );
+    anyhow::ensure!(
+        previous.batch_number.checked_add(1) == Some(batch.batch_number),
+        "expected adjacent stored batches"
+    );
+    anyhow::ensure!(
+        batch.guest_public_input(previous.state_commitment, chain_config_hash) == guest_statement,
+        "GKR register digest differs from the batch statement"
+    );
+    let number = U256::from(batch.batch_number);
+    let proof_payload = proofPayloadCall {
+        old: previous.into(),
+        newInfo: vec![(&batch.clone().into_stored()).into()],
+        proof: Vec::new(),
+    };
+    let mut data = vec![1];
+    proof_payload.abi_encode_raw(&mut data);
+    Ok(
+        proveBatchesSharedBridgeCall::new((chain_address, number, number, data.into()))
+            .abi_encode()
+            .into(),
+    )
+}
 
 #[derive(Debug)]
 pub struct ProofCommand {

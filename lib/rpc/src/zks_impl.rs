@@ -1,9 +1,11 @@
 use crate::imt::{calculate_root, indexed_leaf_hash};
 use crate::interop_commitment_tree::{InteropCommitmentTreeError, InteropCommitmentTreeReader};
-use crate::log_proof_utils::{assemble_log_proof, build_message_root_proof_extension};
+use crate::log_proof_utils::{
+    MessageRootProofExtension, assemble_log_proof, build_message_root_proof_extension,
+};
 use crate::result::ToRpcResult;
 use crate::{EthCallHandler, ReadRpcStorage};
-use alloy::primitives::{Address, B256, BlockNumber, TxHash, U64, U256, keccak256};
+use alloy::primitives::{Address, B256, BlockNumber, TxHash, U64, U256};
 use alloy::providers::DynProvider;
 use alloy::rpc::types::Index;
 use anyhow::Context;
@@ -13,19 +15,90 @@ use jsonrpsee::core::RpcResult;
 use ruint::aliases::B160;
 use std::sync::Arc;
 use zk_ee::common_structs::derive_flat_storage_key;
+use zksync_os_batch_types::chain_batch_root::{
+    IMT_BEGIN_ROOT_LEAF_INDEX, IMT_END_ROOT_LEAF_INDEX, LOGS_ROOT_LEAF_INDEX,
+    chain_batch_root_leaf_siblings,
+};
 use zksync_os_contract_interface::IBridgehub;
 use zksync_os_genesis::{GenesisInput, GenesisInputSource};
 use zksync_os_merkle_tree_api::flat::StorageSlotProof;
 use zksync_os_mini_merkle_tree::MiniMerkleTree;
 use zksync_os_rpc_api::{
     types::{
-        AddressScopedKey, BatchStorageProof, BlockMetadata, ImtInclusionProof, ImtLeaf,
-        L1VerificationData, L2ToL1LogProof, LogProofTarget, StateCommitmentPreimage,
+        AddressScopedKey, BatchStorageProof, BlockMetadata, ImtEndTimeoutAnchor, ImtInclusionProof,
+        ImtInclusionResponse, ImtLeaf, ImtProof, L1VerificationData, L2ToL1LogProof,
+        LogProofTarget, StateCommitmentPreimage,
     },
     zks::ZksApiServer,
 };
-use zksync_os_storage_api::{PersistedBatch, RepositoryError, StateError, read_multichain_root};
-use zksync_os_types::{L2_TO_L1_TREE_SIZE, ProtocolSemanticVersion};
+use zksync_os_storage_api::{
+    PersistedBatch, RepositoryError, StateError, read_commitment_tree_root, read_multichain_root,
+};
+use zksync_os_types::{L2_TO_L1_LOG_SERIALIZE_SIZE, L2_TO_L1_TREE_SIZE, ProtocolSemanticVersion};
+
+const EIGHT_LEAF_BATCH_ROOT_VERSION: ProtocolSemanticVersion =
+    ProtocolSemanticVersion::new(0, 33, 0);
+
+#[derive(Clone, Copy)]
+enum ImtProofKind {
+    Inclusion,
+    BeginTimeout,
+    EndTimeout(ImtEndTimeoutAnchor),
+}
+
+fn checked_log_root_siblings(
+    batch_number: u64,
+    local_root: B256,
+    multichain_root: B256,
+    imt_roots: Option<(B256, B256)>,
+    committed_root: B256,
+) -> anyhow::Result<Vec<B256>> {
+    let siblings = match imt_roots {
+        Some((begin, end)) => chain_batch_root_leaf_siblings(
+            LOGS_ROOT_LEAF_INDEX,
+            local_root,
+            multichain_root,
+            begin,
+            end,
+        )
+        .to_vec(),
+        None => vec![multichain_root],
+    };
+    let reconstructed = calculate_root(&siblings, 0, local_root);
+    anyhow::ensure!(
+        reconstructed == committed_root,
+        "reconstructed L2->L1 logs root {reconstructed} does not match committed root {committed_root} for batch {batch_number}"
+    );
+    Ok(siblings)
+}
+
+fn checked_imt_proof(
+    leaf_index: u64,
+    leaf: crate::imt::ImtLeaf,
+    path: Vec<B256>,
+    root: B256,
+) -> Result<ImtInclusionProof, InteropCommitmentTreeError> {
+    let recomputed = calculate_root(&path, leaf_index, indexed_leaf_hash(&leaf));
+    if recomputed != root {
+        return Err(InteropCommitmentTreeError::ProofMismatch {
+            commit_value: leaf.value,
+            leaf_index,
+            recomputed_root: recomputed,
+            tree_root: root,
+        });
+    }
+
+    Ok(ImtInclusionProof {
+        chain_imt_root: root,
+        leaf: ImtLeaf {
+            value: leaf.value,
+            next_index: leaf.next_index,
+            next_value: leaf.next_value,
+        },
+        imt_leaf_index: leaf_index,
+        imt_proof: path,
+    })
+}
 
 pub struct ZksNamespace<RpcStorage> {
     bridgehub_address: Address,
@@ -80,37 +153,16 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
             return Ok(None);
         };
 
-        let mut batch_index = None;
-        let mut merkle_tree_leaves = vec![];
         let batch_number = batch.number();
-        for block in batch.block_range.clone() {
-            let Some(block) = self.storage.repository().get_block_by_number(block)? else {
-                return Err(ZksError::BlockNotAvailable(block));
-            };
-            for block_tx_hash in block.unseal().body.transactions {
-                let Some(receipt) = self
-                    .storage
-                    .repository()
-                    .get_transaction_receipt(block_tx_hash)?
-                else {
-                    return Err(ZksError::TxNotAvailable(block_tx_hash));
-                };
-                let l2_to_l1_logs = receipt.into_l2_to_l1_logs();
-                if block_tx_hash == tx_hash {
-                    if index.0 >= l2_to_l1_logs.len() {
-                        return Err(ZksError::IndexOutOfBounds(index.0, l2_to_l1_logs.len()));
-                    }
-                    batch_index.replace(merkle_tree_leaves.len() + index.0);
-                }
-                for l2_to_l1_log in l2_to_l1_logs {
-                    merkle_tree_leaves.push(l2_to_l1_log.encode());
-                }
-            }
-        }
-        let l1_log_index = batch_index
-            .expect("transaction not found in the batch that was supposed to contain it");
+        let (merkle_tree_leaves, batch_index) =
+            self.batch_l2_to_l1_log_leaves(&batch, Some((tx_hash, index.0)))?;
+        let l1_log_index = batch_index.with_context(|| {
+            format!(
+                "transaction {tx_hash} from block {block_number} missing in batch {batch_number}"
+            )
+        })?;
 
-        let (local_root, proof) =
+        let (local_root, mut log_leaf_proof) =
             MiniMerkleTree::new(merkle_tree_leaves.into_iter(), Some(L2_TO_L1_TREE_SIZE))
                 .merkle_root_and_path(l1_log_index);
 
@@ -120,17 +172,33 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
             .replay_storage()
             .get_replay_record(*batch.block_range.end())
             .ok_or(ZksError::BlockNotAvailable(*batch.block_range.end()))?;
+        let imt_roots =
+            if last_block_replay_record.protocol_version >= EIGHT_LEAF_BATCH_ROOT_VERSION {
+                // Historical views are post-block. The guest's begin root precedes the first block.
+                let parent = batch
+                    .first_block_number()
+                    .checked_sub(1)
+                    .context("a withdrawal log cannot belong to the genesis batch")?;
+                Some((
+                    read_commitment_tree_root(self.storage.state_view_at(parent)?),
+                    read_commitment_tree_root(state.clone()),
+                ))
+            } else {
+                None
+            };
         let multichain_root = if last_block_replay_record.protocol_version.is_post_v31() {
             read_multichain_root(state)
         } else {
             B256::new([0u8; 32])
         };
-        let root = keccak256([local_root.0, multichain_root.0].concat());
-
-        let log_leaf_proof = proof
-            .into_iter()
-            .chain(std::iter::once(multichain_root))
-            .collect::<Vec<_>>();
+        let root = batch.batch_info.l2_to_l1_logs_root_hash;
+        log_leaf_proof.extend(checked_log_root_siblings(
+            batch_number,
+            local_root,
+            multichain_root,
+            imt_roots,
+            root,
+        )?);
 
         let (proof_extension, settlement_layer_block_number) = match proof_target {
             // Other chains do not store this source batch root. They import the shared root
@@ -150,31 +218,10 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
                     });
                 }
 
-                let execute_sl_block_number = batch.execute_sl_block_number.ok_or_else(|| {
-                    ZksError::Batch(anyhow::anyhow!(
-                        "batch {batch_number} has not been executed on L1 yet"
-                    ))
-                })?;
-
-                // MessageRoot is a deployed L1 contract rather than a fixed-address system
-                // contract, so its address comes from Bridgehub.
-                let l1_message_root_address =
-                    IBridgehub::new(self.bridgehub_address, &self.l1_provider)
-                        .messageRoot()
-                        .call()
-                        .await
-                        .context("bridgehub.messageRoot()")?;
-
-                let proof_extension = build_message_root_proof_extension(
-                    self.l2_chain_id,
-                    batch_number,
-                    execute_sl_block_number,
-                    &self.l1_provider,
-                    l1_message_root_address,
-                )
-                .await
-                .context("build MessageRoot proof extension")?;
-
+                let execute_sl_block_number = Self::batch_execute_sl_block(&batch)?;
+                let proof_extension = self
+                    .message_root_proof_extension(batch_number, execute_sl_block_number, None)
+                    .await?;
                 (Some(proof_extension), Some(execute_sl_block_number))
             }
             // Other targets (e.g. L1 withdrawal-finalization proofs) terminate at L1 as a
@@ -343,52 +390,257 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
         value: U256,
         block_number: u64,
     ) -> ZksResult<Option<u64>> {
-        let tree = self.commitment_tree_reader.read(block_number.into())?;
-        Ok(tree.find_low_nullifier_index(value))
+        let low = self
+            .commitment_tree_reader
+            .find_leaf(block_number.into(), |leaf| leaf.precedes(value))?;
+        Ok(low.map(|(index, _)| index))
     }
 
-    /// Reconstructs the IMT inclusion proof for `commit_value` at `block_number`.
-    ///
-    /// The response includes the stored leaf preimage, its insertion-order index, and one sibling
-    /// per level in the dynamic-height tree. `None` means the requested value was absent at that
-    /// historical block.
-    fn get_imt_inclusion_proof_impl(
+    /// Protocol version the block was produced under.
+    fn protocol_version_at(&self, block_number: u64) -> ZksResult<ProtocolSemanticVersion> {
+        Ok(self
+            .storage
+            .replay_storage()
+            .get_replay_record(block_number)
+            .ok_or(ZksError::BlockNotAvailable(block_number))?
+            .protocol_version)
+    }
+
+    /// The batch's L1 execution block — the settlement anchor every MessageRoot-extended proof
+    /// hangs off. Retryable precondition: "not available" is the phrase pollers match on.
+    fn batch_execute_sl_block(batch: &PersistedBatch) -> ZksResult<u64> {
+        batch.execute_sl_block_number.ok_or_else(|| {
+            ZksError::Batch(anyhow::anyhow!(
+                "batch {} has not been executed on L1 yet; settlement proof not available yet",
+                batch.number()
+            ))
+        })
+    }
+
+    /// Aggregation hops from the chain batch root to the shared root imported for the batch's
+    /// L1 execution block. MessageRoot is a deployed L1 contract rather than a fixed-address
+    /// system contract, so its address comes from Bridgehub.
+    async fn message_root_proof_extension(
+        &self,
+        batch_number: u64,
+        execute_sl_block_number: u64,
+        end_anchor: Option<(ImtEndTimeoutAnchor, B256)>,
+    ) -> ZksResult<MessageRootProofExtension> {
+        let l1_message_root_address = IBridgehub::new(self.bridgehub_address, &self.l1_provider)
+            .messageRoot()
+            .block(
+                end_anchor
+                    .map_or(execute_sl_block_number, |(anchor, _)| {
+                        anchor.settlement_block_number
+                    })
+                    .into(),
+            )
+            .call()
+            .await
+            .context("bridgehub.messageRoot()")?;
+        Ok(build_message_root_proof_extension(
+            self.l2_chain_id,
+            batch_number,
+            execute_sl_block_number,
+            &self.l1_provider,
+            l1_message_root_address,
+            end_anchor,
+        )
+        .await
+        .context("build MessageRoot proof extension")?)
+    }
+
+    /// Collects the batch's L2->L1 log leaves in tree order; when `locate` is given, also
+    /// returns the tree position of log `index` within transaction `tx_hash`.
+    fn batch_l2_to_l1_log_leaves(
+        &self,
+        batch: &PersistedBatch,
+        locate: Option<(TxHash, usize)>,
+    ) -> ZksResult<(Vec<[u8; L2_TO_L1_LOG_SERIALIZE_SIZE]>, Option<usize>)> {
+        let mut leaves = vec![];
+        let mut located = None;
+        for block in batch.block_range.clone() {
+            let Some(block) = self.storage.repository().get_block_by_number(block)? else {
+                return Err(ZksError::BlockNotAvailable(block));
+            };
+            for block_tx_hash in block.unseal().body.transactions {
+                let Some(receipt) = self
+                    .storage
+                    .repository()
+                    .get_transaction_receipt(block_tx_hash)?
+                else {
+                    return Err(ZksError::TxNotAvailable(block_tx_hash));
+                };
+                let l2_to_l1_logs = receipt.into_l2_to_l1_logs();
+                if let Some((tx_hash, index)) = locate
+                    && block_tx_hash == tx_hash
+                {
+                    if index >= l2_to_l1_logs.len() {
+                        return Err(ZksError::IndexOutOfBounds(index, l2_to_l1_logs.len()));
+                    }
+                    located.replace(leaves.len() + index);
+                }
+                for l2_to_l1_log in l2_to_l1_logs {
+                    leaves.push(l2_to_l1_log.encode());
+                }
+            }
+        }
+        Ok((leaves, located))
+    }
+
+    fn historical_imt_inclusion_proof(
         &self,
         commit_value: U256,
         block_number: u64,
     ) -> ZksResult<Option<ImtInclusionProof>> {
-        let tree = self.commitment_tree_reader.read(block_number.into())?;
-        let Some(leaf_index) = tree.find_value_index(commit_value) else {
+        let tree = self
+            .commitment_tree_reader
+            .read_legacy(block_number.into())?;
+        let Some(index) = tree.find_value_index(commit_value) else {
             return Ok(None);
         };
-        let leaf = tree.leaves()[leaf_index as usize];
-        let root = tree.root();
-        let path = tree.merkle_path(leaf_index);
+        Ok(Some(checked_imt_proof(
+            index,
+            tree.leaves()[index as usize],
+            tree.merkle_path(index),
+            tree.root(),
+        )?))
+    }
 
-        // Self-verify the produced path against the root (same walk the on-chain `verifyInclusion`
-        // performs) so an engine bug surfaces here instead of as an on-chain `executeAtomicBundle`
-        // revert. A mismatch is an internal error, not a "leaf absent" (None) result.
-        let recomputed = calculate_root(&path, leaf_index, indexed_leaf_hash(&leaf));
-        if recomputed != root {
-            return Err(InteropCommitmentTreeError::ProofMismatch {
-                commit_value,
-                leaf_index,
-                recomputed_root: recomputed,
-                tree_root: root,
-            }
-            .into());
+    /// Inclusion authenticates the batch-end IMT (leaf 3). Non-inclusion authenticates the
+    /// batch-begin IMT (leaf 2). Both paths must reach the exact batch root committed to L1.
+    async fn settled_imt_proof(
+        &self,
+        batch: &PersistedBatch,
+        commit_value: U256,
+        kind: ImtProofKind,
+    ) -> ZksResult<Option<ImtProof>> {
+        let proves_against_begin_root = matches!(kind, ImtProofKind::BeginTimeout);
+        let end_block = batch.last_block_number();
+        if self.protocol_version_at(end_block)? < EIGHT_LEAF_BATCH_ROOT_VERSION {
+            return Err(ZksError::Batch(anyhow::anyhow!(
+                "batch {} predates v33 atomic interop",
+                batch.number()
+            )));
         }
+        let begin_block = batch
+            .first_block_number()
+            .checked_sub(1)
+            .context("the genesis batch has no preceding IMT boundary")?;
+        if proves_against_begin_root
+            && begin_block != 0
+            && self.protocol_version_at(begin_block)? < EIGHT_LEAF_BATCH_ROOT_VERSION
+        {
+            return Err(ZksError::Batch(anyhow::anyhow!(
+                "batch {} begins before deployment of the v33 commitment tree",
+                batch.number()
+            )));
+        }
+        let execute_block = Self::batch_execute_sl_block(batch)?;
+        let (boundary_block, position) = if proves_against_begin_root {
+            (begin_block, IMT_BEGIN_ROOT_LEAF_INDEX)
+        } else {
+            (end_block, IMT_END_ROOT_LEAF_INDEX)
+        };
+        let historical_block = boundary_block.into();
+        let Some((index, leaf)) =
+            self.commitment_tree_reader
+                .find_leaf(historical_block, |leaf| {
+                    if matches!(kind, ImtProofKind::Inclusion) {
+                        leaf.value == commit_value
+                    } else {
+                        leaf.precedes(commit_value)
+                    }
+                })?
+        else {
+            return Ok(None);
+        };
 
-        Ok(Some(ImtInclusionProof {
-            chain_imt_root: root,
-            leaf: ImtLeaf {
-                value: leaf.value,
-                next_index: leaf.next_index,
-                next_value: leaf.next_value,
-            },
-            imt_leaf_index: leaf_index,
-            imt_proof: path,
+        let end_state = self.storage.state_view_at(end_block)?;
+        let begin_root = read_commitment_tree_root(self.storage.state_view_at(begin_block)?);
+        let end_root = read_commitment_tree_root(end_state.clone());
+        let boundary_root = if proves_against_begin_root {
+            begin_root
+        } else {
+            end_root
+        };
+        let path = self
+            .commitment_tree_reader
+            .merkle_path(index, historical_block)?;
+        let membership = checked_imt_proof(index, leaf, path, boundary_root)?;
+
+        let (logs, _) = self.batch_l2_to_l1_log_leaves(batch, None)?;
+        let local_root =
+            MiniMerkleTree::new(logs.into_iter(), Some(L2_TO_L1_TREE_SIZE)).merkle_root();
+        let siblings = chain_batch_root_leaf_siblings(
+            position,
+            local_root,
+            read_multichain_root(end_state),
+            begin_root,
+            end_root,
+        );
+        let root = calculate_root(&siblings, position, boundary_root);
+        if root != batch.batch_info.l2_to_l1_logs_root_hash {
+            return Err(ZksError::Batch(anyhow::anyhow!(
+                "reconstructed chain batch root {root} does not match the committed root {} for batch {}",
+                batch.batch_info.l2_to_l1_logs_root_hash,
+                batch.number()
+            )));
+        }
+        let end_anchor = match kind {
+            ImtProofKind::EndTimeout(anchor) => Some((anchor, root)),
+            _ => None,
+        };
+        let extension = self
+            .message_root_proof_extension(batch.number(), execute_block, end_anchor)
+            .await?;
+        Ok(Some(ImtProof {
+            batch_number: batch.number(),
+            settlement_block_number: end_anchor
+                .map_or(execute_block, |(anchor, _)| anchor.settlement_block_number),
+            proves_against_begin_root,
+            chain_imt_root: membership.chain_imt_root,
+            leaf: membership.leaf,
+            imt_leaf_index: membership.imt_leaf_index,
+            imt_proof: membership.imt_proof,
+            settlement_proof: assemble_log_proof(siblings.to_vec(), Some(extension)),
         }))
+    }
+
+    async fn get_imt_inclusion_proof_impl(
+        &self,
+        commit_value: U256,
+        block_number: u64,
+    ) -> ZksResult<Option<ImtInclusionResponse>> {
+        if self.protocol_version_at(block_number)? < EIGHT_LEAF_BATCH_ROOT_VERSION {
+            return Ok(self
+                .historical_imt_inclusion_proof(commit_value, block_number)?
+                .map(ImtInclusionResponse::Historical));
+        }
+        let batch = self
+            .storage
+            .batch()
+            .get_batch_by_block_number(block_number)?
+            .with_context(|| format!("batch for block {block_number} is not available yet"))?;
+        Ok(self
+            .settled_imt_proof(&batch, commit_value, ImtProofKind::Inclusion)
+            .await?
+            .map(ImtInclusionResponse::Settled))
+    }
+
+    async fn get_imt_non_inclusion_proof_impl(
+        &self,
+        commit_value: U256,
+        batch_number: u64,
+        end_anchor: Option<ImtEndTimeoutAnchor>,
+    ) -> ZksResult<Option<ImtProof>> {
+        let batch = self
+            .storage
+            .batch()
+            .get_batch_by_number(batch_number)?
+            .with_context(|| format!("batch {batch_number} is not available yet"))?;
+        let kind = end_anchor.map_or(ImtProofKind::BeginTimeout, ImtProofKind::EndTimeout);
+        self.settled_imt_proof(&batch, commit_value, kind).await
     }
 }
 
@@ -453,8 +705,20 @@ impl<RpcStorage: ReadRpcStorage> ZksApiServer for ZksNamespace<RpcStorage> {
         &self,
         commit_value: U256,
         block_number: u64,
-    ) -> RpcResult<Option<ImtInclusionProof>> {
+    ) -> RpcResult<Option<ImtInclusionResponse>> {
         self.get_imt_inclusion_proof_impl(commit_value, block_number)
+            .await
+            .to_rpc_result()
+    }
+
+    async fn get_imt_non_inclusion_proof(
+        &self,
+        commit_value: U256,
+        batch_number: u64,
+        end_anchor: Option<ImtEndTimeoutAnchor>,
+    ) -> RpcResult<Option<ImtProof>> {
+        self.get_imt_non_inclusion_proof_impl(commit_value, batch_number, end_anchor)
+            .await
             .to_rpc_result()
     }
 
@@ -507,4 +771,87 @@ pub enum ZksError {
     GenesisSource(anyhow::Error),
     #[error(transparent)]
     State(#[from] StateError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::{b256, keccak256};
+
+    #[test]
+    fn withdrawal_siblings_match_legacy_and_eight_leaf_commitments() {
+        let logs = B256::repeat_byte(1);
+        let multichain = B256::repeat_byte(2);
+        let begin = B256::repeat_byte(3);
+        let end = B256::repeat_byte(4);
+        let legacy = b256!("346d8c96a2454213fcc0daff3c96ad0398148181b9fa6488f7ae2c0af5b20aa0");
+        let v33 = b256!("addf6c3d9d86cf0b62c36e793acf953ac2281d5e2e3abbfc611c4bbbea44de8f");
+        assert_eq!(
+            checked_log_root_siblings(1, logs, multichain, None, legacy).unwrap(),
+            [multichain]
+        );
+        let siblings =
+            checked_log_root_siblings(1, logs, multichain, Some((begin, end)), v33).unwrap();
+        assert_eq!(siblings.len(), 3);
+        assert_eq!(calculate_root(&siblings, 0, logs), v33);
+        assert!(checked_log_root_siblings(1, logs, multichain, None, v33).is_err());
+        assert!(checked_log_root_siblings(1, logs, multichain, Some((end, begin)), v33).is_err());
+    }
+    #[test]
+    fn imt_rpc_returns_complete_v33_fields_and_preserves_legacy_json() {
+        let inner = checked_imt_proof(
+            0,
+            crate::imt::ImtLeaf {
+                value: U256::ZERO,
+                next_index: U256::ZERO,
+                next_value: U256::ZERO,
+            },
+            Vec::new(),
+            keccak256([0; 96]),
+        )
+        .unwrap();
+        let historical =
+            serde_json::to_value(ImtInclusionResponse::Historical(inner.clone())).unwrap();
+        assert_eq!(historical.as_object().unwrap().len(), 4);
+        assert_eq!(historical["imtLeafIndex"], 0);
+        let complete = serde_json::to_value(ImtInclusionResponse::Settled(ImtProof {
+            batch_number: 2,
+            settlement_block_number: 19,
+            proves_against_begin_root: false,
+            settlement_proof: vec![B256::ZERO],
+            chain_imt_root: inner.chain_imt_root,
+            leaf: inner.leaf,
+            imt_leaf_index: inner.imt_leaf_index,
+            imt_proof: inner.imt_proof,
+        }))
+        .unwrap();
+        assert_eq!(complete.as_object().unwrap().len(), 8);
+        assert_eq!(complete["batchNumber"], 2);
+        assert_eq!(complete["settlementBlockNumber"], 19);
+        assert_eq!(complete["provesAgainstBeginRoot"], false);
+        assert_eq!(complete["settlementProof"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn v33_imt_proof_matches_solidity_padding() {
+        // Era 0.33.2 L2InteropCommitmentTree.initL2(), insert(5, 0), insert(9, 1),
+        // then merklePath(2) and root(). The fourth Merkle slot has never been filled.
+        let leaf = crate::imt::ImtLeaf {
+            value: U256::from(9),
+            next_index: U256::ZERO,
+            next_value: U256::ZERO,
+        };
+        let path = vec![
+            b256!("07a2eee29e5f66808854f031930e2c720a817e17f9ac7083092ef9c1fc8acf39"),
+            b256!("2de2ca597401a35a6d83299dae9da3abcc04369a1fcefef2dd7c6a44ade46db5"),
+        ];
+        let root = b256!("955841b1fd4f87c3a6d828596931ba8a1fdb1fcf605a214d02f8d14ccd2527b2");
+        let proof = checked_imt_proof(2, leaf, path.clone(), root).unwrap();
+        assert_eq!(proof.chain_imt_root, root);
+        assert_eq!(proof.imt_proof, path);
+
+        let mut wrong_path = path;
+        wrong_path[0] = keccak256([0; 96]);
+        assert!(checked_imt_proof(2, leaf, wrong_path, root).is_err());
+    }
 }

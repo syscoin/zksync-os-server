@@ -109,6 +109,11 @@ pub fn encode_commit_batch_data(
     commit_info: CommitBatchInfo,
     protocol_version_minor: u64,
 ) -> Vec<u8> {
+    assert!(
+        commit_info.l2_da_commitment_scheme != crate::models::DACommitmentScheme::SyscoinPoDA
+            || protocol_version_minor == 33,
+        "Syscoin PoDA requires protocol 0.33"
+    );
     let stored_batch_info = IExecutor::StoredBatchInfo::from(prev_batch_info);
     match protocol_version_minor {
         29 => {
@@ -138,7 +143,8 @@ pub fn encode_commit_batch_data(
             // Prefixed by current encoding version as expected by protocol
             [[V30_ENCODING_VERSION].to_vec(), encoded_data].concat()
         }
-        31 | 32 => {
+        // Era v0.33.2 retains encoding byte 4 and the same CommitBatchInfoZKsyncOS layout.
+        31..=33 => {
             let commit_batch_info = IExecutor::CommitBatchInfoZKsyncOS::from(commit_info.clone());
             tracing::debug!(
                 last_batch_hash = ?prev_batch_info.hash(),

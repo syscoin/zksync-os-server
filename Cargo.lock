@@ -21,15 +21,13 @@ dependencies = [
 
 [[package]]
 name = "actix-http"
-version = "3.13.1"
+version = "3.22.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e2faa3e7418ed780cca54829d32782a4008a077230f67457caa063415e99c2"
+checksum = "538e4a072ba8ac33259db2fbacd60d6a800a0253e47d90f3ae992bbaca7838d6"
 dependencies = [
  "actix-codec",
- "actix-rt",
  "actix-service",
  "actix-utils",
- "base64 0.22.1",
  "bitflags 2.11.0",
  "bytes",
  "bytestring",
@@ -40,14 +38,12 @@ dependencies = [
  "http 0.2.12",
  "httparse",
  "httpdate",
+ "impl-more",
  "itoa",
  "language-tags",
- "local-channel",
  "mime",
  "percent-encoding",
  "pin-project-lite",
- "rand 0.10.1",
- "sha1 0.11.0",
  "smallvec",
  "tokio",
  "tokio-util",
@@ -56,9 +52,9 @@ dependencies = [
 
 [[package]]
 name = "actix-router"
-version = "0.5.3"
+version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13d324164c51f63867b57e73ba5936ea151b8a41a1d23d1031eeb9f70d0236f8"
+checksum = "1840555f2325618d060b4519df8b0fc18c54b2db4495b4fc3e2c45b095252780"
 dependencies = [
  "bytestring",
  "cfg-if",
@@ -80,17 +76,16 @@ dependencies = [
 
 [[package]]
 name = "actix-server"
-version = "2.6.0"
+version = "2.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a65064ea4a457eaf07f2fba30b4c695bf43b721790e9530d26cb6f9019ff7502"
+checksum = "164ab0b702b578c93901482aea90729bcb8b0822b090194372ad2966393778fa"
 dependencies = [
  "actix-rt",
  "actix-service",
- "actix-utils",
  "futures-core",
  "futures-util",
  "mio",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "tokio",
  "tracing",
 ]
@@ -117,9 +112,9 @@ dependencies = [
 
 [[package]]
 name = "actix-web"
-version = "4.11.0"
+version = "4.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a597b77b5c6d6a1e1097fddde329a83665e25c5437c696a3a9a4aa514a614dea"
+checksum = "c6e038cbbf0d2448cce380005ce6a80bcf83acc9e28cd153b372481968c90cda"
 dependencies = [
  "actix-codec",
  "actix-http",
@@ -133,7 +128,7 @@ dependencies = [
  "cfg-if",
  "derive_more 2.1.1",
  "encoding_rs",
- "foldhash 0.1.5",
+ "foldhash 0.2.0",
  "futures-core",
  "futures-util",
  "impl-more",
@@ -148,8 +143,9 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "smallvec",
- "socket2 0.5.10",
+ "socket2 0.6.3",
  "time",
+ "tokio",
  "tracing",
  "url",
 ]
@@ -335,10 +331,39 @@ dependencies = [
  "const_for",
  "educe",
  "itertools 0.14.0",
- "k256",
+ "k256 0.13.4",
  "num-bigint",
  "num-traits",
- "p256",
+ "p256 0.13.2",
+ "ripemd 0.1.3",
+ "ruint",
+ "seq-macro",
+ "sha2 0.10.9",
+ "sha3 0.10.8",
+ "zeroize",
+]
+
+[[package]]
+name = "airbender-crypto"
+version = "0.2.4"
+source = "git+https://github.com/syscoin/airbender-platform?rev=aedd616f8dd49d448099271c284e9df21d489e49#aedd616f8dd49d448099271c284e9df21d489e49"
+dependencies = [
+ "ark-bls12-381 0.5.0",
+ "ark-bn254 0.5.0",
+ "ark-ec 0.5.0",
+ "ark-ff 0.5.0",
+ "ark-serialize 0.5.0",
+ "ark-std 0.5.0",
+ "blake2",
+ "cfg-if",
+ "common_constants 0.1.0 (git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3)",
+ "const_for",
+ "educe",
+ "itertools 0.14.0",
+ "k256 0.14.0",
+ "num-bigint",
+ "num-traits",
+ "p256 0.14.0",
  "ripemd 0.1.3",
  "ruint",
  "seq-macro",
@@ -424,7 +449,7 @@ dependencies = [
  "c-kzg",
  "derive_more 2.1.1",
  "either",
- "k256",
+ "k256 0.13.4",
  "once_cell",
  "secp256k1 0.30.0",
  "serde",
@@ -451,7 +476,7 @@ dependencies = [
  "c-kzg",
  "derive_more 2.1.1",
  "either",
- "k256",
+ "k256 0.13.4",
  "once_cell",
  "rand 0.8.7",
  "secp256k1 0.30.0",
@@ -571,7 +596,7 @@ dependencies = [
  "alloy-rlp",
  "arbitrary",
  "borsh",
- "k256",
+ "k256 0.13.4",
  "rand 0.8.7",
  "serde",
  "serde_with",
@@ -809,7 +834,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-signer",
  "alloy-signer-local",
- "k256",
+ "k256 0.13.4",
  "libc",
  "rand 0.8.7",
  "serde_json",
@@ -837,7 +862,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap 2.12.0",
  "itoa",
- "k256",
+ "k256 0.13.4",
  "keccak-asm",
  "paste",
  "proptest",
@@ -1135,8 +1160,8 @@ dependencies = [
  "async-trait",
  "auto_impl",
  "either",
- "elliptic-curve",
- "k256",
+ "elliptic-curve 0.13.8",
+ "k256 0.13.4",
  "thiserror 2.0.17",
 ]
 
@@ -1153,7 +1178,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-kms",
- "k256",
+ "k256 0.13.4",
  "spki",
  "thiserror 2.0.17",
  "tracing",
@@ -1171,7 +1196,7 @@ dependencies = [
  "alloy-signer",
  "async-trait",
  "gcloud-sdk",
- "k256",
+ "k256 0.13.4",
  "spki",
  "thiserror 2.0.17",
  "tracing",
@@ -1208,7 +1233,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-signer",
  "async-trait",
- "k256",
+ "k256 0.13.4",
  "rand 0.8.7",
  "thiserror 2.0.17",
 ]
@@ -1975,6 +2000,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "array-const-fn-init"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bcb85e548c05d407fa6faff46b750ba287714ef32afc0f5e15b4641ffd6affb"
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2162,9 +2193,9 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.17.0"
+version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ec2f1fc3ec205783a5da9a7e6c1509cc69dedf09a1949e412c1e18469326d00"
+checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
  "untrusted 0.7.1",
@@ -2173,14 +2204,15 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.41.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a2f9779ce85b93ab6170dd940ad0169b5766ff848247aff13bb788b832fe3f4"
+checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
 dependencies = [
  "cc",
  "cmake",
  "dunce",
  "fs_extra",
+ "pkg-config",
 ]
 
 [[package]]
@@ -2661,9 +2693,9 @@ dependencies = [
 
 [[package]]
 name = "azure_security_keyvault_keys"
-version = "1.0.0"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb869c31138eaf27e4bb4854e51810964cf689925d2ce0a790e9be37188e45fb"
+checksum = "30f1956e1a87b5e2cfcc41febeed0a0131bfc40631ff54b4912f75b2ccbe1271"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -2711,6 +2743,12 @@ name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4c7f02d4ea65f2c1853089ffd8d2787bdbc63de2f0d29dedbcf8ccdfa0ccd4cf"
+
+[[package]]
+name = "base16ct"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
 
 [[package]]
 name = "base256emoji"
@@ -2839,11 +2877,11 @@ name = "basic_bootloader"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0#69bc430549e88f9264066d14f2001707572c5d33"
 dependencies = [
- "airbender-crypto",
+ "airbender-crypto 0.2.4 (git+https://github.com/matter-labs/airbender-platform?tag=v0.2.4)",
  "arrayvec",
  "basic_system 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "cfg-if",
- "cycle_marker 0.1.0",
+ "cycle_marker 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "evm_interpreter 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "paste",
  "ruint",
@@ -2851,6 +2889,25 @@ dependencies = [
  "strum_macros",
  "system_hooks 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "zk_ee 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+]
+
+[[package]]
+name = "basic_bootloader"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
+dependencies = [
+ "airbender-crypto 0.2.4 (git+https://github.com/syscoin/airbender-platform?rev=aedd616f8dd49d448099271c284e9df21d489e49)",
+ "arrayvec",
+ "basic_system 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "cfg-if",
+ "cycle_marker 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "evm_interpreter 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "paste",
+ "ruint",
+ "serde-big-array",
+ "strum_macros",
+ "system_hooks 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "zk_ee 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
 ]
 
 [[package]]
@@ -2955,11 +3012,11 @@ name = "basic_system"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0#69bc430549e88f9264066d14f2001707572c5d33"
 dependencies = [
- "airbender-crypto",
+ "airbender-crypto 0.2.4 (git+https://github.com/matter-labs/airbender-platform?tag=v0.2.4)",
  "arrayvec",
  "cc-traits 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "const-hex",
- "cycle_marker 0.1.0",
+ "cycle_marker 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "either",
  "evm_interpreter 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "modexp 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
@@ -2971,8 +3028,33 @@ dependencies = [
  "serde",
  "storage_models 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "strum_macros",
- "u256",
+ "u256 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "zk_ee 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+]
+
+[[package]]
+name = "basic_system"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
+dependencies = [
+ "airbender-crypto 0.2.4 (git+https://github.com/syscoin/airbender-platform?rev=aedd616f8dd49d448099271c284e9df21d489e49)",
+ "arrayvec",
+ "cc-traits 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "const-hex",
+ "cycle_marker 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "either",
+ "evm_interpreter 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "modexp 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "num-bigint",
+ "num-traits",
+ "paste",
+ "rand 0.9.5",
+ "ruint",
+ "serde",
+ "storage_models 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "strum_macros",
+ "u256 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "zk_ee 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
 ]
 
 [[package]]
@@ -3110,6 +3192,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b47c4ab7a93edb0c7198c5535ed9b52b63095f4e9b45279c6736cec4b856baf"
 
 [[package]]
+name = "bitcoin_da_client"
+version = "0.1.15"
+source = "git+https://github.com/syscoin/bitcoin_da_client.git?rev=1b6f11d3e538120759e062ca0a478973653c1038#1b6f11d3e538120759e062ca0a478973653c1038"
+dependencies = [
+ "async-trait",
+ "hex",
+ "mockito",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "bitcoin_hashes"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3133,12 +3231,6 @@ checksum = "843867be96c8daad0d758b57df9392b6d8d271134fce549de6ce169ff98a92af"
 dependencies = [
  "serde_core",
 ]
-
-[[package]]
-name = "bitmaps"
-version = "3.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1d084b0137aaa901caf9f1e8b21daa6aa24d41cd806e111335541eff9683bd6"
 
 [[package]]
 name = "bitvec"
@@ -3236,6 +3328,14 @@ dependencies = [
 name = "blake2s_u32"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-airbender?tag=v0.6.0-rc.1#3f8f8e5440252ce55e0bf9b2b75810f2406166f7"
+dependencies = [
+ "unroll",
+]
+
+[[package]]
+name = "blake2s_u32"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3#4f9464a3252e11c8c7f5cb4e355fff59117492b3"
 dependencies = [
  "unroll",
 ]
@@ -3643,13 +3743,27 @@ name = "callable_oracles"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0#69bc430549e88f9264066d14f2001707572c5d33"
 dependencies = [
- "airbender-crypto",
+ "airbender-crypto 0.2.4 (git+https://github.com/matter-labs/airbender-platform?tag=v0.2.4)",
  "basic_bootloader 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "basic_system 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "c-kzg",
  "oracle_provider 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "ruint",
  "zk_ee 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+]
+
+[[package]]
+name = "callable_oracles"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
+dependencies = [
+ "airbender-crypto 0.2.4 (git+https://github.com/syscoin/airbender-platform?rev=aedd616f8dd49d448099271c284e9df21d489e49)",
+ "basic_bootloader 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "basic_system 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "c-kzg",
+ "oracle_provider 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "ruint",
+ "zk_ee 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
 ]
 
 [[package]]
@@ -3748,6 +3862,11 @@ source = "git+https://github.com/matter-labs/zksync-os?tag=v0.3.2-interface-v0.1
 name = "cc-traits"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0#69bc430549e88f9264066d14f2001707572c5d33"
+
+[[package]]
+name = "cc-traits"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
 
 [[package]]
 name = "cesu8"
@@ -4003,6 +4122,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b05b61dc5112cbb17e4b6cd61790d9845d13888356391624cbe7e41efeac1e75"
 
 [[package]]
+name = "colored"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
+dependencies = [
+ "windows-sys 0.48.0",
+]
+
+[[package]]
 name = "combine"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4016,6 +4144,14 @@ dependencies = [
 name = "common_constants"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-airbender?tag=v0.6.0-rc.1#3f8f8e5440252ce55e0bf9b2b75810f2406166f7"
+dependencies = [
+ "seq-macro",
+]
+
+[[package]]
+name = "common_constants"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3#4f9464a3252e11c8c7f5cb4e355fff59117492b3"
 dependencies = [
  "seq-macro",
 ]
@@ -4211,6 +4347,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4375,10 +4517,10 @@ dependencies = [
  "const_for",
  "educe",
  "itertools 0.14.0",
- "k256",
+ "k256 0.13.4",
  "num-bigint",
  "num-traits",
- "p256",
+ "p256 0.13.2",
  "ripemd 0.1.3",
  "ruint",
  "sha2 0.10.9",
@@ -4402,10 +4544,10 @@ dependencies = [
  "const_for",
  "educe",
  "itertools 0.14.0",
- "k256",
+ "k256 0.13.4",
  "num-bigint",
  "num-traits",
- "p256",
+ "p256 0.13.2",
  "ripemd 0.1.3",
  "ruint",
  "sha2 0.10.9",
@@ -4429,10 +4571,10 @@ dependencies = [
  "const_for",
  "educe",
  "itertools 0.14.0",
- "k256",
+ "k256 0.13.4",
  "num-bigint",
  "num-traits",
- "p256",
+ "p256 0.13.2",
  "ripemd 0.1.3",
  "ruint",
  "sha2 0.10.9",
@@ -4456,10 +4598,10 @@ dependencies = [
  "const_for",
  "educe",
  "itertools 0.14.0",
- "k256",
+ "k256 0.13.4",
  "num-bigint",
  "num-traits",
- "p256",
+ "p256 0.13.2",
  "ripemd 0.1.3",
  "ruint",
  "sha2 0.10.9",
@@ -4475,6 +4617,21 @@ checksum = "0dc92fb57ca44df6db8059111ab3af99a63d5d0f8375d9972e319a379c6bab76"
 dependencies = [
  "generic-array",
  "rand_core 0.6.4",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "crypto-bigint"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
+dependencies = [
+ "cpubits",
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
+ "rand_core 0.10.1",
  "subtle",
  "zeroize",
 ]
@@ -4497,6 +4654,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77727bb15fa921304124b128af125e7e3b968275d1b108b379190264f4423710"
 dependencies = [
  "hybrid-array",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -4576,6 +4734,16 @@ dependencies = [
 [[package]]
 name = "cs"
 version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3#4f9464a3252e11c8c7f5cb4e355fff59117492b3"
+dependencies = [
+ "common_constants 0.1.0 (git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3)",
+ "field 0.1.0 (git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3)",
+ "serde",
+]
+
+[[package]]
+name = "cs"
+version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-airbender?rev=73d69b5#73d69b5346b3c2350fa104a56ec4df78840cea99"
 dependencies = [
  "common_constants 0.1.0 (git+https://github.com/matter-labs/zksync-airbender?rev=73d69b5)",
@@ -4604,11 +4772,12 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.2"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
+ "subtle",
 ]
 
 [[package]]
@@ -4662,6 +4831,11 @@ source = "git+https://github.com/matter-labs/zksync-os?tag=v0.3.2-interface-v0.1
 name = "cycle_marker"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0#69bc430549e88f9264066d14f2001707572c5d33"
+
+[[package]]
+name = "cycle_marker"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
 
 [[package]]
 name = "darling"
@@ -4820,7 +4994,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d162beedaa69905488a8da94f5ac3edb4dd4788b732fadb7bd120b2625c1976"
 dependencies = [
  "data-encoding",
- "syn 2.0.117",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -4854,6 +5028,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "delegated_u256"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
+dependencies = [
+ "ruint",
+ "serde",
+]
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4861,6 +5044,16 @@ checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid 0.9.6",
  "pem-rfc7468",
+ "zeroize",
+]
+
+[[package]]
+name = "der"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
+dependencies = [
+ "const-oid 0.10.2",
  "zeroize",
 ]
 
@@ -5120,13 +5313,27 @@ version = "0.16.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee27f32b5c5292967d2d4a9d7f1e0b0aed2c15daded5a60300e4abb9d8020bca"
 dependencies = [
- "der",
+ "der 0.7.10",
  "digest 0.10.7",
- "elliptic-curve",
- "rfc6979",
+ "elliptic-curve 0.13.8",
+ "rfc6979 0.4.0",
  "serdect",
- "signature",
+ "signature 2.2.0",
  "spki",
+]
+
+[[package]]
+name = "ecdsa"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+dependencies = [
+ "der 0.8.3",
+ "digest 0.11.3",
+ "elliptic-curve 0.14.3",
+ "rfc6979 0.6.0",
+ "signature 3.0.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -5142,7 +5349,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
  "pkcs8",
- "signature",
+ "signature 2.2.0",
 ]
 
 [[package]]
@@ -5187,17 +5394,36 @@ version = "0.13.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5e6043086bf7973472e0c7dff2142ea0b680d30e18d9cc40f267efbf222bd47"
 dependencies = [
- "base16ct",
- "crypto-bigint",
+ "base16ct 0.2.0",
+ "crypto-bigint 0.5.5",
  "digest 0.10.7",
- "ff",
+ "ff 0.13.1",
  "generic-array",
- "group",
+ "group 0.13.0",
  "pem-rfc7468",
  "pkcs8",
  "rand_core 0.6.4",
- "sec1",
+ "sec1 0.7.3",
  "serdect",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "elliptic-curve"
+version = "0.14.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
+dependencies = [
+ "base16ct 1.0.0",
+ "crypto-bigint 0.7.12",
+ "crypto-common 0.2.1",
+ "digest 0.11.3",
+ "ff 0.14.0",
+ "group 0.14.0",
+ "hybrid-array",
+ "rand_core 0.10.1",
+ "sec1 0.8.1",
  "subtle",
  "zeroize",
 ]
@@ -5237,7 +5463,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "hex",
- "k256",
+ "k256 0.13.4",
  "log",
  "rand 0.8.7",
  "secp256k1 0.30.0",
@@ -5332,7 +5558,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "778e2ac28f6c47af28e4907f13ffd1e1ddbd400980a9abd7c8df189bf578a5ad"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -5423,15 +5649,31 @@ name = "evm_interpreter"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0#69bc430549e88f9264066d14f2001707572c5d33"
 dependencies = [
- "airbender-crypto",
+ "airbender-crypto 0.2.4 (git+https://github.com/matter-labs/airbender-platform?tag=v0.2.4)",
  "arrayvec",
- "cycle_marker 0.1.0",
+ "cycle_marker 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "either",
  "paste",
  "ruint",
  "strum_macros",
- "u256",
+ "u256 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "zk_ee 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+]
+
+[[package]]
+name = "evm_interpreter"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
+dependencies = [
+ "airbender-crypto 0.2.4 (git+https://github.com/syscoin/airbender-platform?rev=aedd616f8dd49d448099271c284e9df21d489e49)",
+ "arrayvec",
+ "cycle_marker 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "either",
+ "paste",
+ "ruint",
+ "strum_macros",
+ "u256 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "zk_ee 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
 ]
 
 [[package]]
@@ -5540,6 +5782,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ff"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1f686ab92a9fb0eaf188f6c6c87b89490baa6fdb0db4544ba4dc47f7942489f"
+dependencies = [
+ "rand_core 0.10.1",
+ "subtle",
+]
+
+[[package]]
 name = "fft"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-airbender?tag=v0.4.3-2026-02-10#22efe193608e0a6573f869af2580c11715847ba9"
@@ -5610,6 +5862,16 @@ dependencies = [
 name = "field"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-airbender?tag=v0.6.0-rc.1#3f8f8e5440252ce55e0bf9b2b75810f2406166f7"
+dependencies = [
+ "rand 0.9.5",
+ "seq-macro",
+ "serde",
+]
+
+[[package]]
+name = "field"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3#4f9464a3252e11c8c7f5cb4e355fff59117492b3"
 dependencies = [
  "rand 0.9.5",
  "seq-macro",
@@ -5846,9 +6108,9 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -5957,7 +6219,7 @@ name = "forward_system"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0#69bc430549e88f9264066d14f2001707572c5d33"
 dependencies = [
- "airbender-crypto",
+ "airbender-crypto 0.2.4 (git+https://github.com/matter-labs/airbender-platform?tag=v0.2.4)",
  "alloy",
  "basic_bootloader 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "basic_system 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
@@ -5973,6 +6235,31 @@ dependencies = [
  "strum_macros",
  "system_hooks 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "zk_ee 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+ "zksync_os_evm_errors",
+ "zksync_os_interface",
+]
+
+[[package]]
+name = "forward_system"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
+dependencies = [
+ "airbender-crypto 0.2.4 (git+https://github.com/syscoin/airbender-platform?rev=aedd616f8dd49d448099271c284e9df21d489e49)",
+ "alloy",
+ "basic_bootloader 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "basic_system 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "bincode 1.3.3",
+ "callable_oracles 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "evm_interpreter 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "hex",
+ "log",
+ "oracle_provider 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "paste",
+ "ruint",
+ "serde",
+ "strum_macros",
+ "system_hooks 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "zk_ee 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
  "zksync_os_evm_errors",
  "zksync_os_interface",
 ]
@@ -6253,11 +6540,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26145e563e54f2cadc477553f1ec5ee650b00862f0a58bcd12cbdc5f0ea2d2f4"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasi 0.14.2+wasi-0.2.4",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -6267,11 +6552,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0de51e6874e94e7bf76d726fc5d13ba782deca734ff60d5bb2fb2607c7406555"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
  "rand_core 0.10.1",
  "wasip2",
  "wasip3",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -6649,8 +6936,19 @@ version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0f9ef7462f7c099f518d754361858f86d8a07af53ba9af0fe635bbccb151a63"
 dependencies = [
- "ff",
+ "ff 0.13.1",
  "rand_core 0.6.4",
+ "subtle",
+]
+
+[[package]]
+name = "group"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7fd1a1c7a5206c5b7a3f5a0d7ccd3ff85d0c8f5133d62a02680255b0004af5f4"
+dependencies = [
+ "ff 0.14.0",
+ "rand_core 0.10.1",
  "subtle",
 ]
 
@@ -6809,9 +7107,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-net"
-version = "0.26.1"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2295ed2f9c31e471e1428a8f88a3f0e1f4b27c15049592138d1eebe9c35b183"
+checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
  "cfg-if",
@@ -6833,9 +7131,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-proto"
-version = "0.26.1"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bab31817bfb44672a252e97fe81cd0c18d1b2cf892108922f6818820df8c643"
+checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
 dependencies = [
  "data-encoding",
  "idna",
@@ -6853,9 +7151,9 @@ dependencies = [
 
 [[package]]
 name = "hickory-resolver"
-version = "0.26.1"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0d58d28879ceecde6607729660c2667a081ccdc082e082675042793960f178c"
+checksum = "e847eb9a1b4e6bd038c2ff9400aff8ba02b450baa7f691bc56359c9af0418145"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -6871,7 +7169,7 @@ dependencies = [
  "rand 0.10.1",
  "resolv-conf",
  "smallvec",
- "system-configuration 0.7.0",
+ "system-configuration 0.8.0",
  "thiserror 2.0.17",
  "tokio",
  "tracing",
@@ -7056,11 +7354,13 @@ dependencies = [
 
 [[package]]
 name = "hybrid-array"
-version = "0.4.12"
+version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9155a582abd142abc056962c29e3ce5ff2ad5469f4246b537ed42c5deba857da"
+checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
+ "subtle",
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -7101,7 +7401,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.2",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -7382,12 +7682,12 @@ dependencies = [
 
 [[package]]
 name = "imbl"
-version = "7.0.0"
+version = "7.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e525189e5f603908d0c6e0d402cb5de9c4b2c8866151fabc4ebd771ed2630a2e"
+checksum = "46bad832b9b463ed9398b8506488cc2e3b897a9d44f13af115f382aac71f4fec"
 dependencies = [
  "archery",
- "bitmaps",
+ "equivalent",
  "imbl-sized-chunks",
  "rand_core 0.9.3",
  "rand_xoshiro",
@@ -7398,12 +7698,9 @@ dependencies = [
 
 [[package]]
 name = "imbl-sized-chunks"
-version = "0.1.3"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f4241005618a62f8d57b2febd02510fb96e0137304728543dfc5fd6f052c22d"
-dependencies = [
- "bitmaps",
-]
+checksum = "2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6"
 
 [[package]]
 name = "impl-codec"
@@ -7416,9 +7713,9 @@ dependencies = [
 
 [[package]]
 name = "impl-more"
-version = "0.1.9"
+version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8a5a9a0ff0086c7a148acb942baaabeadf9504d10400b5a05645853729b9cd2"
+checksum = "a41ae4255f9f994320051d8b3014430cc61d82f44e8704ecbd3e697f05897422"
 
 [[package]]
 name = "impl-serde"
@@ -7989,7 +8286,7 @@ dependencies = [
  "pem",
  "serde",
  "serde_json",
- "signature",
+ "signature 2.2.0",
  "simple_asn1",
 ]
 
@@ -8022,12 +8319,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6e3919bbaa2945715f0bb6d3934a173d1e9a59ac23767fbaaef277265a7411b"
 dependencies = [
  "cfg-if",
- "ecdsa",
- "elliptic-curve",
+ "ecdsa 0.16.9",
+ "elliptic-curve 0.13.8",
  "once_cell",
  "serdect",
  "sha2 0.10.9",
- "signature",
+ "signature 2.2.0",
+]
+
+[[package]]
+name = "k256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
+dependencies = [
+ "cpubits",
+ "ecdsa 0.17.0",
+ "elliptic-curve 0.14.3",
+ "primeorder 0.14.0",
+ "sha2 0.11.0",
+ "wnaf",
 ]
 
 [[package]]
@@ -8155,7 +8466,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07033963ba89ebaf1584d767badaa2e8fcec21aedea6b8c0346d487d49c28667"
 dependencies = [
  "cfg-if",
- "windows-targets 0.48.5",
+ "windows-targets 0.53.5",
 ]
 
 [[package]]
@@ -8174,7 +8485,7 @@ dependencies = [
  "bs58",
  "ed25519-dalek",
  "hkdf",
- "k256",
+ "k256 0.13.4",
  "multihash",
  "quick-protobuf",
  "sha2 0.10.9",
@@ -8224,9 +8535,9 @@ dependencies = [
 
 [[package]]
 name = "libz-sys"
-version = "1.1.22"
+version = "1.1.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b70e7a7df205e92a1a4cd9aaae7898dac0aa555503cc0a649494d0d60e7651d"
+checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
 dependencies = [
  "cc",
  "pkg-config",
@@ -8250,9 +8561,9 @@ dependencies = [
 
 [[package]]
 name = "linux-raw-sys"
-version = "0.9.4"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd945864f07fe9f5371a27ad7b52a172b4b499999f1d97574c9fa68373937e12"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litemap"
@@ -8302,17 +8613,6 @@ dependencies = [
  "field 0.1.0 (git+https://github.com/matter-labs/zksync-airbender?tag=v0.6.0-rc.1)",
  "unroll",
  "verifier_common 0.1.0 (git+https://github.com/matter-labs/zksync-airbender?tag=v0.6.0-rc.1)",
-]
-
-[[package]]
-name = "local-channel"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6cbc85e69b8df4b8bb8b89ec634e7189099cea8927a276b7384ce5488e53ec8"
-dependencies = [
- "futures-core",
- "futures-sink",
- "local-waker",
 ]
 
 [[package]]
@@ -8582,6 +8882,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "mockito"
+version = "1.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90820618712cab19cfc46b274c6c22546a82affcb3c3bdf0f29e3db8e1bb92c0"
+dependencies = [
+ "assert-json-diff",
+ "bytes",
+ "colored",
+ "futures-core",
+ "http 1.3.1",
+ "http-body 1.0.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "log",
+ "pin-project-lite",
+ "rand 0.9.5",
+ "regex",
+ "serde_json",
+ "serde_urlencoded",
+ "similar",
+ "tokio",
+]
+
+[[package]]
 name = "modexp"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os?tag=v0.0.29-interface-v0.1.3-2026-02-10#75fc8d6d18e716c5eb643f1bd483a2de6746bbd2"
@@ -8605,6 +8930,11 @@ source = "git+https://github.com/matter-labs/zksync-os?tag=v0.3.2-interface-v0.1
 name = "modexp"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0#69bc430549e88f9264066d14f2001707572c5d33"
+
+[[package]]
+name = "modexp"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
 
 [[package]]
 name = "modular-bitfield"
@@ -9398,6 +9728,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oracle_provider"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
+dependencies = [
+ "riscv_transpiler 0.1.0 (git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3)",
+ "zk_ee 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+]
+
+[[package]]
 name = "ordered-float"
 version = "2.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9430,10 +9769,23 @@ version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9863ad85fa8f4460f9c48cb909d38a0d689dba1f6f6988a5e3e0d31071bcd4b"
 dependencies = [
- "ecdsa",
- "elliptic-curve",
- "primeorder",
+ "ecdsa 0.16.9",
+ "elliptic-curve 0.13.8",
+ "primeorder 0.13.6",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "p256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
+dependencies = [
+ "ecdsa 0.17.0",
+ "elliptic-curve 0.14.3",
+ "primefield",
+ "primeorder 0.14.0",
+ "sha2 0.11.0",
 ]
 
 [[package]]
@@ -9698,7 +10050,7 @@ version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8ffb9f10fa047879315e6625af03c164b16962a5368d724ed16323b68ace47f"
 dependencies = [
- "der",
+ "der 0.7.10",
  "pkcs8",
  "spki",
 ]
@@ -9709,7 +10061,7 @@ version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
 dependencies = [
- "der",
+ "der 0.7.10",
  "spki",
 ]
 
@@ -9861,13 +10213,15 @@ dependencies = [
 
 [[package]]
 name = "prefix-trie"
-version = "0.8.4"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cf6e3177f0684016a5c209b00882e15f8bdd3f3bb48f0491df10cd102d0c6e7"
+checksum = "77fe9ec8fb906114b52bc2e9aa142ac11817d0fcd33a32fb2feb94d823ad9a4d"
 dependencies = [
+ "array-const-fn-init",
  "either",
  "ipnet",
  "num-traits",
+ "smallvec",
 ]
 
 [[package]]
@@ -9881,12 +10235,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "primefield"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
+dependencies = [
+ "crypto-bigint 0.7.12",
+ "crypto-common 0.2.1",
+ "ff 0.14.0",
+ "rand_core 0.10.1",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "primeorder"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353e1ca18966c16d9deb1c69278edbc5f194139612772bd9537af60ac231e1e6"
 dependencies = [
- "elliptic-curve",
+ "elliptic-curve 0.13.8",
+]
+
+[[package]]
+name = "primeorder"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
+dependencies = [
+ "elliptic-curve 0.14.3",
+ "primefield",
+ "wnaf",
 ]
 
 [[package]]
@@ -10313,15 +10692,16 @@ dependencies = [
 
 [[package]]
 name = "quinn-proto"
-version = "0.11.15"
+version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fcb935c5bec503c2f0e306bdd3e58bb9029dcb14fa8d9ac76e3a5256ac0763e"
+checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "getrandom 0.3.3",
+ "getrandom 0.4.2",
  "lru-slab",
- "rand 0.9.5",
+ "rand 0.10.1",
+ "rand_pcg",
  "ring",
  "rustc-hash 2.1.1",
  "rustls",
@@ -10335,16 +10715,16 @@ dependencies = [
 
 [[package]]
 name = "quinn-udp"
-version = "0.5.14"
+version = "0.5.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "addec6a0dcad8a8d96a771f815f0eaf55f9d1805756410b39f5fa81332574cbd"
+checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
 dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
  "socket2 0.6.3",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10452,6 +10832,15 @@ name = "rand_core"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "rand_pcg"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
+dependencies = [
+ "rand_core 0.10.1",
+]
 
 [[package]]
 name = "rand_xorshift"
@@ -10724,7 +11113,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "webpki-roots 1.0.2",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -12216,8 +12605,8 @@ dependencies = [
  "blst",
  "c-kzg",
  "cfg-if",
- "k256",
- "p256",
+ "k256 0.13.4",
+ "p256 0.13.2",
  "revm-context-interface",
  "revm-primitives",
  "ripemd 0.2.0",
@@ -12258,6 +12647,16 @@ checksum = "f8dd2a808d456c4a54e300a23e9f5a67e122c3024119acbfd73e3bf664491cb2"
 dependencies = [
  "hmac 0.12.1",
  "subtle",
+]
+
+[[package]]
+name = "rfc6979"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
+dependencies = [
+ "crypto-bigint 0.7.12",
+ "hmac 0.13.0",
 ]
 
 [[package]]
@@ -12445,6 +12844,26 @@ dependencies = [
 [[package]]
 name = "riscv_transpiler"
 version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3#4f9464a3252e11c8c7f5cb4e355fff59117492b3"
+dependencies = [
+ "blake2s_u32 0.1.0 (git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3)",
+ "capstone",
+ "common_constants 0.1.0 (git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3)",
+ "cs 0.1.0 (git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3)",
+ "dynasmrt",
+ "field 0.1.0 (git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3)",
+ "keccak 0.1.6",
+ "riscv-decode",
+ "ruint",
+ "seq-macro",
+ "serde",
+ "serde-big-array",
+ "worker 0.1.0 (git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3)",
+]
+
+[[package]]
+name = "riscv_transpiler"
+version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-airbender?rev=73d69b5#73d69b5346b3c2350fa104a56ec4df78840cea99"
 dependencies = [
  "blake2s_u32 0.1.0 (git+https://github.com/matter-labs/zksync-airbender?rev=73d69b5)",
@@ -12550,7 +12969,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.6.4",
- "signature",
+ "signature 2.2.0",
  "spki",
  "subtle",
  "zeroize",
@@ -12709,22 +13128,22 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.0.8"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11181fbabf243db407ef8df94a6ce0b2f9a733bd8be4ad02b4eda9602296cac8"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.11.0",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
 name = "rustls"
-version = "0.23.42"
+version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c54fcab019b409d04215d3a17cb438fd7fbf192ee61461f20f4fe18704bc138"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -12785,7 +13204,7 @@ dependencies = [
  "security-framework 3.7.0",
  "security-framework-sys",
  "webpki-root-certs 0.26.11",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12805,8 +13224,8 @@ dependencies = [
  "rustls-webpki",
  "security-framework 3.7.0",
  "security-framework-sys",
- "webpki-root-certs 1.0.2",
- "windows-sys 0.61.2",
+ "webpki-root-certs 1.0.12",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -12817,9 +13236,9 @@ checksum = "f87165f0995f63a9fbeea62b64d10b4d9d8e78ec6d7d51fb2125fda7bb36788f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.13"
+version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61c429a8649f110dddef65e2a5ad240f747e85f7758a6bccc7e5777bd33f756e"
+checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -12983,11 +13402,25 @@ version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3e97a565f76233a6003f9f5c54be1d9c5bdfa3eccfb189469f11ec4901c47dc"
 dependencies = [
- "base16ct",
- "der",
+ "base16ct 0.2.0",
+ "der 0.7.10",
  "generic-array",
  "pkcs8",
  "serdect",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "sec1"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
+dependencies = [
+ "base16ct 1.0.0",
+ "ctutils",
+ "der 0.8.3",
+ "hybrid-array",
  "subtle",
  "zeroize",
 ]
@@ -13347,10 +13780,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.12.0",
  "itoa",
  "memchr",
@@ -13451,7 +13885,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a84f14a19e9a014bb9f4512488d9829a68e04ecabffb0f9904cd1ace94598177"
 dependencies = [
- "base16ct",
+ "base16ct 0.2.0",
  "serde",
 ]
 
@@ -13657,6 +14091,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+dependencies = [
+ "digest 0.11.3",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13728,9 +14172,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.15.1"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 dependencies = [
  "arbitrary",
  "serde",
@@ -13814,7 +14258,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -13861,7 +14305,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
- "der",
+ "der 0.7.10",
 ]
 
 [[package]]
@@ -13917,6 +14361,14 @@ version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0#69bc430549e88f9264066d14f2001707572c5d33"
 dependencies = [
  "zk_ee 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+]
+
+[[package]]
+name = "storage_models"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
+dependencies = [
+ "zk_ee 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
 ]
 
 [[package]]
@@ -14083,12 +14535,12 @@ dependencies = [
 
 [[package]]
 name = "system-configuration"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
 dependencies = [
  "bitflags 2.11.0",
- "core-foundation 0.9.4",
+ "core-foundation 0.10.1",
  "system-configuration-sys",
 ]
 
@@ -14164,12 +14616,26 @@ version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0#69bc430549e88f9264066d14f2001707572c5d33"
 dependencies = [
  "arrayvec",
- "cycle_marker 0.1.0",
+ "cycle_marker 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "evm_interpreter 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "paste",
  "ruint",
  "strum_macros",
  "zk_ee 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+]
+
+[[package]]
+name = "system_hooks"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
+dependencies = [
+ "arrayvec",
+ "cycle_marker 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "evm_interpreter 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "paste",
+ "ruint",
+ "strum_macros",
+ "zk_ee 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
 ]
 
 [[package]]
@@ -14220,7 +14686,7 @@ dependencies = [
  "getrandom 0.3.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -14464,9 +14930,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.52.3"
+version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fc7f01b389ac15039e4dc9531aa973a135d7a4135281b12d7c1bc79fd57fffe"
+checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
  "bytes",
  "libc",
@@ -14645,7 +15111,7 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
- "webpki-roots 1.0.2",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -15055,8 +15521,8 @@ checksum = "98a037f2b10b32ddabc83ac250e8a64b08df416b73615eb46bf503e6f3ef06f5"
 dependencies = [
  "base64 0.22.1",
  "hex",
- "k256",
- "p256",
+ "k256 0.13.4",
+ "p256 0.13.2",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
@@ -15174,7 +15640,17 @@ name = "u256"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0#69bc430549e88f9264066d14f2001707572c5d33"
 dependencies = [
- "delegated_u256",
+ "delegated_u256 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+ "ruint",
+ "serde",
+]
+
+[[package]]
+name = "u256"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
+dependencies = [
+ "delegated_u256 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
  "ruint",
  "serde",
 ]
@@ -15352,7 +15828,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "99ba1025f18a4a3fc3e9b48c868e9beb4f24f4b4b1a325bada26bd4119f46537"
 dependencies = [
  "base64 0.22.1",
- "der",
+ "der 0.7.10",
  "log",
  "native-tls",
  "percent-encoding",
@@ -15360,7 +15836,7 @@ dependencies = [
  "rustls-pki-types",
  "ureq-proto",
  "utf-8",
- "webpki-root-certs 1.0.2",
+ "webpki-root-certs 1.0.12",
 ]
 
 [[package]]
@@ -15377,14 +15853,15 @@ dependencies = [
 
 [[package]]
 name = "url"
-version = "2.5.7"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08bc136a29a3d1758e07a9cca267be308aeebf5cfd5a10f3f67ab2097683ef5b"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
  "percent-encoding",
  "serde",
+ "serde_derive",
 ]
 
 [[package]]
@@ -15816,14 +16293,14 @@ version = "0.26.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75c7f0ef91146ebfb530314f5f1d24528d7f0767efbfd31dce919275413e393e"
 dependencies = [
- "webpki-root-certs 1.0.2",
+ "webpki-root-certs 1.0.12",
 ]
 
 [[package]]
 name = "webpki-root-certs"
-version = "1.0.2"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e4ffd8df1c57e87c325000a3d6ef93db75279dc3a231125aac571650f22b12a"
+checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -15834,14 +16311,14 @@ version = "0.26.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
 dependencies = [
- "webpki-roots 1.0.2",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.2"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e8983c3ab33d6fb807cfcdad2491c4ea8cbc8ed839181c7dfd9c67c83e261b2"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -15884,7 +16361,7 @@ version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf221c93e13a30d793f7645a0e7762c55d169dbb0a49671918a2319d289b10bb"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -16526,6 +17003,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wnaf"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "795ca18b3fdb5e62bf982199278341ddcf7ebf7d32e25e212ad05d496e95f6fa"
+dependencies = [
+ "ff 0.14.0",
+ "group 0.14.0",
+ "hybrid-array",
+ "primefield",
+]
+
+[[package]]
 name = "worker"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-airbender?tag=v0.4.3-2026-02-10#22efe193608e0a6573f869af2580c11715847ba9"
@@ -16547,6 +17036,15 @@ dependencies = [
 name = "worker"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-airbender?tag=v0.6.0-rc.1#3f8f8e5440252ce55e0bf9b2b75810f2406166f7"
+dependencies = [
+ "num_cpus",
+ "rayon",
+]
+
+[[package]]
+name = "worker"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-airbender?rev=4f9464a3252e11c8c7f5cb4e355fff59117492b3#4f9464a3252e11c8c7f5cb4e355fff59117492b3"
 dependencies = [
  "num_cpus",
  "rayon",
@@ -16825,15 +17323,31 @@ name = "zk_ee"
 version = "0.1.0"
 source = "git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0#69bc430549e88f9264066d14f2001707572c5d33"
 dependencies = [
- "airbender-crypto",
+ "airbender-crypto 0.2.4 (git+https://github.com/matter-labs/airbender-platform?tag=v0.2.4)",
  "arrayvec",
  "cfg-if",
- "cycle_marker 0.1.0",
+ "cycle_marker 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
  "paste",
  "ruint",
  "serde",
  "strum_macros",
- "u256",
+ "u256 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+]
+
+[[package]]
+name = "zk_ee"
+version = "0.1.0"
+source = "git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d#9b8fa91207716f7e655d9cc58abbeb3420ccd12d"
+dependencies = [
+ "airbender-crypto 0.2.4 (git+https://github.com/syscoin/airbender-platform?rev=aedd616f8dd49d448099271c284e9df21d489e49)",
+ "arrayvec",
+ "cfg-if",
+ "cycle_marker 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
+ "paste",
+ "ruint",
+ "serde",
+ "strum_macros",
+ "u256 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
 ]
 
 [[package]]
@@ -16943,6 +17457,7 @@ dependencies = [
  "blake2",
  "secrecy",
  "semver 1.0.26",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.17",
  "tokio",
@@ -17323,6 +17838,7 @@ dependencies = [
  "forward_system 0.1.0 (git+https://github.com/matter-labs/zksync-os?tag=v0.2.10-interface-v0.1.3-2026-02-10)",
  "forward_system 0.1.0 (git+https://github.com/matter-labs/zksync-os?tag=v0.3.2-interface-v0.1.3)",
  "forward_system 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+ "forward_system 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
  "reqwest 0.12.28",
  "tempfile",
  "test-casing",
@@ -17340,11 +17856,15 @@ dependencies = [
  "alloy",
  "anyhow",
  "basic_system 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+ "basic_system 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
  "forward_system 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+ "forward_system 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
  "tracing",
  "vise",
  "zk_ee 0.1.0 (git+https://github.com/matter-labs/zksync-os.git?tag=v0.4.0)",
+ "zk_ee 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=9b8fa91207716f7e655d9cc58abbeb3420ccd12d)",
  "zksync_os_batch_types",
+ "zksync_os_contract_interface",
  "zksync_os_interface",
  "zksync_os_merkle_tree",
  "zksync_os_storage_api",
@@ -17432,7 +17952,7 @@ dependencies = [
  "crc32c",
  "google-cloud-gax",
  "google-cloud-kms-v1",
- "k256",
+ "k256 0.13.4",
  "serde_json",
  "tokio",
  "tracing",
@@ -17783,6 +18303,7 @@ dependencies = [
  "basic_system 0.1.0 (git+https://github.com/matter-labs/zksync-os?tag=v0.2.10-interface-v0.1.3-2026-02-10)",
  "basic_system 0.1.0 (git+https://github.com/matter-labs/zksync-os?tag=v0.3.2-interface-v0.1.3)",
  "bincode 2.0.1",
+ "bitcoin_da_client",
  "blake2",
  "clap",
  "execution_utils 0.1.0 (git+https://github.com/matter-labs/zksync-airbender?tag=v0.5.2-2026-02-10)",
@@ -17802,6 +18323,7 @@ dependencies = [
  "reth-tasks",
  "riscv_transpiler 0.1.0 (git+https://github.com/matter-labs/zksync-airbender?tag=v0.6.0-rc.1)",
  "rustls",
+ "secrecy",
  "semver 1.0.26",
  "serde",
  "serde_json",
@@ -18009,27 +18531,27 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zstd"
-version = "0.13.3"
+version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
 dependencies = [
  "zstd-safe",
 ]
 
 [[package]]
 name = "zstd-safe"
-version = "7.2.4"
+version = "7.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f49c4d5f0abb602a93fb8736af2a4f4dd9512e36f7f570d66e65ff867ed3b9d"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.0.15+zstd.1.5.7"
+version = "2.2.0+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb81183ddd97d0c74cedf1d50d85c8d08c1b8b68ee863bdee9e706eedba1a237"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

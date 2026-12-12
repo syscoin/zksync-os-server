@@ -161,5 +161,6 @@ pub fn zk_spec_version(execution_version: ExecutionVersion) -> Option<ZkSpecId> 
         }
         ExecutionVersion::V4 | ExecutionVersion::V5 => Some(ZkSpecId::AtlasV2),
         ExecutionVersion::V6 | ExecutionVersion::V7 => Some(ZkSpecId::AtlasV3),
+        ExecutionVersion::V8 => Some(ZkSpecId::AtlasV4),
     }
 }

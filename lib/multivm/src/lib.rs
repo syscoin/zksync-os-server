@@ -7,6 +7,7 @@ use zk_os_forward_system_0_0_28::run::RunBlockForward as RunBlockForwardV3;
 use zk_os_forward_system_0_1_2::run::RunBlockForward as RunBlockForwardV4;
 use zk_os_forward_system_0_2_10::run::RunBlockForward as RunBlockForwardV5;
 use zk_os_forward_system_0_4_0::run::RunBlockForward as RunBlockForwardV7;
+use zk_os_forward_system_0_5_6::run::RunBlockForward as RunBlockForwardV8;
 use zksync_os_interface::error::InvalidTransaction;
 use zksync_os_interface::tracing::{AnyTracer, AnyTxValidator};
 use zksync_os_interface::traits::{
@@ -160,6 +161,26 @@ pub fn run_block<
                 .map_err(|err| anyhow::anyhow!(err))
                 .map(|o| into_pubdata_used_block_output!(o))
         }
+        ExecutionVersion::V8 => {
+            let chain_config = zksync_os_native_pig::v33_chain_config(block_context.chain_id)?;
+            let object = RunBlockForwardV8 {
+                fri_verifier_artifacts: None,
+            };
+            object
+                .run_block(
+                    chain_config,
+                    block_context,
+                    storage,
+                    preimage_source,
+                    tx_source,
+                    NoFriProofSidecar,
+                    tx_result_callback,
+                    tracer,
+                    validator,
+                )
+                .map_err(|err| anyhow::anyhow!(err))
+                .map(|o| into_pubdata_used_block_output!(o))
+        }
     }?;
     output.assert_pubdata_form_for_execution(execution_version);
     Ok(output)
@@ -242,6 +263,23 @@ pub fn simulate_tx<
         ExecutionVersion::V7 => {
             let chain_config = zksync_os_native_pig::v32_chain_config(block_context.chain_id)?;
             let object = RunBlockForwardV7 {
+                fri_verifier_artifacts: None,
+            };
+            object
+                .simulate_tx(
+                    chain_config,
+                    transaction,
+                    block_context,
+                    storage,
+                    preimage_source,
+                    tracer,
+                    validator,
+                )
+                .map_err(|err| anyhow::anyhow!(err))
+        }
+        ExecutionVersion::V8 => {
+            let chain_config = zksync_os_native_pig::v33_chain_config(block_context.chain_id)?;
+            let object = RunBlockForwardV8 {
                 fri_verifier_artifacts: None,
             };
             object

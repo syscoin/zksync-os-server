@@ -73,7 +73,7 @@ impl BlockOutput {
                     "execution version {execution_version:?} must emit full pubdata bytes",
                 );
             }
-            ExecutionVersion::V7 => {
+            ExecutionVersion::V7 | ExecutionVersion::V8 => {
                 assert!(
                     matches!(&self.pubdata, BlockPubdata::Length(..)),
                     "execution version {execution_version:?} must emit length-only pubdata",

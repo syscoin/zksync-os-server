@@ -168,7 +168,7 @@ impl<T: L2Subpool> Pool<T> {
     /// Also provides upgrade information is there is one (which is not necessarily accompanied by
     /// an upgrade transaction).
     ///
-    /// `include_interop_traffic` gates both interop-root and interop-fee system transactions; it
+    /// The active protocol gates both interop-root and interop-fee system transactions; it
     /// must only be enabled once the active protocol version supports L1-based interop. When it is
     /// disabled, watched roots stay queued so a protocol upgrade can enable them without restarting
     /// the watcher.
@@ -177,13 +177,17 @@ impl<T: L2Subpool> Pool<T> {
     pub async fn best_transactions_stream<'a>(
         &'a mut self,
         next_interop_tx_allowed_after: Instant,
-        include_interop_traffic: bool,
+        active_protocol: &ProtocolSemanticVersion,
     ) -> Option<StreamOutcome<'a>> {
+        let include_interop_traffic = active_protocol.supports_l1_interop();
         let mut upgrade_info_stream = self.upgrade_subpool.upgrade_info_stream().await;
 
         let interop_root_stream = tokio_stream::StreamExt::peekable(
             self.interop_roots_subpool
-                .interop_transactions_with_delay(next_interop_tx_allowed_after)
+                .interop_transactions_with_delay(
+                    next_interop_tx_allowed_after,
+                    active_protocol.minor >= 33,
+                )
                 .await,
         );
 
