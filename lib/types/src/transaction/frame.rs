@@ -328,7 +328,7 @@ mod tests {
     use zksync_os_interface::traits::EncodedTx;
     #[test]
     fn exact_final_fee_preserves_tight_cap_and_nonintegral_average() {
-        use alloy::rlp::{Encodable, PayloadView};
+        use alloy::rlp::PayloadView;
         let original = alloy::hex::decode(
             include_str!("../../tests/fixtures/eip8141-proxy-install.hex").trim(),
         )
