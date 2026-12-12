@@ -1,0 +1,107 @@
+name: Native frame account
+on:
+  pull_request:
+    paths:
+      - contracts/yul/pali/**
+      - contracts/src/pali/**
+      - contracts/test/**
+      - contracts/test-frame-account.sh
+      - .github/workflows/native-frame-account.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  account-recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: foundry-rs/foundry-toolchain@b00af27efadbc7b4ca8b82abbd903b17cc874d2a # v1.9.0
+        with:
+          version: v1.7.1
+      - name: Check the Solidity compiler and run the account tests
+        run: |
+          export SOLC="$RUNNER_TEMP/solc-0.8.28"
+          curl --fail --silent --show-error --location \
+            https://raw.githubusercontent.com/ethereum/solc-bin/gh-pages/linux-amd64/solc-linux-amd64-v0.8.28+commit.7893614a \
+            --output "$SOLC"
+          echo "9a0fb7e0db2c0641dbae1c5cc645dc686820c83af516226abb1c0a2f76636f25  $SOLC" | sha256sum --check
+          chmod +x "$SOLC"
+          contracts/test-frame-account.sh
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ethereum/execution-specs
+          ref: 4e1f4b2e6ffb207fdbb9dc57d4ceff126554f173
+          path: reference-eels
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: syscoin/pali-wallet
+          ref: dd7494c10146e9f8dec7a33b0ca7616887ce4560
+          path: reference-wallet
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/shrincs-dev
+            source/wallet
+      - name: Execute Pali transactions on the pinned Ethereum reference VM
+        run: |
+          export SOLC="$RUNNER_TEMP/solc-0.8.28"
+          python3 -m venv "$RUNNER_TEMP/uv"
+          "$RUNNER_TEMP/uv/bin/pip" install uv==0.13.13
+          (cd reference-eels && "$RUNNER_TEMP/uv/bin/uv" sync --frozen --no-default-groups)
+          export EELS_PYTHON="$PWD/reference-eels/.venv/bin/python"
+
+          # The offline fixture generator imports only ethers. Use the wallet's
+          # locked tarballs without installing its browser or mobile application.
+          deps="$RUNNER_TEMP/frame-wallet-deps"
+          mkdir "$deps"
+          cp reference-wallet/yarn.lock "$deps/"
+          node -e 'let {ethers} = require("./reference-wallet/package.json").dependencies; process.stdout.write(JSON.stringify({dependencies:{ethers}}))' > "$deps/package.json"
+          yarn --cwd "$deps" install --frozen-lockfile --ignore-scripts --non-interactive
+          ln -s "$deps/node_modules" reference-wallet/node_modules
+          "$EELS_PYTHON" contracts/test/eels/run.py --emit-template "$SOLC" > "$RUNNER_TEMP/account-template.hex"
+          hash=$(cast keccak "$(cat "$RUNNER_TEMP/account-template.hex")")
+          node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
+            "$RUNNER_TEMP/account-template.hex" "$hash" --proxy > "$RUNNER_TEMP/native-frames.json"
+          contracts/test/eels/run.sh "$RUNNER_TEMP/native-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-node-fixture.json"
+          echo "98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef  $RUNNER_TEMP/native-node-fixture.json" | sha256sum --check
+          node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
+            "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-value > "$RUNNER_TEMP/value-frames.json"
+          contracts/test/eels/run.sh "$RUNNER_TEMP/value-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-value-fixture.json"
+          echo "b2cc63b0b21cf636bdc6aa4b42684a31372caa57f1385316d5f17d4ab5ec4fe8  $RUNNER_TEMP/native-value-fixture.json" | sha256sum --check
+          node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
+            "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-priced > "$RUNNER_TEMP/priced-frames.json"
+          contracts/test/eels/run.sh "$RUNNER_TEMP/priced-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-priced-fixture.json"
+          echo "087d97da2daa6ae6d94373ca1d2c2b56cf41acbc4c16ceccb86e6f0f53e5d903  $RUNNER_TEMP/native-priced-fixture.json" | sha256sum --check
+          node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
+            "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-priced-value > "$RUNNER_TEMP/priced-value-frames.json"
+          contracts/test/eels/run.sh "$RUNNER_TEMP/priced-value-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-priced-value-fixture.json"
+          echo "e548260418c564f6756b88465d1dd4f8b25501ba40caf78332506c1b791477f7  $RUNNER_TEMP/native-priced-value-fixture.json" | sha256sum --check
+      - name: Save the verified node fixture
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-frame-node-fixture
+          path: ${{ runner.temp }}/native-node-fixture.json
+          if-no-files-found: error
+      - name: Save the verified value transfers
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: native-frame-value-fixture
+          path: ${{ runner.temp }}/native-value-fixture.json
+          if-no-files-found: error
+      - name: Save the higher-fee transfers
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: native-frame-priced-fixture
+          path: ${{ runner.temp }}/native-priced-fixture.json
+          if-no-files-found: error
+      - name: Save the verified funded, priced transfers
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: native-frame-priced-value-fixture
+          path: ${{ runner.temp }}/native-priced-value-fixture.json
+          if-no-files-found: error
