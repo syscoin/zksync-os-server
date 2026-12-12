@@ -28,9 +28,15 @@ mod batch_deadline_policy;
 mod direct_gkr;
 pub use direct_gkr::{export_job, write_worker_input};
 mod direct_poda;
+pub(crate) mod direct_queue;
 mod direct_range;
 mod seal_criteria;
 pub mod util;
+
+type Pending = (
+    BatchForSigning<ProverInput>,
+    Option<zksync_os_batch_types::SyscoinPodaBlobs>,
+);
 
 /// Set of fields to define batcher's behavior on startup (when to replay, when to produce, etc.)
 pub struct BatcherStartupConfig {
@@ -52,6 +58,8 @@ pub struct Batcher<ReadState> {
     pub sl_chain_id: u64,
     pub chain_address: Address,
     pub pubdata_limit_bytes: u64,
+    pub(crate) direct_queue: Option<std::sync::Arc<direct_queue::DirectQueue>>,
+    pub(crate) last_proved_batch: u64,
     pub batcher_config: BatcherConfig,
     pub pubdata_mode: PubdataMode,
     pub sidecar_sender: mpsc::Sender<BlobTransactionSidecar>,
@@ -70,9 +78,45 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> PipelineComponent
     const COMPONENT_ID: zksync_os_pipeline::ComponentId = zksync_os_pipeline::ComponentId::Batcher;
 
     async fn run(
-        mut self,
-        mut input: PeekableReceiver<Self::Input>,
+        self,
+        input: PeekableReceiver<Self::Input>,
         output: mpsc::Sender<Self::Output>,
+        state_reporter: ComponentStateReporter,
+    ) -> anyhow::Result<()> {
+        if self.direct_queue.is_none() {
+            return self
+                .collect_batches(input, None, &output, state_reporter)
+                .await;
+        }
+        // Let workers start subsequent jobs during a ChainLock wait. Wallet publication,
+        // finality checks and release into batch verification remain strictly ordered.
+        let (tx, mut rx) = mpsc::channel::<Pending>(8);
+        let deployment = self.batcher_config.direct_poda_rehearsal.clone();
+        let publish = async {
+            while let Some((batch, blobs)) = rx.recv().await {
+                if let Some(blobs) = blobs {
+                    let config = deployment.as_ref().context("missing PoDA deployment")?;
+                    direct_poda::publish(config, &batch.batch.batch_info.operator_da_input, &blobs)
+                        .await?;
+                }
+                output.send_and_record(batch, &state_reporter)?;
+            }
+            anyhow::Ok(())
+        };
+        tokio::try_join!(
+            self.collect_batches(input, Some(tx), &output, state_reporter.clone()),
+            publish
+        )?;
+        Ok(())
+    }
+}
+
+impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
+    async fn collect_batches(
+        mut self,
+        mut input: PeekableReceiver<ProverBlock>,
+        pending: Option<mpsc::Sender<Pending>>,
+        output: &mpsc::Sender<BatchForSigning<ProverInput>>,
         state_reporter: ComponentStateReporter,
     ) -> anyhow::Result<()> {
         // We use last executed batch as the starting point. Next immediate batch we process will be
@@ -129,7 +173,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> PipelineComponent
             state_reporter.enter_state(GenericComponentState::Active);
 
             let recreated;
-            let batch_envelope =
+            let (batch_envelope, publication) =
                 if prev_batch_info.batch_number < self.startup_config.last_committed_batch {
                     let committed_batch = self
                         .committed_batch_provider
@@ -155,7 +199,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> PipelineComponent
                         return Ok(());
                     };
                     recreated = true;
-                    batch_envelope
+                    (batch_envelope, None)
                 } else {
                     let Some(batch_envelope) = self
                         .create_batch(&mut input, &prev_batch_info, &state_reporter)
@@ -204,18 +248,23 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> PipelineComponent
             {
                 tracing::warn!(%err, "failed to send blob sidecar to gas adjuster");
             }
-            output.send_and_record(batch_envelope, &state_reporter)?;
+            // A batch without new blobs must still follow earlier publications.
+            if let Some(tx) = &pending {
+                tx.send((batch_envelope, publication))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("publication queue closed"))?;
+            } else {
+                output.send_and_record(batch_envelope, &state_reporter)?;
+            }
         }
     }
-}
 
-impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
     async fn create_batch(
         &mut self,
         block_receiver: &mut PeekableReceiver<ProverBlock>,
         prev_batch_info: &StoredBatchInfo,
         state_reporter: &ComponentStateReporter,
-    ) -> anyhow::Result<Option<BatchForSigning<ProverInput>>> {
+    ) -> anyhow::Result<Option<Pending>> {
         let mut deadline = BatchDeadline::default();
         let mut timer: Option<(u64, Pin<Box<Sleep>>)> = None;
 
@@ -245,7 +294,11 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                 /* ---------- collect blocks ---------- */
                should_seal = block_receiver.peek_recv(|item| {
                     // determine if the block fits into the current batch
-                    accumulator.clone().add(&item.output, &item.record).should_seal()
+                    let mut candidate = accumulator.clone();
+                    candidate.add(&item.output, &item.record);
+                    candidate.should_seal()
+                        || (replay.is_none() && item.record.protocol_version.is_direct_poda_v33()
+                            && candidate.exceeds_direct_budget())
                 }) => {
                     state_reporter.enter_state(GenericComponentState::Active);
                     match should_seal {
@@ -355,7 +408,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
         let batch_envelope = self
             .seal_batch_blocking(blocks, prev_batch_info.clone(), batch_number, pubdata_mode)
             .await?;
-        Ok(Some(batch_envelope))
+        Ok(Some((batch_envelope, None)))
     }
 
     async fn seal_direct_batch(
@@ -365,7 +418,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
         batch_number: u64,
         pubdata_mode: PubdataMode,
         committed: Option<alloy::primitives::B256>,
-    ) -> anyhow::Result<BatchForSigning<ProverInput>> {
+    ) -> anyhow::Result<Pending> {
         let deployment = self
             .batcher_config
             .direct_poda_rehearsal
@@ -392,7 +445,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
         let tree = self.merkle_tree.clone();
         let worker = deployment.gkr_worker.clone();
         let core_genesis = deployment.core_genesis_hash;
-        let (envelope, publication) = tokio::task::spawn_blocking(move || {
+        let (mut envelope, publication, job) = tokio::task::spawn_blocking(move || {
             let (batch, publication, statement, words) = direct_poda::seal(
                 &blocks,
                 &previous,
@@ -429,17 +482,20 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                     .number,
             )?;
             let multichain_root = zksync_os_storage_api::read_multichain_root(view);
-            if let Some(worker) = &worker {
-                direct_gkr::export_job(
-                    worker,
-                    core_genesis,
-                    diamond,
-                    &previous,
-                    &batch,
-                    statement,
-                    &words,
-                )?;
-            }
+            let job = worker
+                .as_ref()
+                .map(|worker| {
+                    direct_gkr::export_job(
+                        worker,
+                        core_genesis,
+                        diamond,
+                        &previous,
+                        &batch,
+                        statement,
+                        &words,
+                    )
+                })
+                .transpose()?;
             let envelope = batch_builder::finish_envelope(
                 &blocks,
                 previous,
@@ -448,24 +504,32 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                 pubdata_mode,
                 None,
                 multichain_root,
-                ProverInput::Real(words),
+                ProverInput::DirectGkr(None),
             )?;
-            anyhow::Ok((envelope, publication))
+            anyhow::Ok((envelope, publication, job))
         })
         .await??;
-        if committed.is_none() {
+        if let Some(job) = job {
+            if batch_number > self.last_proved_batch {
+                let queue = self.direct_queue.as_ref().context("missing direct queue")?;
+                envelope.data = ProverInput::DirectGkr(Some(queue.announce(&job).await?));
+            }
+        } else {
+            anyhow::ensure!(
+                committed.is_none(),
+                "direct batch replay requires a GKR receipt worker"
+            );
             direct_poda::publish(
                 deployment,
                 &envelope.batch.batch_info.operator_da_input,
                 &publication,
             )
             .await?;
+            anyhow::bail!(
+                "direct PoDA rehearsal completed; a GKR receipt worker is required for settlement"
+            );
         }
-        anyhow::ensure!(
-            deployment.gkr_worker.is_some(),
-            "direct PoDA rehearsal completed; a GKR receipt worker is required for settlement"
-        );
-        Ok(envelope)
+        Ok((envelope, committed.is_none().then_some(publication)))
     }
 
     /// Runs [`batch_builder::seal_batch`] on a blocking thread: sealing runs batch PIG
@@ -551,7 +615,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
         );
 
         if blocks[0].record.protocol_version.is_direct_poda_v33() {
-            let envelope = self
+            let (envelope, _) = self
                 .seal_direct_batch(
                     blocks,
                     prev_batch_info,

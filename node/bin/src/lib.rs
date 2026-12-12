@@ -1517,21 +1517,26 @@ async fn run_main_node_pipeline(
         config.prover_api_config.max_assigned_batch_range,
     );
 
-    let fri_proving_step = fri_proving_step.with_direct_receipts(
-        config
-            .batcher_config
-            .direct_poda_rehearsal
-            .as_ref()
-            .and_then(|deployment| {
-                deployment.gkr_worker.clone().map(|worker| {
-                    prover_api::direct_receipts::DirectReceipts::new(
-                        l1_provider.clone(),
-                        worker,
-                        deployment.settlement_chain_id,
-                    )
-                })
-            }),
-    );
+    let direct = config
+        .batcher_config
+        .direct_poda_rehearsal
+        .as_ref()
+        .and_then(|deployment| {
+            let worker = deployment.gkr_worker.clone()?;
+            let queue = batcher::direct_queue::DirectQueue::start(
+                &worker.job_directory,
+                config.prover_api_config.max_assigned_batch_range,
+            )
+            .expect("failed to initialize direct proving queue");
+            let receipts = prover_api::direct_receipts::DirectReceipts::new(
+                l1_provider.clone(),
+                worker,
+                deployment.settlement_chain_id,
+            );
+            Some((receipts, Arc::new(queue)))
+        });
+    let direct_queue = direct.as_ref().map(|(_, queue)| queue.clone());
+    let fri_proving_step = fri_proving_step.with_direct_receipts(direct);
 
     let (snark_proving_step, snark_job_manager) = SnarkProvingPipelineStep::new(
         config.prover_api_config.max_fris_per_snark,
@@ -1598,6 +1603,8 @@ async fn run_main_node_pipeline(
             disabled: !config.prover_input_generator_config.enable_input_generation,
         })
         .pipe(Batcher {
+            direct_queue,
+            last_proved_batch: node_state_on_startup.l1_state.last_proved_batch,
             startup_config: BatcherStartupConfig {
                 last_committed_batch: node_state_on_startup.l1_state.last_committed_batch,
                 last_executed_batch: node_state_on_startup.l1_state.last_executed_batch,

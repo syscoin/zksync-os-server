@@ -173,6 +173,13 @@ impl BatchInfoAccumulator {
         false
     }
 
+    // Retain the v32 multi-block pubdata headroom while admitting a full first block.
+    pub(super) fn exceeds_direct_budget(&self) -> bool {
+        self.block_count > 1000
+            || (self.block_count > 1
+                && self.pubdata_bytes.saturating_add(4096) > self.batch_pubdata_limit_bytes)
+    }
+
     pub fn report_accumulated_resources_to_metrics(&self) {
         BATCHER_METRICS
             .computational_native_used_per_batch
@@ -193,6 +200,21 @@ mod tests {
     use zksync_os_types::{
         BlockOutput, BlockPubdata, BlockStartCursors, ExecutionVersion, ProtocolSemanticVersion,
     };
+
+    #[test]
+    fn direct_budget_is_inclusive_and_preserves_first_block() {
+        let mut acc = BatchInfoAccumulator::new(10_000, 2_097_152, 1000);
+        acc.block_count = 1;
+        acc.pubdata_bytes = acc.batch_pubdata_limit_bytes;
+        assert!(!acc.exceeds_direct_budget());
+        acc.block_count = 2;
+        assert!(acc.exceeds_direct_budget());
+        acc.pubdata_bytes -= 4096;
+        acc.block_count = 1000;
+        assert!(!acc.exceeds_direct_budget());
+        acc.block_count += 1;
+        assert!(acc.exceeds_direct_budget());
+    }
 
     fn dummy_block_output(pubdata: BlockPubdata) -> BlockOutput {
         let header = Header {

@@ -1,0 +1,12 @@
+# Syscoin direct PoDA uses the v32 Edge workload. Deployment files and environment take priority.
+sequencer:
+  block_time: 2s
+  max_transactions_in_block: 1000
+  block_gas_limit: 100000000
+  block_pubdata_limit_bytes: 2097152
+batcher:
+  batch_timeout: 300s
+  tx_per_batch_limit: 10000
+prover_api:
+  enabled: false
+  max_assigned_batch_range: 256

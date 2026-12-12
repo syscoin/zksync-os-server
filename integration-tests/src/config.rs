@@ -1,4 +1,4 @@
-use smart_config::{ConfigRepository, ConfigSources};
+use smart_config::ConfigSources;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use zksync_os_server::config::{Config, build_external_config, load_config_file_sources};
@@ -88,6 +88,6 @@ async fn load_config_from_paths(config_paths: &[PathBuf]) -> Config {
     let mut config_sources = ConfigSources::default();
     load_config_file_sources(&mut config_sources, config_paths);
 
-    let config_repo = ConfigRepository::new(&config_schema).with_all(config_sources);
+    let config_repo = Config::repository(&config_schema, config_sources);
     build_external_config(config_repo).await
 }

@@ -186,15 +186,18 @@ impl<E, S> BatchEnvelope<E, S> {
 pub enum ProverInput {
     Real(Vec<u32>),
     Fake,
+    // The direct witness is already durable in the spool. Keep only its pending marker.
+    #[serde(skip)]
+    DirectGkr(Option<String>),
 }
 
 impl ProverInput {
     /// Returns the underlying witness words.
-    /// Panics if called on `Fake`.
+    /// Panics if the input has no in-memory witness.
     pub fn unwrap_real(&self) -> &[u32] {
         match self {
             ProverInput::Real(v) => v.as_slice(),
-            ProverInput::Fake => panic!("ProverInput::Fake has no witness data"),
+            ProverInput::Fake | ProverInput::DirectGkr(_) => panic!("no in-memory witness"),
         }
     }
 }

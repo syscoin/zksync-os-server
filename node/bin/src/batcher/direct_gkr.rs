@@ -57,7 +57,7 @@ pub fn write_worker_input(path: &Path, words: &[u32]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn file_digest(path: &Path) -> anyhow::Result<B256> {
+pub(super) fn file_digest(path: &Path) -> anyhow::Result<B256> {
     ensure!(
         fs::symlink_metadata(path)?.is_file(),
         "expected a regular GKR job file"

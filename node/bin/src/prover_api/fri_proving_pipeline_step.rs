@@ -8,6 +8,11 @@ use zksync_os_batch_types::batcher_model::{FriProof, ProverInput, SignedBatchEnv
 use zksync_os_observability::ComponentStateReporter;
 use zksync_os_pipeline::{PeekableReceiver, PipelineComponent, SendAndRecordExt};
 
+type DirectProver = (
+    super::direct_receipts::DirectReceipts,
+    Arc<crate::batcher::direct_queue::DirectQueue>,
+);
+
 /// Pipeline step that waits for batches to be FRI proved.
 ///
 /// This component:
@@ -22,17 +27,14 @@ use zksync_os_pipeline::{PeekableReceiver, PipelineComponent, SendAndRecordExt};
 /// - This pipeline step (adds jobs via add_job)
 pub struct FriProvingPipelineStep {
     last_proved_batch_number: u64,
-    direct_receipts: Option<super::direct_receipts::DirectReceipts>,
+    direct_receipts: Option<DirectProver>,
     fri_job_manager: Arc<FriJobManager>,
     batches_with_proof_receiver: mpsc::Receiver<SignedBatchEnvelope<FriProof>>,
 }
 
 impl FriProvingPipelineStep {
-    pub(crate) fn with_direct_receipts(
-        mut self,
-        checker: Option<super::direct_receipts::DirectReceipts>,
-    ) -> Self {
-        self.direct_receipts = checker;
+    pub(crate) fn with_direct_receipts(mut self, direct: Option<DirectProver>) -> Self {
+        self.direct_receipts = direct;
         self
     }
 
@@ -84,8 +86,11 @@ impl PipelineComponent for FriProvingPipelineStep {
             result = async {
                 while let Some(batch) = input.recv_and_record_picked(&state_reporter).await {
                     if batch.batch.batch_info.protocol_version.is_direct_poda_v33() {
-                        let checker = self.direct_receipts.as_ref().ok_or_else(|| anyhow::anyhow!("missing direct GKR receipt verifier"))?;
+                        let (checker, queue) = self.direct_receipts.as_ref().ok_or_else(|| anyhow::anyhow!("missing direct GKR receipt verifier"))?;
                         let receipt = checker.wait(&batch.batch).await?;
+                        if let ProverInput::DirectGkr(Some(name)) = &batch.data {
+                            queue.complete(name)?;
+                        }
                         output.send_and_record(batch.with_data(receipt), &state_reporter)?;
                     } else if batch.batch_number() > self.last_proved_batch_number {
                         tracing::info!(

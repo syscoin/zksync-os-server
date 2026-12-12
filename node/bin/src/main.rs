@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use reth_tasks::{Runtime, RuntimeBuilder, RuntimeConfig, TokioConfig};
-use smart_config::{ConfigRepository, ConfigSources, Environment};
+use smart_config::{ConfigSources, Environment};
 use std::sync::mpsc;
 use std::{path::Path, path::PathBuf, str::FromStr, time::Duration};
 use tempfile::TempDir;
@@ -172,7 +172,7 @@ async fn async_main() {
         .with_opentelemetry(Some(otlp))
         .build();
 
-    let config_repo = ConfigRepository::new(&config_schema).with_all(config_sources);
+    let config_repo = Config::repository(&config_schema, config_sources);
 
     // =========== handle the CLI subcommand if any ===========
     if let Some(cmd) = opt.cmd {

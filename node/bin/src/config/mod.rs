@@ -186,6 +186,24 @@ pub(crate) fn format_validation_errors(prefix: &str, errors: &[ValidationError])
 }
 
 impl Config {
+    /// Apply Edge defaults below explicit files and environment, including for CLI config output.
+    pub fn repository(schema: &ConfigSchema, sources: ConfigSources) -> ConfigRepository<'_> {
+        let repo = ConfigRepository::new(schema).with_all(sources.clone());
+        let direct = repo
+            .single::<BatcherConfig>()
+            .expect("missing batcher schema")
+            .parse()
+            .is_ok_and(|batcher| batcher.direct_poda_rehearsal.is_some());
+        if !direct {
+            return repo;
+        }
+        let defaults = serde_yaml::from_str(include_str!("syscoin-direct.yaml"))
+            .expect("invalid direct PoDA defaults");
+        ConfigRepository::new(schema)
+            .with(smart_config::Yaml::new("syscoin-direct.yaml", defaults).unwrap())
+            .with_all(sources)
+    }
+
     pub fn schema() -> ConfigSchema {
         let mut schema = ConfigSchema::default();
         schema
@@ -1463,8 +1481,8 @@ pub struct BatcherConfig {
     #[config(default_t = 60 * TimeUnit::Seconds)]
     pub batch_timeout: Duration,
 
-    /// Explicitly rehearse publication of the first new v33 batch. Only the Core DA wallet
-    /// is used. The node stops at the proof-sidecar boundary after observing ChainLock finality.
+    /// Direct Syscoin PoDA uses Edge batching defaults. Without a GKR worker, the node
+    /// stops after publishing the first new batch and observing ChainLock finality.
     #[config(nest)]
     pub direct_poda_rehearsal: Option<DirectPodaRehearsalConfig>,
 
@@ -1590,7 +1608,8 @@ pub struct ProverApiConfig {
     #[config(default_t = Duration::from_secs(300))]
     pub snark_job_timeout: Duration,
 
-    /// Max difference between the oldest and newest batch number being proven
+    /// Direct PoDA uses this as its maximum outstanding job count (1..=256).
+    /// For FRI, the maximum difference between the oldest and newest batch number being proven.
     /// If the difference is larger than this, provers will not be assigned new jobs - only retries.
     /// We use max range instead of length limit to avoid having one old batch stuck -
     /// otherwise GaplessCommitter's buffer would grow indefinitely.
@@ -2462,6 +2481,45 @@ mod tests {
 
     const TEST_SECRET_KEY: &str =
         "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+    #[test]
+    fn edge_defaults_are_direct_only_and_respect_overrides() {
+        let schema = Config::schema();
+        let mut sources = ConfigSources::default();
+        let read = |sources| {
+            let repo = Config::repository(&schema, sources);
+            let seq = repo.single::<SequencerConfig>().unwrap().parse().unwrap();
+            let batch = repo.single::<BatcherConfig>().unwrap().parse().unwrap();
+            let api = repo.single::<ProverApiConfig>().unwrap().parse().unwrap();
+            (
+                seq.block_time.as_millis(),
+                seq.block_pubdata_limit_bytes,
+                batch.batch_timeout.as_secs(),
+                api.max_assigned_batch_range,
+            )
+        };
+        assert_eq!(read(sources.clone()), (250, 110_000, 60, 10));
+        let deployment = serde_json::json!({
+            "batcher": { "direct_poda_rehearsal": {
+                "rpc_url": "http://localhost", "rpc_user": "test", "rpc_password": "test",
+                "wallet_name": "da", "publication_journal": "/tmp/da",
+                "core_genesis_hash": TEST_SECRET_KEY, "settlement_chain_id": 57
+            }}
+        });
+        sources.push(smart_config::Json::new(
+            "deployment.json",
+            deployment.as_object().unwrap().clone(),
+        ));
+        assert_eq!(read(sources.clone()), (2000, 2_097_152, 300, 256));
+        sources.push(Environment::from_iter(
+            "",
+            [
+                ("SEQUENCER_BLOCK_TIME", "1s"),
+                ("PROVER_API_MAX_ASSIGNED_BATCH_RANGE", "4"),
+            ],
+        ));
+        assert_eq!(read(sources), (1000, 2_097_152, 300, 4));
+    }
 
     #[test]
     fn historical_l1_operator_key_reloads_with_the_same_address_and_hex() {
