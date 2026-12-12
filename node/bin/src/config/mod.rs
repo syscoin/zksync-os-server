@@ -1490,9 +1490,25 @@ pub struct ProverInputGeneratorConfig {
     pub enable_input_generation: bool,
 }
 
+#[derive(Clone, Debug, DescribeConfig, DeserializeConfig, ConfigValidate)]
+pub struct DirectGkrWorkerConfig {
+    /// Existing private directory on the host serving GKR worker inputs.
+    pub job_directory: std::path::PathBuf,
+    /// SHA-256 of the release app.bin approved for this settlement verifier.
+    pub guest_sha256: alloy::primitives::B256,
+    /// Address of the receipt verifier installed on this chain's diamond.
+    pub adapter: alloy::primitives::Address,
+    /// Keccak-256 of the deployed adapter runtime, including its immutable values.
+    pub adapter_code_hash: alloy::primitives::B256,
+    /// Release verificationKeyHash of the adapter, binding its wrap verifier and program.
+    pub verification_key_hash: alloy::primitives::B256,
+}
+
 /// Core node and pre-funded wallet dedicated to a direct PoDA rehearsal.
 #[derive(Clone, Debug, DescribeConfig, DeserializeConfig, ConfigValidate)]
 pub struct DirectPodaRehearsalConfig {
+    #[config(nest)]
+    pub gkr_worker: Option<DirectGkrWorkerConfig>,
     /// Authenticated Syscoin Core RPC endpoint.
     pub rpc_url: String,
     /// Core RPC user.

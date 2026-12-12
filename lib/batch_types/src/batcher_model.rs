@@ -206,6 +206,7 @@ pub enum FriProof {
     // Marker for batches that were already proven on L1, so we don't need to prove them again
     AlreadySubmittedToL1,
     Real(RealFriProof),
+    DirectGkrReceipt { statement: B256, chain_config: B256 },
 }
 
 // V1 can be dropped if there testnet-alpha will be regenerated from scratch.
@@ -237,7 +238,9 @@ impl FriProof {
     pub fn proof(&self) -> Option<&[u8]> {
         match self {
             FriProof::Real(real) => Some(real.proof()),
-            FriProof::Fake | FriProof::AlreadySubmittedToL1 => None,
+            FriProof::Fake | FriProof::AlreadySubmittedToL1 | FriProof::DirectGkrReceipt { .. } => {
+                None
+            }
         }
     }
 }
@@ -256,6 +259,9 @@ impl Debug for FriProof {
         match self {
             FriProof::Fake => write!(f, "Fake"),
             FriProof::AlreadySubmittedToL1 => write!(f, "AlreadySubmittedToL1"),
+            FriProof::DirectGkrReceipt { statement, .. } => {
+                write!(f, "DirectGkrReceipt({statement})")
+            }
             FriProof::Real(_) => write!(
                 f,
                 "Real(proving_execution_version={:?}, len: {:?})",

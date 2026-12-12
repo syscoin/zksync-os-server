@@ -36,7 +36,6 @@ pub(crate) fn seal_batch<ReadState: ReadStateHistory>(
 ) -> anyhow::Result<BatchForSigning<ProverInput>> {
     let block_number_from = blocks.first().unwrap().record.block_context.block_number;
     let block_number_to = blocks.last().unwrap().record.block_context.block_number;
-    let last_block_hash = blocks.last().unwrap().output.header.hash();
     let protocol_version = blocks.first().unwrap().record.protocol_version.clone();
     let last_replay_record = &blocks.last().unwrap().record;
     let proving_version = ProvingVersion::try_from(protocol_version.clone())?;
@@ -129,6 +128,51 @@ pub(crate) fn seal_batch<ReadState: ReadStateHistory>(
         )
     };
 
+    // execution version should be the same for all the blocks, it is ensured by the seal criteria
+    let (batch_prover_input, legacy_pig_measurement) =
+        compute_batch_prover_input(blocks, proving_version, pubdata_mode, native_batch_run)?;
+    if let Some(measurement) = native_pig_measurement.or(legacy_pig_measurement) {
+        record_batch_pig_telemetry(BatchPigTelemetry {
+            batch_number,
+            chain_id,
+            first_block_number: block_number_from,
+            last_block_number: block_number_to,
+            proving_version,
+            mode: measurement.mode,
+            prover_input_words: measurement.prover_input_words,
+            computational_native_used: batch_computational_native_used,
+            elapsed: measurement.elapsed,
+        });
+    }
+
+    finish_envelope(
+        blocks,
+        prev_batch_info,
+        batch_info,
+        chain_address,
+        pubdata_mode,
+        blob_sidecar,
+        multichain_root,
+        batch_prover_input,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_envelope(
+    blocks: &[ProverBlock],
+    prev_batch_info: StoredBatchInfo,
+    batch_info: PendingBatchInfo,
+    chain_address: Address,
+    pubdata_mode: PubdataMode,
+    blob_sidecar: Option<alloy::consensus::BlobTransactionSidecar>,
+    multichain_root: alloy::primitives::B256,
+    batch_prover_input: ProverInput,
+) -> anyhow::Result<BatchForSigning<ProverInput>> {
+    let first = blocks.first().context("empty sealed batch")?;
+    let last = blocks.last().context("empty sealed batch")?;
+    let block_number_from = first.record.block_context.block_number;
+    let block_number_to = last.record.block_context.block_number;
+    let protocol_version = first.record.protocol_version.clone();
     let mut logs = Vec::new();
     let mut messages = Vec::new();
     for block in blocks {
@@ -147,23 +191,6 @@ pub(crate) fn seal_batch<ReadState: ReadStateHistory>(
                 }
             }
         }
-    }
-
-    // execution version should be the same for all the blocks, it is ensured by the seal criteria
-    let (batch_prover_input, legacy_pig_measurement) =
-        compute_batch_prover_input(blocks, proving_version, pubdata_mode, native_batch_run)?;
-    if let Some(measurement) = native_pig_measurement.or(legacy_pig_measurement) {
-        record_batch_pig_telemetry(BatchPigTelemetry {
-            batch_number,
-            chain_id,
-            first_block_number: block_number_from,
-            last_block_number: block_number_to,
-            proving_version,
-            mode: measurement.mode,
-            prover_input_words: measurement.prover_input_words,
-            computational_native_used: batch_computational_native_used,
-            elapsed: measurement.elapsed,
-        });
     }
 
     // Sanity check: all blocks in the batch should have the same protocol version
@@ -202,13 +229,18 @@ pub(crate) fn seal_batch<ReadState: ReadStateHistory>(
             blob_sidecar,
             first_block_number: block_number_from,
             last_block_number: block_number_to,
-            last_block_hash: Some(last_block_hash),
+            last_block_hash: Some(last.output.header.hash()),
             pubdata_mode,
             tx_count: blocks
                 .iter()
                 .map(|block| block.output.tx_results.len())
                 .sum(),
-            computational_native_used: Some(batch_computational_native_used),
+            computational_native_used: Some(
+                blocks
+                    .iter()
+                    .map(|b| b.output.computational_native_used)
+                    .sum(),
+            ),
             logs,
             messages,
             multichain_root,

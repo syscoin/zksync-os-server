@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, mpsc};
 use zksync_os_batch_types::{BatchSignature, PendingBatchInfo};
 use zksync_os_contract_interface::l1_discovery::{BatchVerificationSL, L1State};
 use zksync_os_merkle_tree::{MerkleTree, RocksDBWrapper};
-use zksync_os_native_pig::{NativeBatchBlock, generate_batch_run};
+use zksync_os_native_pig::{NativeBatchBlock, generate_batch_run, generate_syscoin_poda_batch_run};
 use zksync_os_network::{
     PeerVerifyBatch, PeerVerifyBatchResult, VerifyBatch, VerifyBatchOutcome, VerifyBatchResult,
 };
@@ -117,10 +117,14 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone>
         let multichain_root = read_multichain_root(state_view);
         let last_replay_record = &blocks.last().unwrap().record;
         let protocol_version = blocks.first().unwrap().record.protocol_version.clone();
-        let proving_version =
-            ProvingVersion::try_from(protocol_version.clone()).map_err(anyhow::Error::from)?;
+        let direct = protocol_version.is_direct_poda_v33();
+        let legacy_proving = if direct {
+            None
+        } else {
+            Some(ProvingVersion::try_from(protocol_version.clone()).map_err(anyhow::Error::from)?)
+        };
 
-        let (batch_info, _) = if proving_version >= ProvingVersion::V8 {
+        let batch_info = if direct || legacy_proving == Some(ProvingVersion::V8) {
             // Native batch PIG re-executes the whole batch - run it on a blocking
             // thread to avoid stalling the async runtime.
             let native_run_blocks = blocks.clone();
@@ -135,13 +139,17 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone>
                         tree_data: &block.tree,
                     })
                     .collect::<Vec<_>>();
-                generate_batch_run(
-                    proving_version,
-                    &native_blocks,
-                    &read_state,
-                    merkle_tree,
-                    pubdata_mode,
-                )
+                if direct {
+                    generate_syscoin_poda_batch_run(&native_blocks, &read_state, merkle_tree)
+                } else {
+                    generate_batch_run(
+                        ProvingVersion::V8,
+                        &native_blocks,
+                        &read_state,
+                        merkle_tree,
+                        pubdata_mode,
+                    )
+                }
             })
             .await
             .map_err(anyhow::Error::from)??;
@@ -152,21 +160,36 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone>
                 last_block_number = request.last_block_number,
                 block_count = blocks.len(),
                 ?protocol_version,
-                ?proving_version,
+                ?legacy_proving,
                 pubdata_mode = ?request.pubdata_mode,
                 prover_input_words = native_batch_run.prover_input.len(),
                 canonical_pubdata_bytes = native_batch_run.pubdata.len(),
                 "Using native batch PIG for batch verification",
             );
-            native_batch_run.build_batch_info(
-                request.batch_number,
-                request.first_block_number,
-                request.last_block_number,
-                request.pubdata_mode,
-                &protocol_version,
-                self.chain_id,
-                self.l1_state.l1_chain_id,
-            )?
+            if direct {
+                native_batch_run
+                    .seal_syscoin_poda_batch(
+                        &request.prev_commit_data,
+                        request.batch_number,
+                        request.first_block_number..=request.last_block_number,
+                        &protocol_version,
+                        self.chain_id,
+                        self.l1_state.l1_chain_id,
+                    )?
+                    .0
+            } else {
+                native_batch_run
+                    .build_batch_info(
+                        request.batch_number,
+                        request.first_block_number,
+                        request.last_block_number,
+                        request.pubdata_mode,
+                        &protocol_version,
+                        self.chain_id,
+                        self.l1_state.l1_chain_id,
+                    )?
+                    .0
+            }
         } else {
             PendingBatchInfo::build(
                 blocks
@@ -187,6 +210,7 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone>
                 &protocol_version,
                 &last_replay_record.block_context.block_hashes.0,
             )
+            .0
         };
 
         let expected_commit_data = normalized_commit_data(

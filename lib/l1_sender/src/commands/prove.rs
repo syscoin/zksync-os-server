@@ -52,9 +52,15 @@ pub fn direct_gkr_prove_call(
 }
 
 #[derive(Debug)]
+enum ProofPayload {
+    Legacy(SnarkProof),
+    Direct(Bytes),
+}
+
+#[derive(Debug)]
 pub struct ProofCommand {
     batches: Vec<SignedBatchEnvelope<FriProof>>,
-    proof: SnarkProof,
+    proof: ProofPayload,
 }
 
 impl ProofCommand {
@@ -63,7 +69,31 @@ impl ProofCommand {
             !batches.is_empty(),
             "ProofCommand must contain at least one batch"
         );
-        Self { batches, proof }
+        Self {
+            batches,
+            proof: ProofPayload::Legacy(proof),
+        }
+    }
+
+    pub fn direct(batch: SignedBatchEnvelope<FriProof>) -> anyhow::Result<Self> {
+        let FriProof::DirectGkrReceipt {
+            chain_config,
+            statement,
+        } = &batch.data
+        else {
+            anyhow::bail!("missing finalized direct GKR receipt")
+        };
+        let call = direct_gkr_prove_call(
+            batch.batch.chain_address,
+            &batch.batch.previous_stored_batch_info,
+            &batch.batch.batch_info,
+            *chain_config,
+            *statement,
+        )?;
+        Ok(Self {
+            batches: vec![batch],
+            proof: ProofPayload::Direct(call),
+        })
     }
 }
 
@@ -75,11 +105,15 @@ impl SendToL1 for ProofCommand {
     const PASSTHROUGH_STAGE: BatchExecutionStage = BatchExecutionStage::ProveL1Passthrough;
 
     fn solidity_call(&self, _operator: &Address) -> Bytes {
+        let proof = match &self.proof {
+            ProofPayload::Direct(call) => return call.clone(),
+            ProofPayload::Legacy(proof) => proof,
+        };
         proveBatchesSharedBridgeCall::new((
             self.batches.first().unwrap().batch.chain_address,
             U256::from(self.batches.first().unwrap().batch_number()),
             U256::from(self.batches.last().unwrap().batch_number()),
-            self.to_calldata_suffix().into(),
+            self.to_calldata_suffix(proof).into(),
         ))
         .abi_encode()
         .into()
@@ -209,7 +243,7 @@ impl ProofCommand {
         }
     }
 
-    fn to_calldata_suffix(&self) -> Vec<u8> {
+    fn to_calldata_suffix(&self, proof: &SnarkProof) -> Vec<u8> {
         let previous_batch_info = &self
             .batches
             .first()
@@ -222,7 +256,7 @@ impl ProofCommand {
             .map(|batch| batch.batch.batch_info.clone().into_stored())
             .collect();
         // todo: awful and temporary
-        let verifier_version = match self.proof.proving_execution_version() {
+        let verifier_version = match proof.proving_execution_version() {
             // Use default verifier for fake proofs.
             None => 0,
             Some(6) => 6,
@@ -263,7 +297,7 @@ impl ProofCommand {
 
         tracing::info!(">> public input: {}", public_input);
 
-        let proof: Vec<U256> = match &self.proof {
+        let proof: Vec<U256> = match proof {
             SnarkProof::Fake => {
                 vec![
                     // Fake proof type

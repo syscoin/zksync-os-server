@@ -22,11 +22,20 @@ use zksync_os_pipeline::{PeekableReceiver, PipelineComponent, SendAndRecordExt};
 /// - This pipeline step (adds jobs via add_job)
 pub struct FriProvingPipelineStep {
     last_proved_batch_number: u64,
+    direct_receipts: Option<super::direct_receipts::DirectReceipts>,
     fri_job_manager: Arc<FriJobManager>,
     batches_with_proof_receiver: mpsc::Receiver<SignedBatchEnvelope<FriProof>>,
 }
 
 impl FriProvingPipelineStep {
+    pub(crate) fn with_direct_receipts(
+        mut self,
+        checker: Option<super::direct_receipts::DirectReceipts>,
+    ) -> Self {
+        self.direct_receipts = checker;
+        self
+    }
+
     pub fn new(
         proof_storage: ProofStorage,
         last_proved_batch_number: u64,
@@ -46,6 +55,7 @@ impl FriProvingPipelineStep {
 
         let result = Self {
             last_proved_batch_number,
+            direct_receipts: None,
             fri_job_manager: fri_job_manager.clone(),
             batches_with_proof_receiver,
         };
@@ -73,7 +83,11 @@ impl PipelineComponent for FriProvingPipelineStep {
         tokio::select! {
             result = async {
                 while let Some(batch) = input.recv_and_record_picked(&state_reporter).await {
-                    if batch.batch_number() > self.last_proved_batch_number {
+                    if batch.batch.batch_info.protocol_version.is_direct_poda_v33() {
+                        let checker = self.direct_receipts.as_ref().ok_or_else(|| anyhow::anyhow!("missing direct GKR receipt verifier"))?;
+                        let receipt = checker.wait(&batch.batch).await?;
+                        output.send_and_record(batch.with_data(receipt), &state_reporter)?;
+                    } else if batch.batch_number() > self.last_proved_batch_number {
                         tracing::info!(
                             "Received batch for FRI proving: {:?}",
                             batch.batch_number()
