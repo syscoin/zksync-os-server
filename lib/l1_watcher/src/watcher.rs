@@ -267,7 +267,7 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         }
         let new_logs = if self.block_boundary == BlockBoundary::RequiredFinalized {
             // The shared cache can still hold logs from the previous latest head after a reorg.
-            self.provider.root().get_logs(&filter).await?
+            self.provider.uncached_mined_logs(&filter).await?
         } else {
             self.provider.get_logs(&filter).await?
         };

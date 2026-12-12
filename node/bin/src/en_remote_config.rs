@@ -3,7 +3,7 @@ use crate::main_node_client::MainNodeClient;
 use alloy::primitives::Address;
 use anyhow::Context;
 use std::sync::Arc;
-use zksync_os_genesis::{FileGenesisInputSource, GenesisInputSource};
+use zksync_os_genesis::{FileGenesisInputSource, GenesisInput, GenesisInputSource};
 
 /// Returns
 /// (bridgehub_address, bytecode_supplier_address, chain_id, genesis_input_source)
@@ -56,21 +56,15 @@ pub async fn load_remote_config(
         );
     }
 
-    let genesis_input_source = Arc::new(MainNodeGenesisInputSource::new(main_node_client.clone()));
-    if let Some(local_genesis_path) = en_local_genesis_config.genesis_input_path.clone() {
-        let remote_genesis_input = genesis_input_source.genesis_input().await?;
-        let local_genesis_input = FileGenesisInputSource::new(local_genesis_path)
-            .genesis_input()
-            .await?;
-
-        let remote_json = serde_json::to_string(&remote_genesis_input)?;
-        let local_json = serde_json::to_string(&local_genesis_input)?;
-
-        anyhow::ensure!(
-            local_genesis_input == remote_genesis_input,
-            "Genesis input mismatch: remote = {remote_json}, local = {local_json}",
-        );
-    }
+    let local = match en_local_genesis_config.genesis_input_path.clone() {
+        Some(path) => Some(FileGenesisInputSource::new(path).genesis_input().await?),
+        None => None,
+    };
+    let genesis_input_source = pinned_genesis_source(
+        Arc::new(MainNodeGenesisInputSource::new(main_node_client.clone())),
+        local,
+    )
+    .await?;
 
     Ok((
         remote_bridgehub_address,
@@ -78,6 +72,21 @@ pub async fn load_remote_config(
         remote_chain_id,
         genesis_input_source,
     ))
+}
+
+async fn pinned_genesis_source(
+    remote: Arc<dyn GenesisInputSource>,
+    local: Option<GenesisInput>,
+) -> anyhow::Result<Arc<dyn GenesisInputSource>> {
+    let Some(local) = local else {
+        return Ok(remote);
+    };
+    anyhow::ensure!(
+        remote.genesis_input().await? == local,
+        "Genesis input mismatch between local file and main node"
+    );
+    // Bootstrap and RPC must see the exact value that passed the pin check.
+    Ok(Arc::new(local))
 }
 
 #[derive(Debug)]
@@ -96,5 +105,36 @@ impl GenesisInputSource for MainNodeGenesisInputSource {
     async fn genesis_input(&self) -> anyhow::Result<zksync_os_genesis::GenesisInput> {
         let genesis = self.rpc_client.genesis_input().await?;
         Ok(genesis)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pinned_genesis_reuses_the_checked_input() {
+        let input: GenesisInput = serde_json::from_value(serde_json::json!({
+            "initial_contracts": [], "additional_storage": [],
+            "genesis_root": alloy::primitives::B256::ZERO,
+        }))
+        .unwrap();
+        let remote: Arc<dyn GenesisInputSource> = Arc::new(input.clone());
+        let pinned = pinned_genesis_source(remote.clone(), Some(input.clone()))
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&pinned, &remote));
+        assert_eq!(pinned.genesis_input().await.unwrap(), input);
+        let mut different = input;
+        different.genesis_root = alloy::primitives::B256::repeat_byte(1);
+        assert!(
+            pinned_genesis_source(remote.clone(), Some(different))
+                .await
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(
+            &pinned_genesis_source(remote.clone(), None).await.unwrap(),
+            &remote
+        ));
     }
 }

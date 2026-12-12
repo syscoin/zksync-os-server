@@ -9,6 +9,8 @@ use futures::future::BoxFuture;
 use std::{collections::VecDeque, mem, sync::Arc};
 use tokio::sync::{RwLock, watch};
 
+const MAX_CACHED_LOG_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug)]
 struct CachedBlockLogs {
     hash: B256,
@@ -40,6 +42,7 @@ impl CachedBlockLogs {
 struct RecentLogs {
     /// The maximum number of blocks to store in the cache.
     capacity: usize,
+    max_bytes: usize,
     /// The chain head current cache corresponds to.
     synced_with_hash: B256,
     first_block: Option<u64>,
@@ -53,6 +56,7 @@ impl RecentLogs {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
+            max_bytes: MAX_CACHED_LOG_BYTES,
             synced_with_hash: B256::ZERO,
             first_block: None,
             blocks: VecDeque::new(),
@@ -124,9 +128,17 @@ impl RecentLogs {
             self.first_block = Some(number);
         }
         let cached_block = CachedBlockLogs::new(hash, logs);
+        // A single oversized block creates a gap. Range queries spanning it
+        // must fall back to the RPC rather than return an incomplete result.
+        if cached_block.approx_bytes > self.max_bytes {
+            self.blocks.clear();
+            self.first_block = None;
+            self.approx_bytes = 0;
+            return Ok(());
+        }
         self.approx_bytes += cached_block.approx_bytes;
         self.blocks.push_back(cached_block);
-        while self.blocks.len() > self.capacity {
+        while self.blocks.len() > self.capacity || self.approx_bytes > self.max_bytes {
             let removed = self
                 .blocks
                 .pop_front()
@@ -159,9 +171,7 @@ impl RecentLogs {
 /// number of RPC calls/RPC cost.
 ///
 /// Currently, it reads all the logs for new blocks in one call.
-/// And remembers them for last `watcher_config.capacity` blocks.
-///
-/// TODO: As of now there is no filtering for these logs. Although with current settings memory usage shouldn't be a problem.
+/// Both the block count and the retained log payload size bound the cache.
 #[derive(Clone)]
 pub(crate) struct LogsCache {
     latest_blocks: watch::Receiver<<Ethereum as Network>::HeaderResponse>,
@@ -279,11 +289,6 @@ impl LogsCache {
             }
 
             let header = if let Some(header) = header_hint {
-                if header.number != block_number {
-                    return Err(TransportErrorKind::custom_str(
-                        "header hint does not match requested block number",
-                    ));
-                }
                 header
             } else {
                 provider
@@ -292,9 +297,23 @@ impl LogsCache {
                     .ok_or_else(|| TransportErrorKind::custom_str("block not found"))?
                     .header
             };
+            if header.number != block_number {
+                return Err(TransportErrorKind::custom_str(
+                    "RPC returned a different header height",
+                ));
+            }
             let logs = provider
                 .get_logs(&Filter::new().at_block_hash(header.hash))
                 .await?;
+            if logs.iter().any(|log| {
+                log.removed
+                    || log.block_number != Some(block_number)
+                    || log.block_hash != Some(header.hash)
+            }) {
+                return Err(TransportErrorKind::custom_str(
+                    "RPC returned logs outside the requested block",
+                ));
+            }
             // A very rare corner case is introduced here.
             // We get `header`. Reorg happens before we get `logs`. Some RPCs would return
             // empty list(instead of proper logs) or an error.
@@ -321,5 +340,29 @@ impl LogsCache {
                 .set(recent.approx_bytes);
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_eviction_preserves_contiguous_coverage_and_recovers_after_a_gap() {
+        let mut recent = RecentLogs::new(128);
+        recent.max_bytes = 2 * CachedBlockLogs::new(B256::ZERO, vec![]).approx_bytes;
+        for height in 1..=3 {
+            recent.push_head(height, B256::ZERO, vec![]).unwrap();
+        }
+        assert!(!recent.contains_range(1, 3));
+        assert!(recent.contains_range(2, 3));
+        recent
+            .push_head(4, B256::ZERO, vec![Log::default(); 3])
+            .unwrap();
+        assert!(recent.cached_logs_in_range(4, 4).is_none());
+        assert_eq!(recent.approx_bytes, 0);
+        recent.push_head(5, B256::ZERO, vec![]).unwrap();
+        assert!(recent.contains_range(5, 5));
+        assert!(!recent.contains_range(4, 5));
     }
 }
