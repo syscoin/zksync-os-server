@@ -71,6 +71,32 @@ struct Storage {
     batch: ExecutedBatchStorage,
     tree: Arc<MerkleTree<RocksDBWrapper>>,
 }
+impl Storage {
+    fn new(
+        root: &Path,
+        state: State,
+        repo: RepositoryInMemory,
+        replay: BlockReplayStorage,
+        tree: MerkleTree<RocksDBWrapper>,
+    ) -> Self {
+        Storage {
+            states: Arc::new(RwLock::new(vec![state])),
+            notifications: broadcast::channel(8).0,
+            repo,
+            replay,
+            tree: Arc::new(tree),
+            batch: ExecutedBatchStorage::new(&root.join("batch")),
+            finality: Finality::new(FinalityStatus {
+                last_committed_block: 0,
+                last_committed_batch: 0,
+                last_executed_block: 0,
+                last_executed_batch: 0,
+                last_finalized_executed_block: 0,
+                last_finalized_executed_batch: 0,
+            }),
+        }
+    }
+}
 impl ReadStateHistory for Storage {
     fn state_view_at(&self, h: u64) -> StateResult<impl ViewState> {
         self.states
@@ -89,6 +115,28 @@ impl SubscribeToBlocks for Storage {
         self.notifications.subscribe()
     }
 }
+// The WAL is durable before the repository and state snapshot are installed.
+// RPC readers must only observe the fully applied prefix, including on restart.
+impl ReadReplay for Storage {
+    fn latest_record(&self) -> u64 {
+        *self.block_range_available().end()
+    }
+    fn get_context(&self, height: u64) -> Option<BlockContext> {
+        self.replay
+            .get_context(height)
+            .filter(|_| height <= self.latest_record())
+    }
+    fn canonical_hash(&self, height: u64) -> Option<B256> {
+        self.replay
+            .canonical_hash(height)
+            .filter(|_| height <= self.latest_record())
+    }
+    fn get_replay_record_by_key(&self, height: u64, key: Option<Vec<u8>>) -> Option<ReplayRecord> {
+        self.replay
+            .get_replay_record_by_key(height, key)
+            .filter(|_| height <= self.latest_record())
+    }
+}
 impl ReadRpcStorage for Storage {
     fn repository(&self) -> &dyn ReadRepository {
         &self.repo
@@ -97,7 +145,7 @@ impl ReadRpcStorage for Storage {
         self
     }
     fn replay_storage(&self) -> &dyn ReadReplay {
-        &self.replay
+        self
     }
     fn finality(&self) -> &dyn ReadFinality {
         &self.finality
@@ -329,10 +377,12 @@ async fn apply(
     }
     let header = block.header.clone();
     let diffs = block.account_diffs.clone();
+    let mut states = storage.states.write().unwrap();
     let (block, transactions) = storage
         .repo
         .populate_in_memory(block, record.transactions)?;
-    storage.states.write().unwrap().push(next.clone());
+    states.push(next.clone());
+    drop(states);
     let _ = storage.notifications.send(BlockNotification {
         block,
         transactions,
@@ -559,22 +609,7 @@ async fn main() -> Result<()> {
         replay.canonical_hash(0) == Some(hash),
         "datadir genesis header mismatch"
     );
-    let storage = Storage {
-        states: Arc::new(RwLock::new(vec![state.clone()])),
-        notifications: broadcast::channel(8).0,
-        repo: repo.clone(),
-        replay: replay.clone(),
-        tree: Arc::new(tree),
-        batch: ExecutedBatchStorage::new(&root.join("batch")),
-        finality: Finality::new(FinalityStatus {
-            last_committed_block: 0,
-            last_committed_batch: 0,
-            last_executed_block: 0,
-            last_executed_batch: 0,
-            last_finalized_executed_block: 0,
-            last_finalized_executed_batch: 0,
-        }),
-    };
+    let storage = Storage::new(root, state.clone(), repo.clone(), replay.clone(), tree);
     ensure!(
         replay.latest_record() <= max_blocks,
         "fixture history limit exceeded"
@@ -704,23 +739,11 @@ async fn main() -> Result<()> {
         let Some(Some(tx)) = futures::FutureExt::now_or_never(stream.next()) else {
             continue;
         };
-        let height = replay.latest_record() + 1;
-        if height > max_blocks {
+        let ctx = zksync_os_rpc::ordinary_fixture_context(storage.replay_storage())?;
+        if ctx.block_number > max_blocks {
             zksync_os_mempool::TransactionPool::remove_transactions(&pool, vec![*tx.hash()]);
             continue;
         }
-        let mut ctx = initial_context;
-        ctx.block_number = height;
-        let previous = replay
-            .get_context(height - 1)
-            .context("missing previous private block")?;
-        ctx.timestamp = previous
-            .timestamp
-            .checked_add(1)
-            .context("private timestamp overflow")?;
-        ctx.block_hashes = previous.block_hashes;
-        ctx.block_hashes.0.rotate_left(1);
-        ctx.block_hashes.0[255] = U256::from_be_bytes(replay.canonical_hash(height - 1).unwrap().0);
         let hash = *tx.hash();
         let Some((new_state, header, diffs)) =
             apply(&storage, &state, vec![tx], ctx, None, None, &[]).await?
@@ -731,4 +754,64 @@ async fn main() -> Result<()> {
         state = new_state;
         zksync_os_mempool::update_local_l2_head(&pool, header, &diffs, vec![hash]);
     }
+}
+
+#[tokio::test]
+async fn rpc_reads_only_applied_blocks_while_the_wal_is_ahead() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let state = State::default();
+    let tree = MerkleTree::<RocksDBWrapper>::new(RocksDBWrapper::new(&root.join("tree"))?)?;
+    let header = zksync_os_genesis::genesis_header();
+    let repo = RepositoryInMemory::new(Sealed::new_unchecked(
+        Block {
+            header: header.clone().into_inner(),
+            body: BlockBody::default(),
+        },
+        header.hash(),
+    ));
+    let replay = BlockReplayStorage::new_without_genesis(&root.join("wal"), 31337);
+    for height in 0..=1 {
+        let record = ReplayRecord {
+            block_context: BlockContext {
+                block_number: height,
+                timestamp: 70 + height,
+                ..context(true, false)
+            },
+            transactions: vec![],
+            previous_block_timestamp: 69 + height,
+            node_version: "0.1.0".parse()?,
+            protocol_version: ProtocolSemanticVersion::new(0, 33, 2),
+            block_output_hash: B256::ZERO,
+            force_preimages: vec![],
+            starting_cursors: BlockStartCursors::default(),
+        };
+        let hash = if height == 0 {
+            header.hash()
+        } else {
+            !header.hash()
+        };
+        replay
+            .write(Sealed::new_unchecked(record, hash), false)
+            .await?;
+    }
+    let storage = Storage::new(root, state.clone(), repo, replay.clone(), tree);
+    let rpc = storage.replay_storage();
+    assert_eq!(replay.latest_record(), 1);
+    assert_eq!(rpc.latest_record(), 0);
+    assert!(rpc.get_context(1).is_none());
+    assert!(rpc.get_replay_record(1).is_none());
+    assert!(rpc.canonical_hash(1).is_none());
+    let next = zksync_os_rpc::ordinary_fixture_context(rpc)?;
+    assert_eq!(next.timestamp, 71);
+    assert_eq!(next.block_number, 1);
+    assert_eq!(
+        next.block_hashes.0[255],
+        U256::from_be_bytes(header.hash().0)
+    );
+    storage.states.write().unwrap().push(state);
+    assert_eq!(rpc.latest_record(), 1);
+    assert_eq!(rpc.canonical_hash(1), Some(!header.hash()));
+    assert!(rpc.get_context(1).is_some());
+    Ok(())
 }
