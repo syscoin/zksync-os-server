@@ -7,6 +7,8 @@ pub mod batcher;
 mod command_source;
 pub mod config;
 pub mod default_protocol_version;
+#[cfg(test)]
+mod direct_finality_tests;
 mod en_remote_config;
 mod init_tx_forwarder;
 mod l1_revert;
@@ -49,6 +51,7 @@ use crate::prover_input_generator::ProverInputGenerator;
 use crate::provider::{ProviderKind, build_node_provider};
 use crate::tree_manager::TreeManager;
 use alloy::consensus::BlobTransactionSidecar;
+use alloy::eips::BlockId;
 use alloy::primitives::{Address, BlockNumber};
 use alloy::providers::Provider;
 use anyhow::Context;
@@ -65,6 +68,7 @@ use zksync_os_batch_verification::{
     BatchVerificationConfig as BatchVerificationPolicyConfig, BatchVerificationPipelineStep,
     BatchVerificationResponder, effective_verification_policy,
 };
+use zksync_os_contract_interface::ZkChain;
 use zksync_os_contract_interface::l1_discovery::{BatchVerificationSL, L1State};
 use zksync_os_contract_interface::models::BatchDaInputMode;
 use zksync_os_gas_adjuster::GasAdjuster;
@@ -113,10 +117,12 @@ use zksync_os_storage::db::{BlockReplayStorage, ExecutedBatchStorage};
 use zksync_os_storage::in_memory::Finality;
 use zksync_os_storage::lazy::RepositoryManager;
 use zksync_os_storage_api::{
-    FinalityStatus, ReadFinality, ReadReplay, ReadRepository, ReadStateHistory, ReplayRecord,
-    WriteReplay, WriteRepository, WriteState,
+    FinalityStatus, ReadBatch, ReadFinality, ReadReplay, ReadRepository, ReadStateHistory,
+    ReplayRecord, WriteReplay, WriteRepository, WriteState,
 };
-use zksync_os_types::{ExecutionVersion, NodeRole, PubdataMode, TransactionAcceptanceState};
+use zksync_os_types::{
+    ExecutionVersion, NodeRole, ProtocolSemanticVersion, PubdataMode, TransactionAcceptanceState,
+};
 
 use ports::BoundListeners;
 pub use ports::ServerPorts;
@@ -127,6 +133,7 @@ const STATE_TREE_DB_NAME: &str = "tree";
 const PRIORITY_TREE_DB_NAME: &str = "priority_txs_tree";
 const REPOSITORY_DB_NAME: &str = "repository";
 const BATCH_DB_NAME: &str = "batch";
+const CERTIFIED_BATCH_DB: &str = "batch-certified-v2";
 pub const INTERNAL_CONFIG_FILE_NAME: &str = "internal_config.json";
 
 pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
@@ -222,6 +229,16 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         diamond_proxy_l1.clone(),
         chain_id,
     );
+
+    let l1_provider = settlement_provider_for_protocol(
+        &diamond_proxy_l1,
+        config.l1_watcher_config.require_finalized_tag
+            || config.batcher_config.direct_poda_rehearsal.is_some()
+            || has_certified_history(&config.general_config.rocks_db_path)
+                .expect("cannot check certified batch history"),
+    )
+    .await
+    .expect("failed to determine settlement finality policy");
 
     tracing::info!("Initializing RepositoryManager");
     let repositories = RepositoryManager::new(
@@ -372,7 +389,13 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         last_l1_proved_block,
         last_l1_executed_block,
         last_l1_finalized_executed_block,
-    ) = commit_proof_execute_block_numbers(&l1_state, &committed_batch_provider).await;
+    ) = commit_proof_execute_block_numbers(
+        &l1_state,
+        &committed_batch_provider,
+        config.l1_watcher_config.max_blocks_to_process,
+    )
+    .await
+    .expect("failed to resolve settlement block ranges");
 
     let node_startup_state = NodeStateOnStartup {
         node_role,
@@ -498,8 +521,12 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         let batch_verification_policy_config: BatchVerificationPolicyConfig =
             config.batch_verification_config.clone().into();
         let (network_service, bound_network_ports) = if node_role.is_main() {
-            let (_, accepted_verifier_signers) =
+            let (threshold, accepted_verifier_signers) =
                 effective_verification_policy(&batch_verification_policy_config, &l1_state);
+            if batch_verification_policy_config.server_enabled {
+                validate_batch_verification_quorum(threshold, &accepted_verifier_signers)
+                    .expect("invalid effective batch verification policy");
+            }
             NetworkService::new(
                 config.network_config.clone().into(),
                 runtime.clone(),
@@ -592,6 +619,11 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
     let (commit_submitted_tx, commit_submitted_rx) = watch::channel(commit_submitted_init);
 
     tracing::info!("Initializing L1 Watchers");
+    let persistent_batch_storage =
+        open_batch_history(&config.general_config.rocks_db_path, &l1_provider);
+    validate_persisted_direct_frontier(&l1_state.diamond_proxy_l1, &persistent_batch_storage)
+        .await
+        .expect("persisted batch history disagrees with finalized settlement");
     runtime.spawn_critical_task(
         "l1 commit watcher",
         L1CommitWatcher::create_watcher(
@@ -630,6 +662,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
             node_startup_state.l1_state.diamond_proxy_l1.clone(),
             committed_batch_provider.clone(),
             finality_storage.clone(),
+            Arc::new(persistent_batch_storage.clone()),
         )
         .await
         .expect("failed to start finalized L1 execute watcher")
@@ -781,8 +814,6 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         effective_pubdata_mode,
     );
 
-    let persistent_batch_storage =
-        ExecutedBatchStorage::new(&config.general_config.rocks_db_path.join(BATCH_DB_NAME));
     let rpc_storage = RpcStorage::new(
         repositories.clone(),
         block_replay_storage.clone(),
@@ -1051,6 +1082,98 @@ fn from_block_hash_matches(
     })
 }
 
+async fn settlement_provider_for_protocol(
+    diamond: &ZkChain<NodeProvider>,
+    configured_for_poda: bool,
+) -> anyhow::Result<NodeProvider> {
+    use zksync_os_contract_interface::L2DACommitmentScheme;
+
+    let provider = diamond.provider().clone();
+    // Parent finality is independent of the current child protocol and DA configuration.
+    if configured_for_poda || matches!(provider.get_chain_id().await?, 57 | 5700) {
+        return Ok(provider.with_required_finalized_tag());
+    }
+    let version = ProtocolSemanticVersion::try_from(
+        diamond.get_raw_protocol_version(BlockId::latest()).await?,
+    )?;
+    if version >= ProtocolSemanticVersion::new(0, 33, 0) {
+        // External nodes have no Core wallet config. An unconfigured v33 diamond can still
+        // select PoDA, so it must not cache an immediate-finality fallback before activation.
+        let scheme = diamond.get_da_commitment_scheme(BlockId::latest()).await?;
+        anyhow::ensure!(
+            !matches!(scheme, L2DACommitmentScheme::__Invalid),
+            "unrecognized v33 DA commitment scheme"
+        );
+        if matches!(
+            scheme,
+            L2DACommitmentScheme::SYSCOIN_PODA | L2DACommitmentScheme::NONE
+        ) {
+            return Ok(provider.with_required_finalized_tag());
+        }
+    }
+    Ok(provider)
+}
+
+fn open_batch_history(root: &Path, provider: &NodeProvider) -> ExecutedBatchStorage {
+    // The old index has no certificate provenance, including for execution heights of
+    // older rows. Rebuild this derived index from canonical L1 logs once on direct nodes.
+    let directory = if provider.requires_finalized_tag() {
+        CERTIFIED_BATCH_DB
+    } else {
+        BATCH_DB_NAME
+    };
+    ExecutedBatchStorage::new(&root.join(directory))
+}
+
+fn has_certified_history(root: &Path) -> std::io::Result<bool> {
+    Ok(root.join(CERTIFIED_BATCH_DB).try_exists()?
+        || root.join("batch-certified-v1").try_exists()?)
+}
+
+async fn validate_persisted_direct_frontier(
+    diamond: &ZkChain<NodeProvider>,
+    batches: &impl ReadBatch,
+) -> anyhow::Result<()> {
+    if !diamond.provider().requires_finalized_tag() || batches.latest_batch() == 0 {
+        return Ok(());
+    }
+    // A restored index must still agree with the settlement network before RPC opens.
+    let number = batches.latest_batch();
+    let head = diamond.provider().required_finalized_header().await;
+    let block = BlockId::hash_canonical(head.hash);
+    let executed = diamond.get_total_batches_executed(block).await?;
+    anyhow::ensure!(
+        number <= executed,
+        "persisted batch {number} is ahead of finalized batch {executed} at {}",
+        head.hash
+    );
+    let batch = batches
+        .get_batch_by_number(number)?
+        .context("persisted batch frontier is missing")?;
+    anyhow::ensure!(
+        batch.hash() == diamond.stored_batch_hash(number, block).await?,
+        "persisted batch {number} differs from the canonical commitment at {}",
+        head.hash
+    );
+    let height = batch
+        .execute_sl_block_number
+        .context("certified execution height missing")?;
+    let hash = batch
+        .execute_sl_block_hash
+        .context("certified execution hash missing")?;
+    anyhow::ensure!(
+        height <= head.number,
+        "persisted execution is ahead of the certified head"
+    );
+    let (before, after) =
+        zksync_os_l1_watcher::util::execution_counts_at(diamond, height, hash).await?;
+    anyhow::ensure!(
+        before < number && number <= after,
+        "persisted batch {number} did not execute at its recorded height {height}"
+    );
+    Ok(())
+}
+
 /// Fetches the L1 state, performing any configured startup L1 revert first, and returns the
 /// post-revert state.
 async fn fetch_l1_state_with_startup_revert(
@@ -1232,6 +1355,22 @@ async fn run_main_node_pipeline(
         config.prover_api_config.max_assigned_batch_range,
     );
 
+    let fri_proving_step = fri_proving_step.with_direct_receipts(
+        config
+            .batcher_config
+            .direct_poda_rehearsal
+            .as_ref()
+            .and_then(|deployment| {
+                deployment.gkr_worker.clone().map(|worker| {
+                    prover_api::direct_receipts::DirectReceipts::new(
+                        l1_provider.clone(),
+                        worker,
+                        deployment.settlement_chain_id,
+                    )
+                })
+            }),
+    );
+
     let (snark_proving_step, snark_job_manager) = SnarkProvingPipelineStep::new(
         config.prover_api_config.max_fris_per_snark,
         node_state_on_startup.l1_state.last_proved_batch,
@@ -1239,9 +1378,8 @@ async fn run_main_node_pipeline(
         config.prover_api_config.max_assigned_batch_range,
     );
 
-    let prover_api_port = if config.prover_api_config.enabled {
-        let prover_listener = prebound_prover_api_listener
-            .expect("prover API is enabled but prover API listener was not prebound");
+    // Direct v33 proves against the finalized GKR receipt and has no HTTP job queue.
+    let prover_api_port = if let Some(prover_listener) = prebound_prover_api_listener {
         let port = prover_listener
             .local_addr()
             .expect("prover server local_addr")
@@ -1453,22 +1591,22 @@ async fn run_en_pipeline(
         .pipe(TreeManager {
             tree: tree.clone(),
             runtime: runtime.clone(),
-        })
-        .pipe_if(
-            config.batch_verification_config.client_enabled,
-            BatchVerificationResponder::new(
-                chain_id,
-                node_state_on_startup.l1_state.diamond_proxy_address(),
-                config.batch_verification_config.signing_key.clone(),
-                finality.clone(),
-                node_state_on_startup.l1_state.clone(),
-                state.clone(),
-                tree.clone(),
-                verify_batch_rx,
-                outgoing_verify_results,
-            ),
-            NoOpSink::new(),
-        );
+        });
+    let pipeline = if config.batch_verification_config.client_enabled {
+        pipeline.pipe(BatchVerificationResponder::new(
+            chain_id,
+            node_state_on_startup.l1_state.diamond_proxy_address(),
+            config.batch_verification_config.signing_key.clone(),
+            finality.clone(),
+            node_state_on_startup.l1_state.clone(),
+            state.clone(),
+            tree.clone(),
+            verify_batch_rx,
+            outgoing_verify_results,
+        ))
+    } else {
+        pipeline.pipe(NoOpSink::new())
+    };
 
     let components = pipeline.components();
     pipeline.spawn();
@@ -1537,6 +1675,18 @@ fn init_and_report_internal_config_manager(
 /// taking the max(server.threshold, l1.threshold).
 ///
 /// In practice, it means that the server operator expectation and the L1 state are mismatched.
+fn validate_batch_verification_quorum(threshold: u64, signers: &[Address]) -> anyhow::Result<()> {
+    let unique = signers
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    anyhow::ensure!(
+        threshold > 0 && threshold <= unique.len() as u64 && !unique.contains(&Address::ZERO),
+        "batch verification requires enough distinct nonzero signer addresses for the threshold"
+    );
+    Ok(())
+}
+
 fn check_batch_verification_mismatch(
     server_config: &config::BatchVerificationConfig,
     l1_config: &BatchVerificationSL,
@@ -1632,7 +1782,8 @@ fn check_required_operator_keys(config: &Config) {
 async fn commit_proof_execute_block_numbers(
     l1_state: &L1State,
     committed_batch_provider: &CommittedBatchProvider,
-) -> (u64, u64, u64, u64) {
+    max_blocks_to_process: u64,
+) -> anyhow::Result<(u64, u64, u64, u64)> {
     let last_committed_block = if l1_state.last_committed_batch == 0 {
         0
     } else {
@@ -1663,17 +1814,47 @@ async fn commit_proof_execute_block_numbers(
     let last_finalized_executed_block = if l1_state.last_finalized_executed_batch == 0 {
         0
     } else {
-        committed_batch_provider
-            .get(l1_state.last_finalized_executed_batch)
-            .expect("last_finalized_executed_batch is expected to be loaded")
-            .last_block_number()
+        let chain = &l1_state.diamond_proxy_l1;
+        let batch = l1_state.last_finalized_executed_batch;
+        let height =
+            zksync_os_l1_watcher::util::find_l1_execute_block_by_batch_number(chain, batch).await?;
+        anyhow::ensure!(
+            height <= l1_state.finalized_l1_block_number,
+            "execution is newer than the finalized snapshot"
+        );
+        let anchor = if chain.provider().requires_finalized_tag() {
+            let header = chain.provider().required_finalized_header().await;
+            anyhow::ensure!(
+                header.number >= l1_state.finalized_l1_block_number,
+                "settlement finalized head regressed"
+            );
+            BlockId::hash_canonical(header.hash)
+        } else {
+            l1_state.finalized_l1_block_number.into()
+        };
+        match zksync_os_l1_watcher::util::reported_executed_batch(
+            chain,
+            batch,
+            height,
+            anchor,
+            max_blocks_to_process,
+        )
+        .await?
+        {
+            Some(batch) => batch.last_block_number(),
+            None if chain.provider().requires_finalized_tag() => 0,
+            None => committed_batch_provider
+                .get(batch)
+                .context("last finalized executed batch is missing")?
+                .last_block_number(),
+        }
     };
-    (
+    Ok((
         last_committed_block,
         last_proved_block,
         last_executed_block,
         last_finalized_executed_block,
-    )
+    ))
 }
 
 fn run_fake_snark_provers(
@@ -1876,6 +2057,14 @@ mod tests {
     use zksync_os_contract_interface::l1_discovery::{
         BatchVerificationSL, BatchVerificationSLConfig,
     };
+
+    #[test]
+    fn enabled_verification_threshold_must_be_reachable() {
+        let signer = address!("0000000000000000000000000000000000000001");
+        assert!(super::validate_batch_verification_quorum(1, &[]).is_err());
+        assert!(super::validate_batch_verification_quorum(2, &[signer, signer]).is_err());
+        assert!(super::validate_batch_verification_quorum(1, &[signer]).is_ok());
+    }
 
     #[test]
     fn test_batch_verification_is_disabled_on_server() {

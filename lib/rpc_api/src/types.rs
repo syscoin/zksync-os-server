@@ -72,11 +72,7 @@ pub struct ImtLeaf {
     pub next_value: U256,
 }
 
-/// Membership proof for one commit value in a chain's atomic-interop commitment tree.
-///
-/// This response authenticates the commit leaf against the IMT root at one L2 block. To execute an
-/// atomic bundle, the caller pairs it with a `MessageRoot` proof from
-/// `zks_getL2ToL1LogProof`; that second proof authenticates the IMT root across chains.
+/// Historical, block-local IMT membership proof.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct ImtInclusionProof {
@@ -88,6 +84,56 @@ pub struct ImtInclusionProof {
     pub imt_leaf_index: u64,
     /// Dynamic-height Merkle path, ordered from the leaf level upward.
     pub imt_proof: Vec<B256>,
+}
+
+/// A complete, on-chain-ready atomic-interop IMT proof, mirroring `ImtProof` in
+/// `IAtomicInterop.sol` (minus `sourceChainId`, which the caller knows): the IMT half
+/// authenticates a leaf (own leaf for inclusion, low-nullifier leaf for non-inclusion)
+/// against the chain's IMT root; the settlement half authenticates that root as a
+/// chain-batch-root leaf (3 = batch end for inclusion, 2 = batch begin for non-inclusion)
+/// against the interop root the verifying chain imported.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ImtProof {
+    /// The source batch number the settlement proof anchors to.
+    pub batch_number: u64,
+    /// The settlement-layer block the proof's interop root anchor was resolved at
+    /// (`interopRoots[slChainId][block]`). Callers wait for the verifying chain to import that
+    /// root before submitting the proof on-chain.
+    pub settlement_block_number: u64,
+    /// Which chain-batch-root leaf the settlement half proves: `true` = the batch-BEGIN root
+    /// (leaf 2, non-inclusion/timeout proofs), `false` = the batch-END root (leaf 3, inclusion).
+    /// Passes through to `ImtProof.provesAgainstBeginRoot` on-chain.
+    pub proves_against_begin_root: bool,
+    /// The proven IMT boundary root: the batch-END root for inclusion proofs, the batch-BEGIN
+    /// root for non-inclusion proofs.
+    pub chain_imt_root: B256,
+    /// Multi-hop settlement proof (`bytes32[]`): metadata word, the 3 chain-batch-root siblings,
+    /// then the batch-leaf / chain-tree / shared-tree hops (consumed by
+    /// `AtomicInteropProof._authenticateRoot`).
+    pub settlement_proof: Vec<B256>,
+    /// The proven leaf (own leaf for inclusion; low-nullifier leaf for non-inclusion).
+    pub leaf: ImtLeaf,
+    /// The leaf's index in the tree.
+    pub imt_leaf_index: u64,
+    /// Dynamic-height Merkle path (leaf level up) authenticating the leaf against the root.
+    pub imt_proof: Vec<B256>,
+}
+
+/// Use the last source batch at a later shared root to recover even if the source stopped batching.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImtEndTimeoutAnchor {
+    pub settlement_block_number: u64,
+    pub deadline: u64,
+}
+
+/// Pre-v33 batches have no settlement proof for the IMT root.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum ImtInclusionResponse {
+    Settled(ImtProof),
+    Historical(ImtInclusionProof),
 }
 
 /// Selects the root that the returned merkle proof anchors to.

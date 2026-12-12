@@ -2,19 +2,16 @@ use std::collections::HashMap;
 
 use crate::watcher::{L1WatcherError, StartResolver};
 use crate::{EventSink, L1WatcherConfig, ProcessL1Event, util};
-use alloy::dyn_abi::SolType;
 use alloy::primitives::{Address, B256, BlockNumber, ChainId, U256};
 use alloy::providers::Provider;
 use alloy::rpc::types::{Filter, Log};
-use alloy::sol_types::SolEvent;
+use alloy::sol_types::{SolCall, SolEvent};
 use blake2::{Blake2s256, Digest};
 use zksync_os_contract_interface::IBytecodeSupplier::EVMBytecodePublished;
-use zksync_os_contract_interface::IChainTypeManager::{
-    NewProtocolVersion, NewUpgradeCutData, ProposedUpgrade,
-};
+use zksync_os_contract_interface::IChainTypeManager::{NewProtocolVersion, NewUpgradeCutData};
 use zksync_os_contract_interface::ServerNotifier::UpgradeTimestampUpdated;
 use zksync_os_contract_interface::is_method_missing;
-use zksync_os_contract_interface::{Bridgehub, ZkChain};
+use zksync_os_contract_interface::{Bridgehub, IDefaultUpgrade, L2CanonicalTransaction, ZkChain};
 use zksync_os_provider::{ANVIL_L1_CHAIN_ID, NodeProvider};
 use zksync_os_types::{
     L1UpgradeEnvelope, ProtocolSemanticVersion, ProtocolSemanticVersionError, UpgradeInfo,
@@ -27,6 +24,24 @@ use zksync_os_contract_interface::ISettlementLayerV31Upgrade::ISettlementLayerV3
 /// The constant value is higher than for other watchers, since we're looking for rare/specific events
 /// and we don't expect a lot of results.
 const UPGRADE_DATA_LOOKBEHIND_BLOCKS: u64 = 2_500_000;
+
+fn decode_upgrade_init(calldata: &[u8]) -> anyhow::Result<(U256, Option<L2CanonicalTransaction>)> {
+    if calldata.starts_with(&IDefaultUpgrade::upgradeVerifierOnlyCall::SELECTOR) {
+        anyhow::ensure!(
+            calldata.len() == 36,
+            "invalid verifier-only upgrade calldata length"
+        );
+        let call = IDefaultUpgrade::upgradeVerifierOnlyCall::abi_decode_validate(calldata)?;
+        return Ok((call.newProtocolVersion, None));
+    }
+    let proposed = IDefaultUpgrade::upgradeCall::abi_decode_validate(calldata)?.proposed;
+    let tx = proposed.l2ProtocolUpgradeTx;
+    // BaseZkSyncUpgrade treats a zero transaction type as a no-op even on a minor upgrade.
+    Ok((
+        proposed.newProtocolVersion,
+        (!tx.txType.is_zero()).then_some(tx),
+    ))
+}
 
 /// Watches L1 for protocol upgrade scheduling and payload data.
 ///
@@ -127,25 +142,22 @@ impl L1UpgradeTxWatcher {
         let upgrade_cut_data_log = self.find_upgrade_cut_log(*raw_old_protocol_version).await?;
         let raw_diamond_cut: Log<NewUpgradeCutData> = upgrade_cut_data_log.log_decode()?;
         let diamond_cut_data = raw_diamond_cut.inner.data.diamondCutData;
-        let mut proposed_upgrade =
-            ProposedUpgrade::abi_decode(&diamond_cut_data.initCalldata[4..]).unwrap(); // TODO: we're in fact parsing `upgrade(..)` signature here
-
-        let protocol_version = ProtocolSemanticVersion::try_from(proposed_upgrade.newProtocolVersion)
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "invalid upgrade target protocol version {:?} decoded from CTM cut for old protocol version {old_protocol_version}: {err}",
-                    proposed_upgrade.newProtocolVersion
-                )
-            })?;
+        let (raw_version, upgrade_tx) = decode_upgrade_init(&diamond_cut_data.initCalldata)?;
+        let protocol_version = ProtocolSemanticVersion::try_from(raw_version).map_err(|err| {
+            anyhow::anyhow!(
+                "invalid upgrade target protocol version {raw_version} in CTM cut for {old_protocol_version}: {err}"
+            )
+        })?;
         anyhow::ensure!(
             protocol_version > old_protocol_version.clone(),
             "upgrade from protocol version {old_protocol_version} points to non-newer version {protocol_version}"
         );
 
-        let patch_only = protocol_version.minor == self.current_protocol_version.minor;
-        let (l2_upgrade_tx, force_preimages) = if patch_only {
-            (None, Vec::new())
-        } else {
+        let (l2_upgrade_tx, force_preimages) = if let Some(mut upgrade_tx) = upgrade_tx {
+            anyhow::ensure!(
+                protocol_version.minor != self.current_protocol_version.minor,
+                "patch-only upgrade cannot contain an L2 upgrade transaction"
+            );
             // `NewUpgradeCutData` carries a placeholder `additionalForceDeploymentsData`
             // (`""`) that `upgradeChainFromVersion` rewrites per-chain when the
             // diamond-cut init runs on L1 — see
@@ -162,7 +174,7 @@ impl L1UpgradeTxWatcher {
             // — is propagated, because silently using the placeholder would inject
             // a tx whose hash diverges from what L1 wrote into the priority queue.
             let upgrade_init_address = diamond_cut_data.initAddress;
-            let original_tx_data = proposed_upgrade.l2ProtocolUpgradeTx.data.clone();
+            let original_tx_data = upgrade_tx.data.clone();
             match ISettlementLayerV31UpgradeInstance::new(
                 upgrade_init_address,
                 self.provider_l1.clone(),
@@ -184,7 +196,7 @@ impl L1UpgradeTxWatcher {
                         rewritten_len = rewritten.len(),
                         "rewrote L2 upgrade tx data via getL2UpgradeTxData"
                     );
-                    proposed_upgrade.l2ProtocolUpgradeTx.data = rewritten;
+                    upgrade_tx.data = rewritten;
                 }
                 Err(e) if is_method_missing(&e) => {
                     tracing::info!(
@@ -199,7 +211,7 @@ impl L1UpgradeTxWatcher {
                 }
             }
 
-            let tx = L1UpgradeEnvelope::try_from(proposed_upgrade.l2ProtocolUpgradeTx).unwrap();
+            let tx = L1UpgradeEnvelope::try_from(upgrade_tx)?;
             let force_preimages = self.fetch_force_preimages(&tx.inner.factory_deps).await?;
 
             tracing::info!(
@@ -207,6 +219,8 @@ impl L1UpgradeTxWatcher {
                 "fetched force deployment preimages from bytecode supplier"
             );
             (Some(tx), force_preimages)
+        } else {
+            (None, Vec::new())
         };
 
         let upgrade_tx = UpgradeInfo {
@@ -760,6 +774,72 @@ mod tests {
     use blake2::{Blake2s256, Digest as BlakeDigest};
     use zk_os_api::helpers::set_properties_code;
     use zk_os_basic_system::system_implementation::flat_storage_model::AccountProperties;
+
+    #[test]
+    fn recognizes_registered_verifier_only_cut() {
+        // createNewVerifierOnlyUpgrade(.2, ..., .3, adapter) emitted this exact initCalldata.
+        let mut data =
+            alloy::hex!("d77346a60000000000000000000000000000000000000000000000000000002100000003")
+                .to_vec();
+        let (version, tx) = decode_upgrade_init(&data).unwrap();
+        assert_eq!(version, U256::from((33_u64 << 32) | 3));
+        assert!(tx.is_none());
+        assert!(decode_upgrade_init(&data[..3]).is_err());
+        assert!(decode_upgrade_init(&data[..35]).is_err());
+        data.push(0);
+        assert!(decode_upgrade_init(&data).is_err());
+        data.truncate(36);
+        data[0] ^= 1;
+        assert!(decode_upgrade_init(&data).is_err());
+    }
+
+    #[test]
+    fn full_upgrade_preserves_nonzero_transaction_and_skips_a_noop() {
+        use alloy::primitives::Bytes;
+        use alloy::sol_types::SolValue;
+
+        let zero = U256::ZERO;
+        let hash = B256::ZERO;
+        let version = U256::from(34_u64 << 32);
+        for ty in [0_u64, 254] {
+            let payload = Bytes::from_static(&[0x12, 0x34]);
+            let transaction = (
+                U256::from(ty),
+                zero,
+                zero,
+                zero,
+                zero,
+                zero,
+                zero,
+                zero,
+                zero,
+                zero,
+                [zero; 4],
+                payload.clone(),
+                Bytes::new(),
+                Vec::<U256>::new(),
+                Bytes::new(),
+                Bytes::new(),
+            );
+            let proposal = (
+                transaction,
+                hash,
+                hash,
+                hash,
+                Address::ZERO,
+                (hash, hash, hash),
+                Bytes::new(),
+                Bytes::new(),
+                zero,
+                version,
+            );
+            let mut data = IDefaultUpgrade::upgradeCall::SELECTOR.to_vec();
+            data.extend(proposal.abi_encode());
+            let (decoded, tx) = decode_upgrade_init(&data).unwrap();
+            assert_eq!(decoded, version);
+            assert_eq!(tx.map(|tx| tx.data), (ty != 0).then_some(payload));
+        }
+    }
 
     /// Golden-value test using a known externally-verifiable result.
     /// `blake2s256(b"") = 69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9`

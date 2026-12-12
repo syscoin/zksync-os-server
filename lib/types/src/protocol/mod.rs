@@ -37,6 +37,10 @@ impl Deref for ProtocolSemanticVersion {
 }
 
 impl ProtocolSemanticVersion {
+    pub fn is_direct_poda_v33(&self) -> bool {
+        self.major == 0 && self.minor == 33
+    }
+
     /// Smallest version such that upgrading to that version uses the current log format
     /// In other words: if replay record has protocol version this or greater,
     /// we can expect the watcher to pick up the logs.

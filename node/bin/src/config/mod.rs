@@ -7,7 +7,7 @@ use num::{BigInt, BigUint, rational::Ratio};
 use reth_net_nat::net_if::resolve_net_if_ip;
 use reth_network_peers::TrustedPeer;
 use smart_config::metadata::{SizeUnit, TimeUnit};
-use smart_config::value::SecretString;
+use smart_config::value::{ExposeSecret, SecretString};
 use smart_config::{
     ByteSize, ConfigRepository, ConfigSchema, ConfigSources, DescribeConfig, DeserializeConfig,
     ErrorWithOrigin, EtherAmount, ParseErrors, Serde,
@@ -1375,6 +1375,10 @@ fn is_positive_f64(&val: &f64) -> bool {
 #[derive(Clone, Debug, DescribeConfig, DeserializeConfig)]
 #[config(derive(Default))]
 pub struct L1WatcherConfig {
+    /// Require a certificate-backed finalized settlement RPC, including for private external nodes.
+    #[config(default_t = false)]
+    pub require_finalized_tag: bool,
+
     /// Max number of L1 blocks to be processed at a time.
     ///
     /// L1 providers have different limits:
@@ -1408,9 +1412,11 @@ pub struct L1WatcherConfig {
 #[derive(Clone, Debug, DescribeConfig, DeserializeConfig)]
 #[config(derive(Default))]
 pub struct MempoolConfig {
-    #[config(default_t = usize::MAX)]
+    /// Maximum pending transactions. RPC submissions share this budget.
+    #[config(default_t = 100_000)]
     pub max_pending_txs: usize,
-    #[config(default_t = usize::MAX)]
+    /// Maximum combined size of pending transactions in bytes.
+    #[config(default_t = 1024 * 1024 * 1024)]
     pub max_pending_size: usize,
     /// Minimal fee per gas (in WEI) for a transaction to be accepted by mempool
     /// Defaults to `7` which is the lowest possible value of base fee under mainnet EIP-1559 params
@@ -1437,12 +1443,15 @@ pub struct BatcherConfig {
     #[config(default_t = true)]
     pub enabled: bool,
 
-    /// Maximum time a batch stays open before being sealed.
+    /// Maximum time an ordinary batch stays open before being sealed.
     ///
     /// The deadline is computed as `first_block_timestamp + batch_timeout`, where
     /// `first_block_timestamp` is the L2 timestamp of the first block in the batch. Using an
     /// L2 timestamp as the anchor makes the deadline restart-resilient: it does not reset when
     /// the server restarts mid-batch.
+    /// A direct v33 batch containing only interop root imports uses a 24-hour deadline.
+    /// Any ordinary transaction, priority operation, or forced preimage restores the ordinary
+    /// timeout from the original first block. Resource and protocol limits still seal earlier.
     ///
     /// Set this to `settlement_sli - expected_proving_time - expected_l1_submission_time`.
     /// The operator is responsible for reserving enough headroom for proving and L1 submission,
@@ -1452,6 +1461,11 @@ pub struct BatcherConfig {
     /// settlement has a non-trivial gas overhead per batch.
     #[config(default_t = 60 * TimeUnit::Seconds)]
     pub batch_timeout: Duration,
+
+    /// Explicitly rehearse publication of the first new v33 batch. Only the Core DA wallet
+    /// is used. The node stops at the proof-sidecar boundary after observing ChainLock finality.
+    #[config(nest)]
+    pub direct_poda_rehearsal: Option<DirectPodaRehearsalConfig>,
 
     /// Max number of transactions per batch
     #[config(default_t = 10000)]
@@ -1489,6 +1503,49 @@ pub struct ProverInputGeneratorConfig {
     pub enable_input_generation: bool,
 }
 
+#[derive(Clone, Debug, DescribeConfig, DeserializeConfig, ConfigValidate)]
+pub struct DirectGkrWorkerConfig {
+    /// Existing private directory on the host serving GKR worker inputs.
+    pub job_directory: std::path::PathBuf,
+    /// SHA-256 of the release app.bin approved for this settlement verifier.
+    pub guest_sha256: alloy::primitives::B256,
+    /// Address of the receipt verifier installed on this chain's diamond.
+    pub adapter: alloy::primitives::Address,
+    /// Keccak-256 of the deployed adapter runtime, including its immutable values.
+    pub adapter_code_hash: alloy::primitives::B256,
+    /// Release verificationKeyHash of the adapter, binding its wrap verifier and program.
+    pub verification_key_hash: alloy::primitives::B256,
+}
+
+/// Core node and pre-funded wallet dedicated to a direct PoDA rehearsal.
+#[derive(Clone, Debug, DescribeConfig, DeserializeConfig, ConfigValidate)]
+pub struct DirectPodaRehearsalConfig {
+    #[config(nest)]
+    pub gkr_worker: Option<DirectGkrWorkerConfig>,
+    /// Authenticated Syscoin Core RPC endpoint.
+    pub rpc_url: String,
+    /// Core RPC user.
+    #[config(secret)]
+    pub rpc_user: SecretString,
+    /// Core RPC password.
+    #[config(secret)]
+    pub rpc_password: SecretString,
+    /// Existing funded Core wallet.
+    pub wallet_name: String,
+    /// Existing persistent directory shared by rehearsal processes using this Core wallet.
+    pub publication_journal: std::path::PathBuf,
+    /// Expected getblockhash(0) of the Core chain hosting the NEVM settlement.
+    pub core_genesis_hash: alloy::primitives::B256,
+    /// Expected NEVM settlement chain ID.
+    pub settlement_chain_id: u64,
+    /// Maximum time to wait for every chunk in the batch to reach ChainLock finality.
+    #[config(default_t = 30 * TimeUnit::Minutes)]
+    pub finality_timeout: Duration,
+    /// Interval between observations of canonical Core metadata.
+    #[config(default_t = 5 * TimeUnit::Seconds)]
+    pub poll_interval: Duration,
+}
+
 /// Only used on the Main Node.
 #[derive(Clone, Debug, DescribeConfig, DeserializeConfig, ConfigValidate)]
 #[config(derive(Default))]
@@ -1497,8 +1554,15 @@ pub struct ProverApiConfig {
     #[config(default_t = true)]
     pub enabled: bool,
 
-    /// Prover API address to listen on.
-    #[config(default_t = "0.0.0.0:3124".into())]
+    /// Bind the legacy worker API behind an authenticated local reverse proxy.
+    #[config(default_t = "127.0.0.1:3124".into())]
+    #[config_validate(custom(
+        |root: &Config, value: &String| {
+            !root.prover_api_config.enabled || value.parse::<std::net::SocketAddr>()
+                .is_ok_and(|address| address.ip().is_loopback())
+        },
+        "must use a loopback socket for the legacy prover API"
+    ))]
     pub address: String,
 
     /// Pool of in-process fake FRI provers that instantly produce dummy proofs, bypassing real proving.
@@ -1847,9 +1911,17 @@ pub struct BatchVerificationConfig {
     pub client_enabled: bool,
     /// [main node] Threshold (number of needed signatures).
     #[config(default_t = 1)]
+    #[config_validate(custom(
+        |root: &Config, value: &u64| !root.batch_verification_config.server_enabled || *value > 0,
+        "requires a positive batch verification threshold"
+    ))]
     pub threshold: u64,
     /// [main node] Accepted signer pubkeys.
-    #[config(default_t = vec!["0x36615Cf349d7F6344891B1e7CA7C72883F5dc049".into()], with = Delimited::new(","))]
+    #[config(default, with = Delimited::new(","))]
+    #[config_validate(custom(
+        |_root: &Config, value: &Vec<String>| value.iter().all(|signer| signer.parse::<Address>().is_ok()),
+        "requires valid signer addresses"
+    ))]
     pub accepted_signers: Vec<String>,
     /// [main node] Iteration timeout.
     #[config(default_t = Duration::from_secs(5))]
@@ -1858,8 +1930,12 @@ pub struct BatchVerificationConfig {
     #[config(default_t = Duration::from_secs(1))]
     pub retry_delay: Duration,
     /// [external node] Signing key.
-    // default address 0x36615Cf349d7F6344891B1e7CA7C72883F5dc049
-    #[config(default_t = "0x7726827caac94a7f9e1b160f7ea819f172f7b6f9d2a97f992c38edeab82d4110".into())]
+    #[config(secret, default_t = "".into())]
+    #[config_validate(custom(
+        |root: &Config, key: &SecretString| !root.batch_verification_config.client_enabled ||
+            key.expose_secret().parse::<alloy::signers::local::PrivateKeySigner>().is_ok(),
+        "requires an explicit signing key when batch verification signing is enabled"
+    ))]
     pub signing_key: SecretString,
     /// Stop accepting transactions when batch verification falls this many batches behind
     /// its upstream.
@@ -2240,11 +2316,14 @@ impl From<InteropFeeUpdaterConfig> for zksync_os_mempool::InteropFeeUpdaterConfi
 
 impl From<MempoolConfig> for zksync_os_mempool::PoolConfig {
     fn from(c: MempoolConfig) -> Self {
-        Self {
+        let mut pool = Self {
             pending_limit: SubPoolLimit::new(c.max_pending_txs, c.max_pending_size),
             minimal_protocol_basefee: c.minimal_protocol_basefee,
             ..Default::default()
-        }
+        };
+        // RPC submits to the local pool, including when the request came from a remote wallet.
+        pool.local_transactions_config.no_exemptions = true;
+        pool
     }
 }
 
@@ -2631,6 +2710,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn public_rpc_uses_finite_pending_and_per_sender_limits() {
+        let config = MempoolConfig::default();
+        let pool: zksync_os_mempool::PoolConfig = config.into();
+        assert_eq!(pool.pending_limit.max_txs, 100_000);
+        assert_eq!(pool.pending_limit.max_size, 1024 * 1024 * 1024);
+        assert!(pool.local_transactions_config.no_exemptions);
+    }
+
+    #[tokio::test]
+    async fn legacy_prover_api_uses_loopback_only() {
+        let mut config = base_config(NodeRole::MainNode);
+        assert_eq!(config.prover_api_config.address, "127.0.0.1:3124");
+        config.prover_api_config.address = "0.0.0.0:3124".into();
+        assert!(
+            config
+                .validate()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("loopback")
+        );
+    }
+
     #[tokio::test]
     async fn main_node_validation_reports_all_main_only_required_fields() {
         let mut config = base_config(NodeRole::MainNode);
@@ -2686,6 +2789,18 @@ mod tests {
         config.l1_sender_config.pubdata_mode = None;
         config.external_price_api_client_config = None;
 
+        let schema = ConfigSchema::new(&super::L1WatcherConfig::DESCRIPTION, "l1_watcher");
+        let repo = ConfigRepository::new(&schema).with(Environment::from_iter(
+            "",
+            [("L1_WATCHER_REQUIRE_FINALIZED_TAG", "true")],
+        ));
+        config.l1_watcher_config = repo
+            .single::<super::L1WatcherConfig>()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(config.l1_watcher_config.require_finalized_tag);
+        assert!(config.batcher_config.direct_poda_rehearsal.is_none());
         config.validate().await.unwrap();
     }
 
@@ -2733,6 +2848,28 @@ mod tests {
         );
         assert!(
             err.contains("`batch_verification.client_enabled` requires `network.enabled=true`")
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_verifier_has_no_signing_identity_until_configured() {
+        let mut config = base_config(NodeRole::ExternalNode);
+        assert!(config.batch_verification_config.accepted_signers.is_empty());
+        assert!(
+            config
+                .batch_verification_config
+                .signing_key
+                .expose_secret()
+                .is_empty()
+        );
+        config.batch_verification_config.client_enabled = true;
+        assert!(
+            config
+                .validate()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("explicit signing key")
         );
     }
 

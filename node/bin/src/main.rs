@@ -185,7 +185,7 @@ async fn async_main() {
     }
 
     let mut config = build_external_config(config_repo).await;
-    tracing::info!(?config, "Loaded config");
+    tracing::info!(node_role = ?config.general_config.node_role, "Loaded config");
     load_internal_config(&mut config);
     config.validate().await.expect("invalid config");
 
@@ -349,7 +349,8 @@ fn enable_ephemeral_mode(config: &mut Config) -> Option<TempDir> {
         zksync_os_server::util::unpack_ephemeral_state(
             ephemeral_state,
             &config.general_config.rocks_db_path,
-        );
+        )
+        .expect("invalid ephemeral node snapshot");
     }
 
     Some(tempdir)

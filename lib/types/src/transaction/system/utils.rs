@@ -5,7 +5,8 @@ use alloy::{
 use serde::{Deserialize, Serialize};
 use zksync_os_contract_interface::{
     IInteropCenter::setInteropFeeCall, IMessageRoot::addInteropRootsInBatchCall,
-    ISystemContext::setSettlementLayerChainIdCall, InteropRoot,
+    IMessageRootLegacy::addInteropRootsInBatchCall as LegacyImport,
+    ISystemContext::setSettlementLayerChainIdCall, InteropRoot, InteropRootLegacy,
 };
 
 pub const BOOTLOADER_FORMAL_ADDRESS: Address =
@@ -43,13 +44,21 @@ pub(crate) enum SystemTxInput {
 impl SystemTxInput {
     pub fn encode_data(&self) -> (Vec<u8>, u64) {
         match self {
-            Self::ImportInteropRoots(roots) => (
-                addInteropRootsInBatchCall {
-                    interopRootsInput: roots.clone(),
+            Self::ImportInteropRoots(roots) => {
+                if roots.iter().all(|root| root.timestamp.is_zero()) {
+                    let call = LegacyImport {
+                        interopRootsInput: roots.iter().map(InteropRootLegacy::from).collect(),
+                    };
+                    return (call.abi_encode(), 0);
                 }
-                .abi_encode(),
-                0,
-            ),
+                (
+                    addInteropRootsInBatchCall {
+                        interopRootsInput: roots.clone(),
+                    }
+                    .abi_encode(),
+                    0,
+                )
+            }
             Self::SetSLChainId(chain_id, salt) => (
                 setSettlementLayerChainIdCall {
                     _newSettlementLayerChainId: U256::from(*chain_id),

@@ -25,7 +25,7 @@ use zksync_os_interface::{
 };
 use zksync_os_storage_api::{
     BlockContext, BlockHashes, RepositoryError, StateError, ViewState,
-    state_override_view::OverriddenStateView,
+    state_override_view::{OverriddenStateView, StateOverrideError},
 };
 use zksync_os_tx_validators::policy_client::{AccessType, PolicyClient, PolicySession};
 use zksync_os_types::ZksyncOsEncode;
@@ -335,7 +335,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         let state_view = OverriddenStateView::with_state_overrides(
             storage_view,
             state_overrides.unwrap_or_default(),
-        );
+        )?;
 
         let tx_type = execution_env.transaction.tx_type();
         // New session per call so concurrent simulations don't share captured
@@ -384,7 +384,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
             Some(overrides) => call_trace_simulate(
                 execution_env.transaction,
                 execution_env.block_context,
-                OverriddenStateView::with_state_overrides(storage_view, overrides),
+                OverriddenStateView::with_state_overrides(storage_view, overrides)?,
                 call_config,
             ),
             None => call_trace_simulate(
@@ -414,7 +414,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         let limits = js_tracer::tracer::JsTracerLimits::from_config(&self.config);
         let mut tracer_output = match state_overrides {
             Some(overrides) => {
-                let view = OverriddenStateView::with_state_overrides(storage_view, overrides);
+                let view = OverriddenStateView::with_state_overrides(storage_view, overrides)?;
                 let mut tracer = js_tracer::tracer::JsTracer::new(view.clone(), js_cfg, limits)
                     .map_err(|e| EthCallError::ForwardSubsystemError(anyhow::anyhow!(e)))?;
 
@@ -480,7 +480,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
             Some(overrides) => self.estimate_gas_with_view(
                 request,
                 block_context,
-                OverriddenStateView::with_state_overrides(storage_view, overrides),
+                OverriddenStateView::with_state_overrides(storage_view, overrides)?,
             ),
             None => self.estimate_gas_with_view(request, block_context, storage_view),
         }
@@ -812,6 +812,8 @@ pub enum EthCallError {
     Repository(#[from] RepositoryError),
     #[error(transparent)]
     State(#[from] StateError),
+    #[error(transparent)]
+    StateOverride(#[from] StateOverrideError),
 
     /// Error occurred during debug tracing
     #[error("Tracer error: {0:?}")]
