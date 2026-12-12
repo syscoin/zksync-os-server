@@ -88,18 +88,28 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> PipelineComponent
                 .collect_batches(input, None, &output, state_reporter)
                 .await;
         }
-        // Let workers start subsequent jobs during a ChainLock wait. Wallet publication,
-        // finality checks and release into batch verification remain strictly ordered.
-        let (tx, mut rx) = mpsc::channel::<Pending>(8);
+        // The wallet journal serializes funding. Overlap ChainLock waits, but
+        // release only a contiguous prefix, including batches without new blobs.
+        let (tx, rx) = mpsc::channel::<Pending>(1);
         let deployment = self.batcher_config.direct_poda_rehearsal.clone();
         let publish = async {
-            while let Some((batch, blobs)) = rx.recv().await {
-                if let Some(blobs) = blobs {
-                    let config = deployment.as_ref().context("missing PoDA deployment")?;
-                    direct_poda::publish(config, &batch.batch.batch_info.operator_da_input, &blobs)
+            use futures::StreamExt;
+            let config = deployment.as_ref().context("missing PoDA deployment")?;
+            let mut ready = tokio_stream::wrappers::ReceiverStream::new(rx)
+                .map(|(batch, blobs)| async move {
+                    if let Some(blobs) = blobs {
+                        direct_poda::publish(
+                            config,
+                            &batch.batch.batch_info.operator_da_input,
+                            &blobs,
+                        )
                         .await?;
-                }
-                output.send_and_record(batch, &state_reporter)?;
+                    }
+                    anyhow::Ok(batch)
+                })
+                .buffered(8);
+            while let Some(batch) = ready.next().await {
+                output.send_and_record(batch?, &state_reporter)?;
             }
             anyhow::Ok(())
         };
