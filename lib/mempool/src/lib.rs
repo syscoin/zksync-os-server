@@ -12,7 +12,9 @@ pub use interop_fee_updater::{InteropFeeUpdaterConfig, LocalEthCall};
 
 mod pool;
 // SYSCOIN: Re-export the interop companion selection contract used by the V32 sequencer.
-pub use pool::{Config, InteropCompanionRequest, MarkingTxStream, Pool, StreamOutcomeKind};
+pub use pool::{
+    Config, InteropCompanionRequest, MarkingTxStream, Pool, StreamOutcomeKind, update_local_l2_head,
+};
 
 mod metrics;
 
@@ -20,5 +22,5 @@ mod metrics;
 pub use reth_transaction_pool::error::{InvalidPoolTransactionError, PoolError, PoolErrorKind};
 pub use reth_transaction_pool::{
     CanonicalStateUpdate, NewSubpoolTransactionStream, NewTransactionEvent, PoolConfig,
-    PoolUpdateKind, SubPoolLimit, ValidPoolTransaction,
+    PoolUpdateKind, SubPoolLimit, TransactionPool, ValidPoolTransaction,
 };

@@ -148,7 +148,8 @@ impl<Ok> ToRpcResult<Ok, EthSendRawTransactionError> for Result<Ok, EthSendRawTr
             | EthSendRawTransactionError::BlacklistedTransaction
             | EthSendRawTransactionError::EdgeDaAdmissionCheckFailed(_)
             | EthSendRawTransactionError::PoolError(_) => invalid_params_rpc_err(err.to_string()),
-            EthSendRawTransactionError::NotAcceptingTransactions(_) => {
+            EthSendRawTransactionError::NotAcceptingTransactions(_)
+            | EthSendRawTransactionError::PrivateFixtureCapacity => {
                 internal_rpc_err(err.to_string())
             }
             EthSendRawTransactionError::GasRateLimited { ref retry_after } => {

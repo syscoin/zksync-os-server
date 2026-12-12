@@ -182,7 +182,8 @@ impl NetworkTransactionBuilder<Zksync> for ZkTransactionRequest {
             ZkTxType::L2(ty) => {
                 <TransactionRequest as NetworkTransactionBuilder<Ethereum>>::complete_type(
                     &self.0,
-                    ty.into(),
+                    ty.try_into()
+                        .map_err(|_| vec!["signed private payment frame"])?,
                 )
             }
         }

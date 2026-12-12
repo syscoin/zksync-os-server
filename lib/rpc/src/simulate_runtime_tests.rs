@@ -92,6 +92,8 @@ fn context() -> BlockContext {
 fn config() -> crate::config::RpcConfig {
     crate::config::RpcConfig {
         address: "127.0.0.1:0".into(),
+        local_private_payments_genesis: None,
+        ordinary_fixture_max_blocks: None,
         eth_call_gas: 30_000_000,
         block_timestamp_offset_seconds: 0,
         js_tracer_timeout: Duration::from_secs(1),

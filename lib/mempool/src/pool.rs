@@ -514,28 +514,7 @@ impl<T: L2Subpool> Pool<T> {
             .on_canonical_state_change(l1_transactions)
             .await;
 
-        let (header, hash) = header.into_parts();
-        let body = BlockBody::default();
-        let block = Block::new(header, body);
-        let sealed_block = SealedBlock::new_unchecked(block, hash);
-        let changed_accounts = account_diffs
-            .iter()
-            .map(|diff| ChangedAccount {
-                address: diff.address,
-                nonce: diff.nonce,
-                balance: diff.balance,
-            })
-            .collect();
-        self.l2_subpool
-            .on_canonical_state_change(CanonicalStateUpdate {
-                new_tip: &sealed_block,
-                // pending block fees will be set later in `update_pending_block_fees`
-                pending_block_base_fee: 0,
-                pending_block_blob_fee: None,
-                changed_accounts,
-                mined_transactions: l2_transactions,
-                update_kind: PoolUpdateKind::Commit,
-            });
+        update_local_l2_head(&self.l2_subpool, header, account_diffs, l2_transactions);
 
         // Propagate the just-finalized protocol version to the L2 validator so version-gated
         // stateless checks use the correct version for incoming transactions.
@@ -704,4 +683,34 @@ mod tests {
             );
         }
     }
+}
+
+/// Apply the canonical L2 account and transaction deltas to reth's pending pool.
+pub fn update_local_l2_head(
+    pool: &impl L2Subpool,
+    header: Sealed<Header>,
+    account_diffs: &[AccountDiff],
+    l2_transactions: Vec<TxHash>,
+) {
+    let (header, hash) = header.into_parts();
+    let body = BlockBody::default();
+    let block = Block::new(header, body);
+    let sealed_block = SealedBlock::new_unchecked(block, hash);
+    let changed_accounts = account_diffs
+        .iter()
+        .map(|diff| ChangedAccount {
+            address: diff.address,
+            nonce: diff.nonce,
+            balance: diff.balance,
+        })
+        .collect();
+    pool.on_canonical_state_change(CanonicalStateUpdate {
+        new_tip: &sealed_block,
+        // pending block fees will be set later in `update_pending_block_fees`
+        pending_block_base_fee: 0,
+        pending_block_blob_fee: None,
+        changed_accounts,
+        mined_transactions: l2_transactions,
+        update_kind: PoolUpdateKind::Commit,
+    });
 }

@@ -47,13 +47,11 @@ require_published_value SYSCOIN_GAS_TANK_ADDRESS \
   ZKSYNC_OS_SYSCOIN_GAS_TANK_ADDRESS "${PUBLISHED_GAS_TANK_ADDRESS}"
 # SYSCOIN: The patched workspace supports the single canonical V32 lane.
 : "${PROTOCOL_VERSION:=v32.0}"
-: "${ZKSYNC_OS_GIT_URL:=https://github.com/matter-labs/zksync-os.git}"
 : "${CARGO_TARGET_DIR:=${REPO_ROOT}/target}"
 : "${GATEWAY_DIR:=${SYSCOIN_PATCHED_OS_BUILD_ROOT:-${CARGO_TARGET_DIR}/syscoin-zksync-os-server-build}}"
 
 export CARGO_TARGET_DIR GATEWAY_DIR PROTOCOL_VERSION
 export SYSCOIN_EDGE_DA_COMMIT_TARGET SYSCOIN_GAS_TANK_ADDRESS
-export ZKSYNC_OS_GIT_URL
 export ZKSYNC_OS_FORCE_PATCHED_WORKSPACE=true
 export ZKSYNC_OS_SERVER_PATH="${REPO_ROOT}"
 export ZKSYNC_OS_STATIC_BUILD_CONTEXT=true

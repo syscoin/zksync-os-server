@@ -145,3 +145,13 @@ tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 semver.workspace = true
+
+[dev-dependencies.zk_os_api]
+workspace = true
+features = ["dev-frame-block"]
+
+[dev-dependencies.zk_os_basic_system]
+workspace = true
+
+[dev-dependencies.zksync_os_merkle_tree_api]
+workspace = true

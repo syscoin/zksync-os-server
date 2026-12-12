@@ -44,8 +44,11 @@ impl L2PooledTransaction {
     pub fn new(transaction: L2Transaction, encoded_length: usize) -> Self {
         let mut blob_sidecar = EthBlobTransactionSidecar::None;
 
-        let gas_cost = U256::from(transaction.max_fee_per_gas())
-            .saturating_mul(U256::from(transaction.gas_limit()));
+        let gas_cost = match transaction.inner() {
+            L2Envelope::PrivatePayment(payment) => payment.fee_budget(),
+            _ => U256::from(transaction.max_fee_per_gas())
+                .saturating_mul(U256::from(transaction.gas_limit())),
+        };
 
         let mut cost = gas_cost.saturating_add(transaction.value());
 
