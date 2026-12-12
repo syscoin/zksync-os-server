@@ -65,12 +65,7 @@ impl Selection {
             fs::File::open(root)?.sync_all()?;
             return Ok(());
         }
-        let mut staged = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(&mut staged, &selected)?;
-        staged.as_file().sync_all()?;
-        staged.persist_noclobber(path)?;
-        fs::File::open(root)?.sync_all()?;
-        Ok(())
+        super::direct_poda::persist(path, &serde_json::to_vec(&selected)?, false)
     }
 }
 
