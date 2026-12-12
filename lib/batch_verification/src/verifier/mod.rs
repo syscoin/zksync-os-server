@@ -537,7 +537,10 @@ mod tests {
         let state = MemoryStateHistory::from_genesis_state(&genesis);
         let dir = tempfile::tempdir().unwrap();
         let tree = genesis_tree(&genesis, dir.path());
-        let block = empty_tree_block(&tree, protocol.clone());
+        let mut previous = genesis_stored_batch_info(&genesis, &tree);
+        let mut block = empty_tree_block(&tree, protocol.clone());
+        block.record.block_context.block_hashes =
+            genesis.context.block_hashes.push(genesis.header.hash());
         let run = zksync_os_native_pig::generate_syscoin_poda_batch_run(
             &[NativeBatchBlock {
                 replay_record: &block.record,
@@ -560,7 +563,14 @@ mod tests {
             .flat_map(|chunk| Blake2s256::digest(chunk).to_vec())
             .collect();
         let (pending, publication) = run
-            .build_syscoin_poda_batch_info(BATCH_NUMBER, &protocol, CHAIN_ID, SL_CHAIN_ID)
+            .seal_syscoin_poda_batch(
+                &previous,
+                BATCH_NUMBER,
+                1..=1,
+                &protocol,
+                CHAIN_ID,
+                SL_CHAIN_ID,
+            )
             .unwrap();
         assert_eq!(
             (pending.first_block_number, pending.last_block_number),
@@ -572,6 +582,31 @@ mod tests {
         assert!(
             run.build_syscoin_poda_batch_info(BATCH_NUMBER, &protocol, CHAIN_ID, SL_CHAIN_ID + 1)
                 .is_err()
+        );
+        for (number, blocks) in [(BATCH_NUMBER + 1, 1..=1), (BATCH_NUMBER, 2..=2)] {
+            assert!(
+                run.seal_syscoin_poda_batch(
+                    &previous,
+                    number,
+                    blocks,
+                    &protocol,
+                    CHAIN_ID,
+                    SL_CHAIN_ID
+                )
+                .is_err()
+            );
+        }
+        previous.state_commitment = !previous.state_commitment;
+        assert!(
+            run.seal_syscoin_poda_batch(
+                &previous,
+                BATCH_NUMBER,
+                1..=1,
+                &protocol,
+                CHAIN_ID,
+                SL_CHAIN_ID
+            )
+            .is_err()
         );
         let mut changed_run = run;
         changed_run.batch_public_input_hash = !changed_run.batch_public_input_hash;
@@ -694,6 +729,130 @@ mod tests {
             },
             ProverInput::Real(native_batch_run.prover_input),
         )
+    }
+
+    #[tokio::test]
+    #[ignore = "set ZKSYS_V33_GENESIS to the v33.2 Era contracts genesis JSON"]
+    async fn registered_v33_batch_extends_the_private_nevm_diamond() {
+        use alloy::sol_types::SolEvent;
+        use zksync_os_contract_interface::IL1GenesisUpgrade::GenesisUpgrade;
+        use zksync_os_types::L1UpgradeEnvelope;
+
+        const EDGE: u64 = 6565;
+        const NEVM: u64 = 31337;
+        let registered = alloy::primitives::b256!(
+            "63cdd29fd84683302a9472e47fe77756b8f8042bf2b5f13ed1988ff75f799789"
+        );
+        let l1_block = alloy::primitives::b256!(
+            "03725267f9ade4a74f168ae033fcbc0852069b13753d02238762807fbc7734e1"
+        );
+        let l1_tx = alloy::primitives::b256!(
+            "cf352c7bceb89f9be07ee93aef5e7e212cf1706da120d2dd1ec9638c1d1764f7"
+        );
+        let diamond = address!("2ed813775c8d13b1d0dc1d96acffb28a31511235");
+        let log: alloy::rpc::types::Log =
+            serde_json::from_slice(include_bytes!("fixtures/private-v33-genesis-upgrade.json"))
+                .unwrap();
+        assert_eq!(log.address(), diamond);
+        assert_eq!(log.block_hash, Some(l1_block));
+        assert_eq!(log.transaction_hash, Some(l1_tx));
+        let event = GenesisUpgrade::decode_log(&log.inner).unwrap().data;
+        assert_eq!(event._zkChain, diamond);
+        assert!(event._factoryDeps.is_empty());
+        let protocol = ProtocolSemanticVersion::try_from(event._protocolVersion).unwrap();
+        assert_eq!(protocol, ProtocolSemanticVersion::new(0, 33, 2));
+        let upgrade = L1UpgradeEnvelope::try_from(event._l2Transaction).unwrap();
+        let upgrade_hash = *upgrade.hash();
+        let path = PathBuf::from(std::env::var_os("ZKSYS_V33_GENESIS").unwrap());
+        let genesis = build_genesis(&FileGenesisInputSource::new(path), EDGE, &protocol)
+            .await
+            .unwrap();
+        let state = MemoryStateHistory::from_genesis_state(&genesis);
+        let dir = tempfile::tempdir().unwrap();
+        let tree = genesis_tree(&genesis, dir.path());
+        let previous = genesis_stored_batch_info(&genesis, &tree);
+        assert_eq!(previous.hash(), registered);
+        let mut block = empty_tree_block(&tree, protocol.clone());
+        let ctx = &mut block.record.block_context;
+        ctx.chain_id = EDGE;
+        ctx.block_hashes = genesis.context.block_hashes.push(genesis.header.hash());
+        // First candidate block, one second after the canonical NEVM registration block.
+        ctx.timestamp = 1_796_675_561;
+        block.record.transactions = vec![
+            ZkTransaction::from(upgrade),
+            ZkTransaction::from(SystemTxEnvelope::set_sl_chain_id(NEVM, u64::MAX)),
+        ];
+        let timestamp = ctx.timestamp;
+        let run = zksync_os_native_pig::generate_syscoin_poda_batch_run(
+            &[NativeBatchBlock {
+                replay_record: &block.record,
+                tree_data: &block.tree,
+            }],
+            &state,
+            tree,
+        )
+        .unwrap();
+        assert_eq!(run.upgrade_tx_hash, Some(upgrade_hash));
+        assert_eq!(run.previous_state_commitment, previous.state_commitment);
+        let (pending, blobs) = run
+            .seal_syscoin_poda_batch(&previous, 1, 1..=1, &protocol, EDGE, NEVM)
+            .unwrap();
+        assert_eq!(
+            run.batch_public_input_hash,
+            alloy::primitives::b256!(
+                "50cb189c59460505649cd48e1e4ef934a03bbbadd5d0c96794518133cded597f"
+            )
+        );
+        assert_eq!(
+            B256::from_slice(&Blake2s256::digest(&run.pubdata)),
+            alloy::primitives::b256!(
+                "e8d46c95c53bdbe06b38a75d2940cfd2cbcf58c2e3d0fe99a7689d397b0aa726"
+            )
+        );
+        let Some(evidence) = std::env::var_os("ZKSYS_REGISTERED_EVIDENCE").map(PathBuf::from)
+        else {
+            return;
+        };
+        std::fs::write(
+            evidence.join("batch1-witness.le32"),
+            run.prover_input
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        std::fs::write(
+            evidence.join("batch1-public-input.bin"),
+            run.batch_public_input_hash,
+        )
+        .unwrap();
+        std::fs::write(evidence.join("batch1-pubdata.bin"), &run.pubdata).unwrap();
+        std::fs::write(
+            evidence.join("batch1-pending.json"),
+            serde_json::to_vec_pretty(&pending).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            evidence.join("batch0-stored.json"),
+            serde_json::to_vec_pretty(&previous).unwrap(),
+        )
+        .unwrap();
+        let context = serde_json::json!({
+            "l2_genesis_header_hash": genesis.header.hash(),
+            "registration_block": l1_block,
+            "registration_tx": l1_tx,
+            "timestamp": timestamp,
+            "upgrade_tx": upgrade_hash,
+            "os_public_input":run.batch_public_input_hash,
+            "block_interval": [1, 1],
+            "words": run.prover_input.len(),
+            "da_chunks": blobs.chunks().len(),
+        });
+        std::fs::write(
+            evidence.join("batch1-context.json"),
+            serde_json::to_vec_pretty(&context).unwrap(),
+        )
+        .unwrap();
     }
 
     fn empty_tree_block(

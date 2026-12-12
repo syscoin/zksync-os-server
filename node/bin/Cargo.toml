@@ -93,6 +93,8 @@ alloy = { workspace = true, default-features = false, features = [
     "rand",
 ] }
 blake2.workspace = true
+secrecy.workspace = true
+bitcoin_da_client = { git = "https://github.com/syscoin/bitcoin_da_client.git", rev = "1b6f11d3e538120759e062ca0a478973653c1038" }
 clap = { workspace = true, features = ["derive", "wrap_help"] }
 tokio = { workspace = true, features = ["full"] }
 tokio-stream.workspace = true

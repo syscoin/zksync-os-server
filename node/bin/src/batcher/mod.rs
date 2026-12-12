@@ -4,6 +4,7 @@ use crate::config::BatcherConfig;
 use crate::prover_block::ProverBlock;
 use alloy::consensus::BlobTransactionSidecar;
 use alloy::primitives::Address;
+use anyhow::Context as _;
 use async_trait::async_trait;
 use std::pin::Pin;
 use tokio::sync::mpsc;
@@ -24,6 +25,8 @@ use zksync_os_types::PubdataMode;
 
 pub mod batch_builder;
 mod batch_deadline_policy;
+mod direct_poda;
+mod direct_range;
 mod seal_criteria;
 pub mod util;
 
@@ -219,6 +222,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
 
         let batch_number = prev_batch_info.batch_number + 1;
         let mut blocks = vec![];
+        let mut replay = None;
         let mut accumulator = BatchInfoAccumulator::new(
             self.batcher_config.tx_per_batch_limit,
             self.pubdata_limit_bytes,
@@ -247,6 +251,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                     state_reporter.enter_state(GenericComponentState::Active);
                     match should_seal {
                         Some(true) if !blocks.is_empty() => {
+                            anyhow::ensure!(replay.is_none(), "saved PoDA batch no longer fits seal limits");
                             // some of the limits was reached, start sealing the batch
                             break;
                         }
@@ -278,6 +283,24 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                                 block_number,
                                 "Adding block to a pending batch."
                             );
+
+                            if blocks.is_empty()
+                                && block.record.protocol_version.is_direct_poda_v33()
+                                && let Some(config) = &self.batcher_config.direct_poda_rehearsal
+                            {
+                                let path = direct_range::path(config, self.chain_id, self.chain_address, prev_batch_info.hash())?;
+                                replay = direct_range::Selection::load(&path)?;
+                            }
+                            // The sequencer may have persisted more blocks while waiting for Core.
+                            // Only the saved boundary can reproduce a timeout-sealed opening.
+                            if let Some(saved) = &mut replay {
+                                accumulator.add(&block.output, &block.record);
+                                blocks.push(block);
+                                if saved.replay(block_number)? {
+                                    break;
+                                }
+                                continue;
+                            }
 
                             // Always record the first block's timestamp as the stable deadline
                             // anchor. This must happen before the last_persisted_block check so
@@ -329,6 +352,50 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
         let pubdata_mode = self
             .pubdata_mode
             .adapt_for_protocol_version(protocol_version);
+
+        if protocol_version.is_direct_poda_v33() {
+            let rehearsal = self.batcher_config.direct_poda_rehearsal.as_ref().context(
+                "v33 requires a qualified proof-sidecar worker; direct PoDA rehearsal is disabled",
+            )?;
+            anyhow::ensure!(
+                rehearsal.settlement_chain_id == self.sl_chain_id,
+                "unexpected direct NEVM settlement chain"
+            );
+            let chain_id = self.chain_id;
+            let sl_chain_id = self.sl_chain_id;
+            let state = self.read_state.clone();
+            let tree = self.merkle_tree.clone();
+            let previous = prev_batch_info.clone();
+            let path =
+                direct_range::path(rehearsal, chain_id, self.chain_address, previous.hash())?;
+            let (batch, publication) = tokio::task::spawn_blocking(move || {
+                let (batch, publication) = direct_poda::seal(
+                    &blocks,
+                    &previous,
+                    batch_number,
+                    chain_id,
+                    sl_chain_id,
+                    &state,
+                    tree,
+                )?;
+                direct_range::Selection::pin(
+                    &path,
+                    batch
+                        .first_block_number
+                        .context("missing first direct block")?,
+                    batch
+                        .last_block_number
+                        .context("missing last direct block")?,
+                    &batch.operator_da_input,
+                )?;
+                anyhow::Ok((batch, publication))
+            })
+            .await??;
+            direct_poda::publish(rehearsal, &batch.operator_da_input, &publication).await?;
+            anyhow::bail!(
+                "direct PoDA for batch {batch_number} is ChainLocked; v33 proof-sidecar settlement is not enabled"
+            );
+        }
 
         /* ---------- seal the batch ---------- */
         let batch_envelope = self
@@ -417,6 +484,11 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
             last_block_number,
             existing_batch.last_block_number(),
             "Block number mismatch in last block of a rebuilt batch"
+        );
+
+        anyhow::ensure!(
+            !blocks[0].record.protocol_version.is_direct_poda_v33(),
+            "cannot resume an already committed v33 batch until the proof-sidecar pipeline is available"
         );
 
         // Rebuild the batch from blocks.

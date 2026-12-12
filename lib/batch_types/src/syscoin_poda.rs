@@ -9,7 +9,7 @@ const MAX_CHUNKS: usize = 32;
 pub struct SyscoinPodaBlobs(Vec<u8>);
 
 impl SyscoinPodaBlobs {
-    pub(super) fn from_pubdata(mut pubdata: Vec<u8>) -> anyhow::Result<Self> {
+    pub fn from_pubdata(mut pubdata: Vec<u8>) -> anyhow::Result<Self> {
         anyhow::ensure!(
             pubdata.starts_with(&[3, 0]),
             "Syscoin PoDA requires v3 full pubdata from the batch program"

@@ -134,6 +134,30 @@ impl NativeBatchRunOutput {
         Ok((batch_info, blobs))
     }
 
+    /// Check the chain's previous batch and selected block interval before any Core publication.
+    pub fn seal_syscoin_poda_batch(
+        &self,
+        previous: &zksync_os_contract_interface::models::StoredBatchInfo,
+        batch_number: u64,
+        block_range: std::ops::RangeInclusive<u64>,
+        protocol_version: &ProtocolSemanticVersion,
+        chain_id: u64,
+        sl_chain_id: u64,
+    ) -> anyhow::Result<(PendingBatchInfo, SyscoinPodaBlobs)> {
+        anyhow::ensure!(
+            previous.batch_number.checked_add(1) == Some(batch_number)
+                && previous.state_commitment == self.previous_state_commitment,
+            "direct PoDA batch does not extend the stored batch"
+        );
+        anyhow::ensure!(
+            !block_range.is_empty()
+                && self.first_block_number == *block_range.start()
+                && self.last_block_number == *block_range.end(),
+            "direct PoDA guest block range differs from the sealed block range"
+        );
+        self.build_syscoin_poda_batch_info(batch_number, protocol_version, chain_id, sl_chain_id)
+    }
+
     fn check_chain_ids(&self, chain_id: u64, sl_chain_id: u64) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.chain_id == chain_id,

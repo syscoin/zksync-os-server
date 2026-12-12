@@ -33,6 +33,7 @@ secrecy.workspace = true
 vise.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 alloy = { workspace = true, default-features = false, features = ["providers", "rpc-client", "transports"] }
 blake2.workspace = true
 semver.workspace = true
