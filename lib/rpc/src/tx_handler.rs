@@ -86,7 +86,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             ));
         }
 
-        // Sample pending before height: the fixture publishes the WAL record before
+        // Sample pending before height: the fixture publishes the applied head before
         // removing the sealed transaction. Concurrent sealing can only overcount.
         let _fixture_guard = if let Some(max) = self.config.ordinary_fixture_max_blocks {
             let guard = self.fixture_insertion.lock().await;
@@ -121,6 +121,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 .config
                 .local_private_payments_genesis
                 .expect("checked above");
+            let fixture = self.config.ordinary_fixture_max_blocks.is_some();
             let raw = tx_bytes.clone();
             let storage = self.storage.clone();
             let permit = self
@@ -133,7 +134,11 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
                 use zksync_os_interface::traits::ReadStorage as _;
                 let genesis_profile = crate::private_payments::checked_genesis(&storage, genesis)?;
-                let ctx = build_pending_block_context(&storage, 31337);
+                let ctx = if fixture {
+                    crate::ordinary_fixture_context(storage.replay_storage())?
+                } else {
+                    build_pending_block_context(&storage, 31337)
+                };
                 let parent = ctx
                     .block_number
                     .checked_sub(1)

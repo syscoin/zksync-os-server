@@ -259,6 +259,34 @@ pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
     Ok(())
 }
 
+/// The local fixture advances one second per block. Admission and sealing must
+/// agree on the VM timestamp and the canonical parent hash, even after replay.
+pub fn ordinary_fixture_context(
+    replay: &dyn zksync_os_storage_api::ReadReplay,
+) -> anyhow::Result<BlockContext> {
+    use anyhow::Context as _;
+    let height = replay.latest_record();
+    let parent = replay
+        .get_context(height)
+        .context("missing fixture parent")?;
+    let hash = replay
+        .canonical_hash(height)
+        .context("missing fixture header hash")?;
+    anyhow::ensure!(
+        parent.block_number == height,
+        "fixture parent height mismatch"
+    );
+    Ok(BlockContext {
+        block_number: height.checked_add(1).context("fixture height overflow")?,
+        timestamp: parent
+            .timestamp
+            .checked_add(1)
+            .context("fixture timestamp overflow")?,
+        block_hashes: parent.block_hashes.push(hash),
+        ..parent
+    })
+}
+
 /// Normal Ethereum submission and receipt handlers used by the settlement-free local fixture.
 pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
     config: RpcConfig,
