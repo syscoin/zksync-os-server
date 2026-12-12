@@ -5,7 +5,7 @@ use alloy::providers::Provider;
 use alloy::transports::{RpcError, TransportError};
 use anyhow::{Context, ensure};
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zksync_os_batch_types::batcher_model::{BatchMetadata, FriProof};
 use zksync_os_provider::NodeProvider;
 
@@ -23,6 +23,7 @@ alloy::sol! {
     }
 }
 
+const RECEIPT_WAIT_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const RECEIPT_GATEWAY_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RECEIPT_GATEWAY_RETRIES: usize = 2;
 
@@ -71,6 +72,21 @@ where
     }
 }
 
+// Keep the exact waiter alive: cancelling its consumer would drop the in-order batch.
+async fn report_while_waiting<T>(
+    wait: impl Future<Output = T>,
+    interval: Duration,
+    mut report_pending: impl FnMut(),
+) -> T {
+    tokio::pin!(wait);
+    loop {
+        match tokio::time::timeout(interval, wait.as_mut()).await {
+            Ok(result) => return result,
+            Err(_) => report_pending(),
+        }
+    }
+}
+
 pub(crate) struct DirectReceipts {
     provider: NodeProvider,
     worker: DirectGkrWorkerConfig,
@@ -109,6 +125,33 @@ impl DirectReceipts {
             metadata.previous_stored_batch_info.state_commitment,
             chain_config,
         );
+        report_while_waiting(
+            self.wait_for_receipt(metadata, statement, chain_config),
+            RECEIPT_WAIT_REPORT_INTERVAL,
+            || {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                tracing::warn!(
+                    batch_number = batch.batch_number,
+                    batch_age_secs = now.saturating_sub(batch.commit_info.first_block_timestamp),
+                    %statement,
+                    retryable = true,
+                    "direct GKR receipt pending at the certified settlement head; preserving batch order"
+                );
+            },
+        )
+        .await
+    }
+
+    async fn wait_for_receipt(
+        &self,
+        metadata: &BatchMetadata,
+        statement: B256,
+        chain_config: B256,
+    ) -> anyhow::Result<FriProof> {
+        let batch = &metadata.batch_info;
         let mut finalized = self.provider.required_finalized_header_watcher().await;
         loop {
             // Bind every read to one canonical block, even if finality advances between requests.
@@ -187,6 +230,18 @@ impl DirectGkrWorkerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reports_pending_without_dropping_the_receipt_waiter() {
+        let (ready, receipt) = tokio::sync::oneshot::channel();
+        let mut ready = Some(ready);
+        let result = report_while_waiting(receipt, Duration::from_millis(1), || {
+            ready.take().unwrap().send(42).unwrap();
+        })
+        .await;
+        assert_eq!(result.unwrap(), 42);
+    }
+
     use alloy::transports::TransportErrorKind;
 
     #[tokio::test]
