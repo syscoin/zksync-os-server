@@ -27,20 +27,27 @@ const RECEIPT_WAIT_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const RECEIPT_GATEWAY_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RECEIPT_GATEWAY_RETRIES: usize = 2;
 
-fn transient_gateway_status(error: &anyhow::Error) -> Option<u16> {
+fn transient_gateway_error(error: &anyhow::Error) -> bool {
     let transport = error
         .downcast_ref::<TransportError>()
         .or_else(|| match error.downcast_ref::<alloy::contract::Error>()? {
             alloy::contract::Error::TransportError(transport) => Some(transport),
             _ => None,
         });
-    match transport {
-        Some(RpcError::Transport(kind)) => kind
-            .as_http_error()
-            .map(|http| http.status)
-            .filter(|status| matches!(status, 502..=504)),
-        _ => None,
-    }
+    let Some(RpcError::Transport(kind)) = transport else {
+        return false;
+    };
+    // The node provider already retries timeouts. Do not start a second retry
+    // budget when it returns its exhausted-retries error.
+    kind.as_http_error()
+        .is_some_and(|http| matches!(http.status, 408 | 502..=504))
+        || kind.as_custom().is_some_and(|err| {
+            err.downcast_ref::<alloy::transports::http::reqwest::Error>()
+                .is_some_and(|err| err.is_timeout() || err.is_connect())
+                || err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::TimedOut)
+        })
 }
 
 async fn retry_gateway_read<T, Fut>(
@@ -53,18 +60,14 @@ where
     let mut retries = 0;
     loop {
         match read().await {
-            Err(error) => {
-                let Some(status) = transient_gateway_status(&error) else {
-                    return Err(error);
-                };
-                if retries == MAX_RECEIPT_GATEWAY_RETRIES {
-                    return Err(error);
-                }
+            Err(error)
+                if retries < MAX_RECEIPT_GATEWAY_RETRIES && transient_gateway_error(&error) =>
+            {
                 retries += 1;
-                tracing::debug!(retry = retries, status, "retrying certified receipt read");
-                tokio::time::sleep(delay).await;
+                tracing::debug!(retry = retries, "retrying certified receipt read");
+                tokio::time::sleep(delay * retries as u32).await;
             }
-            Ok(result) => return Ok(result),
+            result => return result,
         }
     }
 }
@@ -108,7 +111,12 @@ impl DirectReceipts {
         self.worker.check_identity()?;
         ensure!(
             batch.sl_chain_id == self.settlement_chain_id
-                && self.provider.get_chain_id().await? == self.settlement_chain_id,
+                && retry_gateway_read(
+                    || async { Ok(self.provider.get_chain_id().await?) },
+                    RECEIPT_GATEWAY_RETRY_DELAY,
+                )
+                .await?
+                    == self.settlement_chain_id,
             "direct batch settlement chain differs from provider"
         );
         let chain_config =
@@ -148,8 +156,7 @@ impl DirectReceipts {
         loop {
             // Bind every read to one canonical block, even if finality advances between requests.
             let hash = finalized.borrow_and_update().hash;
-            // Gateway outages are not receipt absence. Retry only an explicitly
-            // transient HTTP failure at the exact same canonical block and statement.
+            // Retry the full check at the same finalized hash and statement.
             if retry_gateway_read(
                 || self.check_at(hash, metadata.chain_address, batch.chain_id, statement),
                 RECEIPT_GATEWAY_RETRY_DELAY,
@@ -305,15 +312,27 @@ mod tests {
         assert_eq!(attempts, 1 + MAX_RECEIPT_GATEWAY_RETRIES);
     }
 
-    use alloy::network::EthereumWallet;
+    #[test]
+    fn only_transient_transport_errors_retry() {
+        let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert!(transient_gateway_error(
+            &TransportErrorKind::custom(timeout).into()
+        ));
+        let exhausted =
+            TransportErrorKind::custom_str("Max retries exceeded L1 RPC request timed out");
+        assert!(!transient_gateway_error(&exhausted.into()));
+        assert!(!transient_gateway_error(&anyhow::anyhow!(
+            "direct GKR verification key mismatch"
+        )));
+    }
+
     use alloy::primitives::{Bytes, hex};
-    use alloy::providers::ProviderBuilder;
     use alloy::sol_types::SolCall;
-    use axum::{Json, Router, routing::post};
+    use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
     use serde_json::{Value, json};
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     #[tokio::test]
@@ -334,7 +353,10 @@ mod tests {
         let included = Arc::new(AtomicBool::default());
         let seen = included.clone();
         let seen_runtime = runtime.clone();
+        let reads = Arc::new(AtomicUsize::default());
+        let attempts = reads.clone();
         let rpc = move |Json(request): Json<Value>| {
+            let attempts = attempts.clone();
             let seen = seen.clone();
             let runtime = seen_runtime.clone();
             async move {
@@ -345,7 +367,13 @@ mod tests {
                     "eth_chainId" => json!("0x7a69"),
                     "eth_getCode" => {
                         assert_eq!(params, &json!([addr, expected_block]));
-                        json!(runtime)
+                        match attempts.fetch_add(1, Ordering::SeqCst) {
+                            // The provider retries the hung RPC. The receipt waiter retries
+                            // a subsequent 504 at the same pinned block.
+                            0 => return std::future::pending().await,
+                            1 => return StatusCode::GATEWAY_TIMEOUT.into_response(),
+                            _ => json!(runtime),
+                        }
                     }
                     "eth_call" => {
                         assert_eq!(params[1], expected_block);
@@ -376,10 +404,10 @@ mod tests {
                     _ => {
                         return Json(
                             json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"unsupported"}}),
-                        );
+                        ).into_response();
                     }
                 };
-                Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
+                Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
             }
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -389,18 +417,28 @@ mod tests {
                 .await
                 .unwrap()
         });
-        let provider = ProviderBuilder::new()
-            .disable_recommended_fillers()
-            .wallet(EthereumWallet::default())
-            .connect_http(url.parse().unwrap());
-        let provider = NodeProvider::new(provider).await.unwrap();
+        let mut config = crate::config::ProviderConfig::new(url, Duration::from_secs(1));
+        config.max_retries = 1;
+        config.retry_backoff = Duration::from_millis(1);
+        config.request_timeout = Duration::from_millis(500);
+        let provider = crate::provider::build_node_provider(
+            &config,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            0,
+            crate::provider::ProviderKind::L1,
+        )
+        .await;
         let mut checker = DirectReceipts::new(provider, checker_config.clone(), 31337);
         assert!(
-            !checker
-                .check_at(hash, diamond, 6565, statement)
-                .await
-                .unwrap()
+            !retry_gateway_read(
+                || checker.check_at(hash, diamond, 6565, statement),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap()
         );
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
         included.store(true, Ordering::SeqCst);
         assert!(
             checker
