@@ -264,6 +264,11 @@ alloy::sol! {
         function upgradeCutDataBlock(uint256 protocolVersion) external view returns (uint256);
     }
 
+    interface IDefaultUpgrade {
+        function upgrade(IChainTypeManager.ProposedUpgrade calldata proposed) external returns (bytes32);
+        function upgradeVerifierOnly(uint256 newProtocolVersion) external returns (bytes32);
+    }
+
     // `ValidatorTimelock.sol`
     // Used by the node startup flow to revert committed batches before local block rebuild.
     #[sol(rpc)]
