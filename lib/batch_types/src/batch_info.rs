@@ -286,6 +286,19 @@ impl PendingBatchInfo {
         })
     }
 
+    /// The full register digest checked by the post-v31 guest and the Era executor.
+    pub fn guest_public_input(&self, previous_state: B256, chain_config_hash: B256) -> B256 {
+        keccak256(
+            (
+                previous_state,
+                self.new_state_commitment,
+                chain_config_hash,
+                self.v32_batch_output_hash(),
+            )
+                .abi_encode_params(),
+        )
+    }
+
     /// Calculate keccak256 hash of BatchOutput part of public input (the batch commitment).
     fn public_input_hash(&self) -> B256 {
         let commit_info = &self.commit_info;
