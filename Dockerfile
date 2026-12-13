@@ -23,11 +23,11 @@ COPY --from=planner /app/recipe.json recipe.json
 # cargo-chef omits local registry patches outside the workspace from its recipe.
 COPY compat/ compat/
 # Build dependencies (this is the caching Docker layer)
-RUN cargo chef cook --bin zksync-os-server --release --features gcp --recipe-path recipe.json
+RUN cargo chef cook --bin zksync-os-server --release --features gcp,zk_os_api_0_5_6/zksys-5757 --recipe-path recipe.json
 
 # Build application
 COPY . .
-RUN cargo build --locked --release --bin zksync-os-server --features gcp
+RUN cargo build --locked --release --bin zksync-os-server --features gcp,zk_os_api_0_5_6/zksys-5757
 
 #################################
 # -------- Runtime -------------#
