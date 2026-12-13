@@ -1526,7 +1526,8 @@ pub struct ProverInputGeneratorConfig {
 pub struct DirectGkrWorkerConfig {
     /// Existing private directory on the host serving GKR worker inputs.
     pub job_directory: std::path::PathBuf,
-    /// Private directory containing atomic worker result directories.
+    /// Private directory of atomic worker results containing receipt.json and proof.nc4.
+    /// The receipt hashes the exact NC4 file. The proof identity remains native-ext6-nc1.
     pub result_directory: std::path::PathBuf,
     /// Independently approved SHA-256 of the native release qualification.
     pub qualification_sha256: alloy::primitives::B256,

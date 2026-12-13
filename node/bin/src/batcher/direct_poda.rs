@@ -568,6 +568,22 @@ fn read_result(path: &Path, limit: usize) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn read_native_sidecar(result: &Path) -> anyhow::Result<Vec<u8>> {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let proof = read_result(&result.join("proof.nc4"), LIMIT)?;
+    anyhow::ensure!(
+        proof.len() >= 9 && proof.starts_with(b"NC\x0c\x04"),
+        "invalid native NC4 header"
+    );
+    // Only the decoded word stream is aligned. Publish and journal the exact NC4 bytes.
+    let packed = u32::from_le_bytes(proof[4..8].try_into()?) as usize;
+    anyhow::ensure!(
+        (4..=LIMIT).contains(&packed) && packed.is_multiple_of(4),
+        "invalid native NC4 packed length"
+    );
+    Ok(proof)
+}
+
 pub(crate) async fn publish_result(
     config: &DirectPodaRehearsalConfig,
     manifest: B256,
@@ -617,16 +633,15 @@ pub(crate) async fn publish_result(
                 && r.manifest_sha256 == manifest,
             "native result differs from the sealed assignment"
         );
-        let proof = read_result(&result.join("proof.le32"), 2 * 1024 * 1024)?;
+        let proof = read_native_sidecar(&result)?;
         anyhow::ensure!(
-            proof.len().is_multiple_of(4)
-                && hex::encode(sha2::Sha256::digest(&proof)) == r.proof_sha256,
-            "native proof length or digest mismatch"
+            hex::encode(sha2::Sha256::digest(&proof)) == r.proof_sha256,
+            "native proof digest mismatch"
         );
         anyhow::Ok(proof)
     })
     .await??;
-    // Core verifies the raw stream independently. Local metadata never supplies the lookup key.
+    // Core decodes and verifies independently. Local metadata never supplies the lookup key.
     publish_native(
         config,
         keccak256([recursion.0, statement.0].concat()),
@@ -1176,6 +1191,38 @@ mod tests {
         )
     }
 
+    const NC4_PROOF: &str = "4e430c048000000003";
+
+    #[test]
+    fn native_sidecar_bounds_wire_and_packed_lengths_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |bytes: &[u8]| {
+            std::fs::write(dir.path().join("proof.nc4"), bytes).unwrap();
+            read_native_sidecar(dir.path())
+        };
+        let mut proof = hex::decode(NC4_PROOF).unwrap();
+        assert!(read(&proof[..8]).is_err());
+        proof[3] = 3;
+        assert!(read(&proof).is_err());
+        proof[3] = 4;
+        let limit = 2 * 1024 * 1024;
+        for (packed, valid) in [
+            (0u32, false),
+            (4, true),
+            (5, false),
+            (limit, true),
+            (limit + 4, false),
+        ] {
+            proof[4..8].copy_from_slice(&packed.to_le_bytes());
+            assert_eq!(read(&proof).is_ok(), valid, "packed length {packed}");
+        }
+        proof[4..8].copy_from_slice(&limit.to_le_bytes());
+        proof.resize(limit as usize, 0);
+        assert_eq!(read(&proof).unwrap(), proof);
+        proof.push(0);
+        assert!(read(&proof).is_err());
+    }
+
     #[tokio::test]
     async fn native_result_binds_the_job_and_replays_the_exact_signed_proof() {
         use alloy::primitives::{Address, keccak256};
@@ -1190,7 +1237,7 @@ mod tests {
             "02{}",
             hex::encode(keccak256([recursion.0, statement.0].concat()))
         );
-        let proof = [1, 2, 3, 4];
+        let proof = hex::decode(NC4_PROOF).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let results = dir.path().canonicalize().unwrap().join("results");
         let output = results.join(format!(
@@ -1202,7 +1249,7 @@ mod tests {
         let receipt = json!({
             "batch_number": 7, "public_input": statement, "recursion_hash": recursion,
             "qualification_sha256": hex::encode(qualification), "manifest_sha256": hex::encode(manifest),
-            "proof_sha256": hex::encode(sha2::Sha256::digest(proof)),
+            "proof_sha256": hex::encode(sha2::Sha256::digest(&proof)),
         });
         std::fs::write(output.join("receipt.json"), receipt.to_string()).unwrap();
         let connect = || RpcStep("getblockhash", json!([0]), Ok(json!(hex::encode(genesis))));
@@ -1216,7 +1263,7 @@ mod tests {
                 )),
             )
         };
-        let relay = || json!(["abcd", hex::encode(txid), "01020304"]);
+        let relay = || json!(["abcd", hex::encode(txid), NC4_PROOF]);
         let mined = |locked: bool| {
             RpcStep(
                 "getnevmblobdata",
@@ -1232,7 +1279,7 @@ mod tests {
             missing(),
             RpcStep(
                 "syscoinpreparenevmblob",
-                json!(["01020304", false, wire]),
+                json!([NC4_PROOF, false, wire]),
                 Ok(json!({"versionhash": wire, "txid": txid, "hex":"abcd"})),
             ),
             RpcStep(
@@ -1266,7 +1313,9 @@ mod tests {
                 .concat(),
             ),
         });
-        std::fs::write(output.join("proof.le32"), [0; 4]).unwrap();
+        let mut corrupt = proof.clone();
+        corrupt[8] ^= 1;
+        std::fs::write(output.join("proof.nc4"), corrupt).unwrap();
         assert!(
             publish_result(&config, manifest, 7, statement)
                 .await
@@ -1274,7 +1323,7 @@ mod tests {
                 .to_string()
                 .contains("digest")
         );
-        std::fs::write(output.join("proof.le32"), proof).unwrap();
+        std::fs::write(output.join("proof.nc4"), proof).unwrap();
         assert!(
             publish_result(&config, manifest, 7, !statement)
                 .await
