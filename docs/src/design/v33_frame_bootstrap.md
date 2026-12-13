@@ -47,9 +47,21 @@ The approved genesis contains no example balances. Check the CREATE2
 factory, salt and creation bytes including the token proxy argument.
 The tank runtime at `0xb49943ea232624dd4aa63e18186076c6c99a68ef` must hash
 to `0x041faf31b2f3576502f25fd5d106eaf411611e42dc996c28872abe487cb6e269`.
-From a clone containing the pinned Server source, run
-`python3 scripts/check-v33-prepaid-tank.py ../zksync-os ../pali-wallet`
-with offline Foundry and solc 0.8.28. Check the deployed proxy implementation,
+The initial token admin and ProxyAdmin owner is
+`0x622a54Ea3a123127cA5fe8B98DE90E957471093A`. Changing that address changes
+both the proxy constructor and the token initializer. The resulting token
+address also changes the tank address and its immutable runtime.
+
+Use the official Pali and Era release checkouts with Era's OpenZeppelin v4
+submodules, the Server history and the matching zkOS source. With cached
+solc 0.8.28 and Foundry, run
+
+```sh
+python3 scripts/check-v33-prepaid-tank.py ../zksync-os ../pali-wallet ../era-contracts
+```
+
+This rebuilds the four CREATE2 addresses offline and checks the selected
+Pali commit, Server fixture and pinned guest. Check the deployed implementation,
 admin and burner permission separately.
 
 An ordinary priced application estimate uses canonical state at the selected
