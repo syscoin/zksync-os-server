@@ -643,12 +643,9 @@ async fn publish_native(
     let mut core = Core::connect(config).await?;
     core.native_receipt = Some(receipt);
     let content = B256::from_slice(&Blake2s256::digest(proof));
-    tokio::time::timeout(
-        config.finality_timeout,
-        publish_chunks(&core, &[(content, proof)], config.poll_interval, &mut None),
-    )
-    .await
-    .context("timed out waiting for ChainLocked native proof")?
+    // The certified receipt waiter owns this job until finality. Keep watching
+    // for eviction or reorg without applying the DA rehearsal deadline.
+    publish_chunks(&core, &[(content, proof)], config.poll_interval, &mut None).await
 }
 
 pub(super) async fn publish(
@@ -1220,6 +1217,15 @@ mod tests {
             )
         };
         let relay = || json!(["abcd", hex::encode(txid), "01020304"]);
+        let mined = |locked: bool| {
+            RpcStep(
+                "getnevmblobdata",
+                json!([wire]),
+                Ok(
+                    json!({"versionhash":wire,"txid":txid,"height":9,"blockhash":!txid,"chainlock":locked}),
+                ),
+            )
+        };
         let steps = vec![
             connect(),
             missing(),
@@ -1239,13 +1245,9 @@ mod tests {
             missing(),
             missing(),
             RpcStep("syscoinrelaynevmblob", relay(), Ok(json!(txid))),
-            RpcStep(
-                "getnevmblobdata",
-                json!([wire]),
-                Ok(json!({
-                    "versionhash":wire,"txid":txid,"height":9,"blockhash":!txid,"chainlock":true
-                })),
-            ),
+            mined(false),
+            mined(false),
+            mined(true),
         ];
         let (mut config, remaining, server) = scripted_core(steps, dir.path(), genesis).await;
         config.gkr_worker = Some(crate::config::DirectGkrWorkerConfig {
@@ -1289,6 +1291,9 @@ mod tests {
             )
             .contains("lost reply")
         );
+        // A mined proof outlives the DA deadline. Wait for the late ChainLock
+        // without replacing the signed transaction or retiring the job early.
+        config.finality_timeout = config.poll_interval;
         publish_result(&config, manifest, 7, statement)
             .await
             .unwrap();
