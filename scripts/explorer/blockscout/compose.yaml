@@ -78,6 +78,7 @@ services:
       SMART_CONTRACT_VERIFIER__SOLIDITY__ENABLED: "true"
       SMART_CONTRACT_VERIFIER__SOLIDITY__COMPILERS_DIR: /tmp/solidity-compilers
       SMART_CONTRACT_VERIFIER__SOLIDITY__FETCHER__LIST__LIST_URL: https://raw.githubusercontent.com/ethereum/solc-bin/gh-pages/linux-amd64/list.json
+      SMART_CONTRACT_VERIFIER__ZKSYNC_SOLIDITY__ENABLED: "false"
       SMART_CONTRACT_VERIFIER__VYPER__ENABLED: "false"
       SMART_CONTRACT_VERIFIER__SOURCIFY__ENABLED: "false"
 
