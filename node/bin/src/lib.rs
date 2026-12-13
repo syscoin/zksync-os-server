@@ -1533,9 +1533,9 @@ async fn run_main_node_pipeline(
                 worker,
                 deployment.settlement_chain_id,
             );
-            Some((receipts, Arc::new(queue)))
+            Some((receipts, Arc::new(queue), deployment.clone()))
         });
-    let direct_queue = direct.as_ref().map(|(_, queue)| queue.clone());
+    let direct_queue = direct.as_ref().map(|(_, queue, _)| queue.clone());
     let fri_proving_step = fri_proving_step.with_direct_receipts(direct);
 
     let (snark_proving_step, snark_job_manager) = SnarkProvingPipelineStep::new(

@@ -1526,13 +1526,19 @@ pub struct ProverInputGeneratorConfig {
 pub struct DirectGkrWorkerConfig {
     /// Existing private directory on the host serving GKR worker inputs.
     pub job_directory: std::path::PathBuf,
+    /// Private directory containing atomic worker result directories.
+    pub result_directory: std::path::PathBuf,
+    /// Independently approved SHA-256 of the native release qualification.
+    pub qualification_sha256: alloy::primitives::B256,
+    /// Native NC1 identity authenticated by the settlement adapter.
+    pub recursion_hash: alloy::primitives::B256,
     /// SHA-256 of the release app.bin approved for this settlement verifier.
     pub guest_sha256: alloy::primitives::B256,
     /// Address of the receipt verifier installed on this chain's diamond.
     pub adapter: alloy::primitives::Address,
     /// Keccak-256 of the deployed adapter runtime, including its immutable values.
     pub adapter_code_hash: alloy::primitives::B256,
-    /// Release verificationKeyHash of the adapter, binding its wrap verifier and program.
+    /// Release verificationKeyHash of the adapter, binding its native precompile and program.
     pub verification_key_hash: alloy::primitives::B256,
 }
 

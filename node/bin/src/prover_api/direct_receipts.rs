@@ -1,4 +1,4 @@
-use crate::config::DirectGkrWorkerConfig;
+use crate::config::{DirectGkrWorkerConfig, DirectPodaRehearsalConfig};
 use alloy::eips::BlockId;
 use alloy::primitives::{Address, B256, U256, keccak256};
 use alloy::providers::Provider;
@@ -106,7 +106,12 @@ impl DirectReceipts {
         }
     }
 
-    pub(super) async fn wait(&self, metadata: &BatchMetadata) -> anyhow::Result<FriProof> {
+    pub(super) async fn wait(
+        &self,
+        metadata: &BatchMetadata,
+        deployment: &DirectPodaRehearsalConfig,
+        manifest: Option<B256>,
+    ) -> anyhow::Result<FriProof> {
         let batch = &metadata.batch_info;
         self.worker.check_identity()?;
         ensure!(
@@ -126,7 +131,7 @@ impl DirectReceipts {
             chain_config,
         );
         report_while_waiting(
-            self.wait_for_receipt(metadata, statement, chain_config),
+            self.wait_for_receipt(metadata, statement, chain_config, deployment, manifest),
             RECEIPT_WAIT_REPORT_INTERVAL,
             || {
                 let now = SystemTime::now()
@@ -150,8 +155,26 @@ impl DirectReceipts {
         metadata: &BatchMetadata,
         statement: B256,
         chain_config: B256,
+        deployment: &DirectPodaRehearsalConfig,
+        manifest: Option<B256>,
     ) -> anyhow::Result<FriProof> {
         let batch = &metadata.batch_info;
+        // Check the certified adapter first, including on restart. A different publisher
+        // can finalize this statement while our worker is still computing it.
+        let publish = async {
+            if let Some(digest) = manifest {
+                crate::batcher::direct_poda::publish_result(
+                    deployment,
+                    digest,
+                    batch.batch_number,
+                    statement,
+                )
+                .await?;
+            }
+            anyhow::Ok(())
+        };
+        tokio::pin!(publish);
+        let mut published = manifest.is_none();
         let mut finalized = self.provider.required_finalized_header_watcher().await;
         loop {
             // Bind every read to one canonical block, even if finality advances between requests.
@@ -168,10 +191,13 @@ impl DirectReceipts {
                     chain_config,
                 });
             }
-            finalized
-                .changed()
-                .await
-                .context("settlement finality watcher stopped")?;
+            tokio::select! {
+                changed = finalized.changed() => changed.context("settlement finality watcher stopped")?,
+                result = &mut publish, if !published => {
+                    result?;
+                    published = true;
+                }
+            }
         }
     }
     async fn check_at(
@@ -342,6 +368,9 @@ mod tests {
         let addr = Address::repeat_byte(19);
         let runtime = Bytes::from_static(&[0x60, 0x00]);
         let mut checker_config = DirectGkrWorkerConfig {
+            result_directory: Default::default(),
+            qualification_sha256: Default::default(),
+            recursion_hash: Default::default(),
             job_directory: Default::default(),
             guest_sha256: B256::repeat_byte(20),
             adapter: addr,

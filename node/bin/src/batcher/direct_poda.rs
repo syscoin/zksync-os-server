@@ -61,13 +61,52 @@ fn core_hash(value: &str) -> anyhow::Result<B256> {
     value.parse().context("invalid 32-byte Core hash")
 }
 
+// Ordinary DA journals retain their original 32-byte identity. A native receipt
+// binds a statement, so the journal also pins the exact proof used for retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PublicationId {
+    Data(B256),
+    Native { receipt: B256, content: B256 },
+}
+
+impl PublicationId {
+    fn wire(self) -> String {
+        match self {
+            Self::Data(hash) => hex::encode(hash),
+            Self::Native { receipt, .. } => format!("02{}", hex::encode(receipt)),
+        }
+    }
+
+    fn content(self) -> B256 {
+        match self {
+            Self::Data(hash) | Self::Native { content: hash, .. } => hash,
+        }
+    }
+
+    fn matches(self, value: &str) -> bool {
+        match self {
+            Self::Data(hash) => core_hash(value).is_ok_and(|observed| hash == observed),
+            Self::Native { .. } => value == self.wire(),
+        }
+    }
+}
+
 struct Core {
+    native_receipt: Option<B256>,
     rpc: RealRpcClient,
     journal: PathBuf,
     genesis: B256,
 }
 
 impl Core {
+    fn identity(&self, content: B256) -> PublicationId {
+        match self.native_receipt {
+            Some(receipt) => PublicationId::Native { receipt, content },
+            None => PublicationId::Data(content),
+        }
+    }
+
     async fn connect(config: &DirectPodaRehearsalConfig) -> anyhow::Result<Self> {
         anyhow::ensure!(
             !config.wallet_name.trim().is_empty(),
@@ -105,6 +144,7 @@ impl Core {
             "Core publication journal must be an existing absolute directory without symlinks"
         );
         Ok(Self {
+            native_receipt: None,
             rpc,
             journal,
             genesis: config.core_genesis_hash,
@@ -144,7 +184,17 @@ trait CorePublication {
 #[async_trait::async_trait]
 impl CorePublication for Core {
     async fn state(&self, id: B256) -> anyhow::Result<PublicationAction> {
-        let id_hex = hex::encode(id);
+        self.lookup(self.identity(id)).await
+    }
+
+    async fn submit(&self, id: B256, data: &[u8]) -> anyhow::Result<Option<B256>> {
+        self.submit_journaled(self.identity(id), data).await
+    }
+}
+
+impl Core {
+    async fn lookup(&self, id: PublicationId) -> anyhow::Result<PublicationAction> {
+        let id_hex = id.wire();
         let response = match self.rpc.call("getnevmblobdata", &[json!(id_hex)]).await {
             Ok(response) => response,
             Err(error)
@@ -162,7 +212,7 @@ impl CorePublication for Core {
             BlobFinalityState::Finalized => return Ok(PublicationAction::Complete),
             BlobFinalityState::Confirmed { .. } => return Ok(PublicationAction::Wait),
             BlobFinalityState::Unconfirmed => {}
-            _ => anyhow::bail!("unexpected Core receipt state for {id}"),
+            _ => anyhow::bail!("unexpected Core receipt state for {id_hex}"),
         }
 
         // SYSCOIN: Core retains the first writer's txid even after eviction. A
@@ -191,17 +241,13 @@ impl CorePublication for Core {
         }
         Ok(PublicationAction::RelaySaved)
     }
-
-    async fn submit(&self, id: B256, data: &[u8]) -> anyhow::Result<Option<B256>> {
-        self.submit_journaled(id, data).await
-    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct PendingPublication {
     genesis: B256,
     wallet: String,
-    id: B256,
+    id: PublicationId,
     data: String,
 }
 
@@ -209,7 +255,7 @@ struct PendingPublication {
 struct SignedPublication {
     genesis: B256,
     wallet: String,
-    id: B256,
+    id: PublicationId,
     txid: B256,
     hex: String,
 }
@@ -229,12 +275,12 @@ pub(super) fn persist(path: &Path, bytes: &[u8], replace: bool) -> anyhow::Resul
 }
 
 impl Core {
-    fn signed_path(&self, id: B256) -> PathBuf {
+    fn signed_path(&self, id: PublicationId) -> PathBuf {
         self.journal
-            .join(format!("{}-{}", hex::encode(self.genesis), hex::encode(id)))
+            .join(format!("{}-{}", hex::encode(self.genesis), id.wire()))
     }
 
-    fn read_signed(&self, id: B256, bytes: &[u8]) -> anyhow::Result<SignedPublication> {
+    fn read_signed(&self, id: PublicationId, bytes: &[u8]) -> anyhow::Result<SignedPublication> {
         let signed: SignedPublication = serde_json::from_slice(bytes)?;
         anyhow::ensure!(
             signed.genesis == self.genesis
@@ -266,7 +312,11 @@ impl Core {
         }
     }
 
-    async fn submit_journaled(&self, id: B256, data: &[u8]) -> anyhow::Result<Option<B256>> {
+    async fn submit_journaled(
+        &self,
+        id: PublicationId,
+        data: &[u8],
+    ) -> anyhow::Result<Option<B256>> {
         let lease = std::fs::File::options()
             .read(true)
             .write(true)
@@ -311,21 +361,21 @@ impl Core {
             std::fs::remove_file(&pending_path)?;
             std::fs::File::open(&self.journal)?.sync_all()?;
             if pending.id == id {
-                return Ok(Some(id));
+                return Ok(Some(id.content()));
             }
         }
     }
 
     async fn finish_pending(&self, pending: &PendingPublication) -> anyhow::Result<bool> {
         let data = hex::decode(&pending.data)?;
-        let id = B256::from_slice(&Blake2s256::digest(&data));
+        let id = pending.id;
         anyhow::ensure!(
             pending.genesis == self.genesis
                 && pending.wallet == self.rpc.wallet_name()
-                && pending.id == id,
+                && id.content() == B256::from_slice(&Blake2s256::digest(&data)),
             "pending PoDA publication identity mismatch"
         );
-        let action = self.state(id).await?;
+        let action = self.lookup(id).await?;
         let path = self.signed_path(id);
         match action {
             PublicationAction::Complete | PublicationAction::WaitForPublisher(_) => {
@@ -357,23 +407,20 @@ impl Core {
             };
             // SYSCOIN: An empty legacy claim cannot identify the paying wallet. Core must
             // recover its signed output; only an unclaimed publication may be newly funded.
+            let mut params = vec![json!(pending.data), json!(legacy)];
+            if matches!(id, PublicationId::Native { .. }) {
+                params.push(json!(id.wire()));
+            }
             let reply = self
                 .rpc
-                .call_wallet(
-                    "syscoinpreparenevmblob",
-                    &[json!(pending.data), json!(legacy)],
-                )
+                .call_wallet("syscoinpreparenevmblob", &params)
                 .await
                 .map_err(anyhow::Error::from_boxed)?;
             let txid = core_hash(reply["txid"].as_str().context("missing prepared txid")?)?;
             let signed = SignedPublication {
                 genesis: self.genesis,
                 wallet: self.rpc.wallet_name().to_owned(),
-                id: core_hash(
-                    reply["versionhash"]
-                        .as_str()
-                        .context("missing prepared blob id")?,
-                )?,
+                id,
                 txid,
                 hex: reply["hex"]
                     .as_str()
@@ -381,8 +428,11 @@ impl Core {
                     .into(),
             };
             anyhow::ensure!(
-                signed.id == id
-                    && signed.txid != B256::ZERO
+                id.matches(
+                    reply["versionhash"]
+                        .as_str()
+                        .context("missing prepared blob id")?
+                ) && signed.txid != B256::ZERO
                     && !hex::decode(&signed.hex)?.is_empty(),
                 "invalid prepared PoDA publication"
             );
@@ -429,10 +479,7 @@ impl Core {
                 // SYSCOIN: Mining can race the mempool lookup. Core wraps several relay
                 // errors alike, so only an independently mined receipt resolves the race.
                 let error = anyhow::Error::from_boxed(error);
-                let receipt = self
-                    .rpc
-                    .call("getnevmblobdata", &[json!(hex::encode(id))])
-                    .await;
+                let receipt = self.rpc.call("getnevmblobdata", &[json!(id.wire())]).await;
                 match receipt {
                     Ok(receipt) => match receipt_state(&receipt, id)
                         .with_context(|| format!("after PoDA relay failed: {error}"))?
@@ -460,14 +507,15 @@ impl Core {
     }
 }
 
-fn receipt_state(receipt: &Value, id: B256) -> anyhow::Result<BlobFinalityState> {
+fn receipt_state(receipt: &Value, id: PublicationId) -> anyhow::Result<BlobFinalityState> {
     // Core accepts both txids and data IDs at this endpoint.
-    let observed = core_hash(
-        receipt["versionhash"]
-            .as_str()
-            .context("missing Core blob versionhash")?,
-    )?;
-    anyhow::ensure!(observed == id, "Core receipt identifies a different blob");
+    let observed = receipt["versionhash"]
+        .as_str()
+        .context("missing Core blob versionhash")?;
+    anyhow::ensure!(
+        id.matches(observed),
+        "Core receipt identifies a different blob"
+    );
     let locked = receipt
         .get("chainlock")
         .map(|v| v.as_bool().context("invalid Core chainlock flag"))
@@ -490,6 +538,117 @@ fn receipt_state(receipt: &Value, id: B256) -> anyhow::Result<BlobFinalityState>
             confirmations: None,
         })
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerReceipt {
+    batch_number: u64,
+    public_input: B256,
+    recursion_hash: B256,
+    manifest_sha256: String,
+    qualification_sha256: String,
+    proof_sha256: String,
+}
+
+fn read_result(path: &Path, limit: usize) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    anyhow::ensure!(
+        std::fs::symlink_metadata(path)?.is_file(),
+        "invalid worker result file"
+    );
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        !bytes.is_empty() && bytes.len() <= limit,
+        "invalid worker result length"
+    );
+    Ok(bytes)
+}
+
+pub(crate) async fn publish_result(
+    config: &DirectPodaRehearsalConfig,
+    manifest: B256,
+    batch: u64,
+    statement: B256,
+) -> anyhow::Result<()> {
+    use alloy::primitives::keccak256;
+    let worker = config
+        .gkr_worker
+        .as_ref()
+        .context("missing direct worker")?;
+    let qualification = hex::encode(worker.qualification_sha256);
+    let manifest = hex::encode(manifest);
+    let result = worker
+        .result_directory
+        .join(format!("{qualification}-{manifest}"));
+    let recursion = worker.recursion_hash;
+    let mut precompile = B256::ZERO;
+    precompile[31] = 0x67;
+    anyhow::ensure!(
+        worker.qualification_sha256 != B256::ZERO
+            && recursion != B256::ZERO
+            && keccak256([precompile.0, recursion.0].concat()) == worker.verification_key_hash
+            && worker.result_directory.is_absolute()
+            && worker.result_directory.canonicalize()? == worker.result_directory
+            && worker.result_directory.is_dir(),
+        "native publication requires a pinned adapter, qualification and result directory"
+    );
+    loop {
+        match tokio::fs::symlink_metadata(&result).await {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                tokio::time::sleep(config.poll_interval).await
+            }
+            Ok(meta) if meta.is_dir() => break,
+            Ok(_) => anyhow::bail!("invalid worker result directory"),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let proof = tokio::task::spawn_blocking(move || {
+        let r: WorkerReceipt =
+            serde_json::from_slice(&read_result(&result.join("receipt.json"), 4096)?)?;
+        anyhow::ensure!(
+            r.batch_number == batch
+                && r.public_input == statement
+                && r.recursion_hash == recursion
+                && r.qualification_sha256 == qualification
+                && r.manifest_sha256 == manifest,
+            "native result differs from the sealed assignment"
+        );
+        let proof = read_result(&result.join("proof.le32"), 2 * 1024 * 1024)?;
+        anyhow::ensure!(
+            proof.len().is_multiple_of(4)
+                && hex::encode(sha2::Sha256::digest(&proof)) == r.proof_sha256,
+            "native proof length or digest mismatch"
+        );
+        anyhow::Ok(proof)
+    })
+    .await??;
+    // Core verifies the raw stream independently. Local metadata never supplies the lookup key.
+    publish_native(
+        config,
+        keccak256([recursion.0, statement.0].concat()),
+        &proof,
+    )
+    .await
+}
+
+async fn publish_native(
+    config: &DirectPodaRehearsalConfig,
+    receipt: B256,
+    proof: &[u8],
+) -> anyhow::Result<()> {
+    let mut core = Core::connect(config).await?;
+    core.native_receipt = Some(receipt);
+    let content = B256::from_slice(&Blake2s256::digest(proof));
+    tokio::time::timeout(
+        config.finality_timeout,
+        publish_chunks(&core, &[(content, proof)], config.poll_interval, &mut None),
+    )
+    .await
+    .context("timed out waiting for ChainLocked native proof")?
 }
 
 pub(super) async fn publish(
@@ -527,11 +686,20 @@ async fn publish_and_wait(
                 .all(|(chunk, id)| chunk == id.as_slice()),
         "ordered PoDA IDs differ from the guest opening"
     );
-    let mut retries = vec![(tokio::time::Instant::now(), interval); ids.len()];
+    let chunks: Vec<_> = ids.into_iter().zip(blobs.chunks()).collect();
+    publish_chunks(core, &chunks, interval, foreign).await
+}
+
+async fn publish_chunks(
+    core: &impl CorePublication,
+    chunks: &[(B256, &[u8])],
+    interval: Duration,
+    foreign: &mut Option<(B256, B256)>,
+) -> anyhow::Result<()> {
+    let mut retries = vec![(tokio::time::Instant::now(), interval); chunks.len()];
     loop {
         let mut all_final = true;
-        for ((id, chunk), (next_attempt, delay)) in ids.iter().zip(blobs.chunks()).zip(&mut retries)
-        {
+        for ((id, chunk), (next_attempt, delay)) in chunks.iter().zip(&mut retries) {
             let action = core.state(*id).await?;
             if let PublicationAction::WaitForPublisher(txid) = action {
                 *foreign = Some((*id, txid));
@@ -822,6 +990,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
         let dir = tempfile::tempdir().unwrap();
         let core = |name| Core {
+            native_receipt: None,
             rpc: RealRpcClient::new(&url, "test", "test", Some(Duration::from_secs(3)), name)
                 .unwrap(),
             journal: dir.path().to_owned(),
@@ -901,6 +1070,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
         let dir = tempfile::tempdir().unwrap();
         let core = Core {
+            native_receipt: None,
             rpc,
             journal: dir.path().to_owned(),
             genesis,
@@ -1009,6 +1179,123 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn native_result_binds_the_job_and_replays_the_exact_signed_proof() {
+        use alloy::primitives::{Address, keccak256};
+
+        let genesis = B256::repeat_byte(11);
+        let recursion = B256::repeat_byte(12);
+        let statement = B256::repeat_byte(13);
+        let qualification = B256::repeat_byte(14);
+        let manifest = B256::repeat_byte(15);
+        let txid = B256::repeat_byte(16);
+        let wire = format!(
+            "02{}",
+            hex::encode(keccak256([recursion.0, statement.0].concat()))
+        );
+        let proof = [1, 2, 3, 4];
+        let dir = tempfile::tempdir().unwrap();
+        let results = dir.path().canonicalize().unwrap().join("results");
+        let output = results.join(format!(
+            "{}-{}",
+            hex::encode(qualification),
+            hex::encode(manifest)
+        ));
+        std::fs::create_dir_all(&output).unwrap();
+        let receipt = json!({
+            "batch_number": 7, "public_input": statement, "recursion_hash": recursion,
+            "qualification_sha256": hex::encode(qualification), "manifest_sha256": hex::encode(manifest),
+            "proof_sha256": hex::encode(sha2::Sha256::digest(proof)),
+        });
+        std::fs::write(output.join("receipt.json"), receipt.to_string()).unwrap();
+        let connect = || RpcStep("getblockhash", json!([0]), Ok(json!(hex::encode(genesis))));
+        let missing = || {
+            RpcStep(
+                "getnevmblobdata",
+                json!([wire]),
+                Err((
+                    -32602,
+                    format!("Could not find blob information for versionhash {wire}"),
+                )),
+            )
+        };
+        let relay = || json!(["abcd", hex::encode(txid), "01020304"]);
+        let steps = vec![
+            connect(),
+            missing(),
+            missing(),
+            RpcStep(
+                "syscoinpreparenevmblob",
+                json!(["01020304", false, wire]),
+                Ok(json!({"versionhash": wire, "txid": txid, "hex":"abcd"})),
+            ),
+            RpcStep(
+                "syscoinrelaynevmblob",
+                relay(),
+                Err((-1, "lost reply".into())),
+            ),
+            missing(),
+            connect(),
+            missing(),
+            missing(),
+            RpcStep("syscoinrelaynevmblob", relay(), Ok(json!(txid))),
+            RpcStep(
+                "getnevmblobdata",
+                json!([wire]),
+                Ok(json!({
+                    "versionhash":wire,"txid":txid,"height":9,"blockhash":!txid,"chainlock":true
+                })),
+            ),
+        ];
+        let (mut config, remaining, server) = scripted_core(steps, dir.path(), genesis).await;
+        config.gkr_worker = Some(crate::config::DirectGkrWorkerConfig {
+            job_directory: Default::default(),
+            result_directory: results,
+            guest_sha256: !manifest,
+            adapter: Address::repeat_byte(7),
+            adapter_code_hash: !qualification,
+            qualification_sha256: qualification,
+            recursion_hash: recursion,
+            verification_key_hash: keccak256(
+                [
+                    B256::from(alloy::primitives::U256::from(0x67)).0,
+                    recursion.0,
+                ]
+                .concat(),
+            ),
+        });
+        std::fs::write(output.join("proof.le32"), [0; 4]).unwrap();
+        assert!(
+            publish_result(&config, manifest, 7, statement)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("digest")
+        );
+        std::fs::write(output.join("proof.le32"), proof).unwrap();
+        assert!(
+            publish_result(&config, manifest, 7, !statement)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("assignment")
+        );
+        assert!(
+            format!(
+                "{:#}",
+                publish_result(&config, manifest, 7, statement)
+                    .await
+                    .unwrap_err()
+            )
+            .contains("lost reply")
+        );
+        publish_result(&config, manifest, 7, statement)
+            .await
+            .unwrap();
+        assert!(remaining.lock().unwrap().is_empty());
+        server.abort();
+    }
+
     fn blob_step(id: B256, txid: B256, height: Option<u64>, locked: bool) -> RpcStep {
         let mut receipt = json!({"versionhash":hex::encode(id),"txid":hex::encode(txid)});
         if let Some(height) = height {
@@ -1043,13 +1330,13 @@ mod tests {
         let pending = PendingPublication {
             genesis,
             wallet: "test".into(),
-            id,
+            id: PublicationId::Data(id),
             data: hex::encode(chunk),
         };
         let signed = SignedPublication {
             genesis,
             wallet: "test".into(),
-            id,
+            id: PublicationId::Data(id),
             txid: signed_tx,
             hex: "abcd".into(),
         };
@@ -1219,7 +1506,7 @@ mod tests {
         });
         let id = core_hash(receipt["versionhash"].as_str().unwrap()).unwrap();
         assert_eq!(
-            receipt_state(&receipt, id).unwrap(),
+            receipt_state(&receipt, PublicationId::Data(id)).unwrap(),
             BlobFinalityState::Confirmed {
                 confirmations: None
             }
@@ -1231,13 +1518,13 @@ mod tests {
         let id = B256::repeat_byte(7);
         let mut receipt = json!({"versionhash":hex::encode(id),"height":18,"blockhash":hex::encode(!id),"chainlock":true});
         assert_eq!(
-            receipt_state(&receipt, id).unwrap(),
+            receipt_state(&receipt, PublicationId::Data(id)).unwrap(),
             BlobFinalityState::Finalized
         );
-        assert!(receipt_state(&receipt, !id).is_err());
+        assert!(receipt_state(&receipt, PublicationId::Data(!id)).is_err());
         receipt["blockhash"] = Value::Null;
-        assert!(receipt_state(&receipt, id).is_err());
+        assert!(receipt_state(&receipt, PublicationId::Data(id)).is_err());
         receipt["chainlock"] = json!(false);
-        assert!(receipt_state(&receipt, id).is_err());
+        assert!(receipt_state(&receipt, PublicationId::Data(id)).is_err());
     }
 }

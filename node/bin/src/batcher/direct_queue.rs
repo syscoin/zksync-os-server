@@ -57,12 +57,20 @@ impl DirectQueue {
         Ok(name.to_owned())
     }
 
-    pub(crate) fn complete(&self, name: &str) -> anyhow::Result<()> {
+    fn marker(&self, name: &str) -> anyhow::Result<std::path::PathBuf> {
         ensure!(
             Path::new(name).file_name().is_some_and(|n| n == name),
             "invalid GKR job name"
         );
-        fs::remove_file(self.active.path().join(name))?;
+        Ok(self.active.path().join(name))
+    }
+
+    pub(crate) fn assignment(&self, name: &str) -> anyhow::Result<alloy::primitives::B256> {
+        Ok(fs::read_to_string(self.marker(name)?)?.parse()?)
+    }
+
+    pub(crate) fn complete(&self, name: &str) -> anyhow::Result<()> {
+        fs::remove_file(self.marker(name)?)?;
         self.slots.add_permits(1);
         Ok(())
     }
@@ -89,6 +97,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(active.join("a"))?,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            queue.assignment("a")?,
+            super::super::direct_gkr::file_digest(&root.join("a/manifest.json"))?
         );
         let third = root.join("c");
         let next = queue.announce(&third);

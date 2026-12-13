@@ -27,7 +27,7 @@ pub mod batch_builder;
 mod batch_deadline_policy;
 mod direct_gkr;
 pub use direct_gkr::{export_job, write_worker_input};
-mod direct_poda;
+pub(crate) mod direct_poda;
 pub(crate) mod direct_queue;
 mod direct_range;
 mod seal_criteria;

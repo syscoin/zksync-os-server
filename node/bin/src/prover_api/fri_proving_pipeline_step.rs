@@ -11,6 +11,7 @@ use zksync_os_pipeline::{PeekableReceiver, PipelineComponent, SendAndRecordExt};
 type DirectProver = (
     super::direct_receipts::DirectReceipts,
     Arc<crate::batcher::direct_queue::DirectQueue>,
+    crate::config::DirectPodaRehearsalConfig,
 );
 
 /// Pipeline step that waits for batches to be FRI proved.
@@ -86,9 +87,13 @@ impl PipelineComponent for FriProvingPipelineStep {
             result = async {
                 while let Some(batch) = input.recv_and_record_picked(&state_reporter).await {
                     if batch.batch.batch_info.protocol_version.is_direct_poda_v33() {
-                        let (checker, queue) = self.direct_receipts.as_ref().ok_or_else(|| anyhow::anyhow!("missing direct GKR receipt verifier"))?;
-                        let receipt = checker.wait(&batch.batch).await?;
-                        if let ProverInput::DirectGkr(Some(name)) = &batch.data {
+                        let (checker, queue, deployment) = self.direct_receipts.as_ref().ok_or_else(|| anyhow::anyhow!("missing direct GKR receipt verifier"))?;
+                        let ProverInput::DirectGkr(job) = &batch.data else {
+                            anyhow::bail!("missing direct batch assignment");
+                        };
+                        let manifest = job.as_ref().map(|name| queue.assignment(name)).transpose()?;
+                        let receipt = checker.wait(&batch.batch, deployment, manifest).await?;
+                        if let Some(name) = job {
                             queue.complete(name)?;
                         }
                         output.send_and_record(batch.with_data(receipt), &state_reporter)?;

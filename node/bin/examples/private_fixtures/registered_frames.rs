@@ -319,6 +319,9 @@ impl Registered {
             core_genesis: pins.core_genesis,
             diamond: p.diamond,
             config: DirectGkrWorkerConfig {
+                result_directory: Default::default(),
+                qualification_sha256: Default::default(),
+                recursion_hash: Default::default(),
                 job_directory: Default::default(),
                 guest_sha256: pins.guest_sha256,
                 adapter: pins.adapter,

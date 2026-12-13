@@ -195,6 +195,9 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let config = DirectGkrWorkerConfig {
+            result_directory: Default::default(),
+            qualification_sha256: Default::default(),
+            recursion_hash: Default::default(),
             job_directory: dir.path().canonicalize().unwrap(),
             guest_sha256: B256::repeat_byte(1),
             adapter: Address::repeat_byte(2),
