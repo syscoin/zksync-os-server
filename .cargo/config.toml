@@ -11,9 +11,9 @@ RUST_MIN_STACK = { value = "268435456", force = false }
 [unstable]
 profile-rustflags = true
 
-# Only RC1 uses cfg_select! before its stabilization in the newer guest toolchain.
-[profile.dev.package."git+https://github.com/matter-labs/zksync-airbender?tag=v0.7.0-rc.1#riscv_common@0.1.0"]
+# The 5757 decoder uses cfg_select! before its stabilization in the newer guest toolchain.
+[profile.dev.package."git+https://github.com/syscoin/zksync-airbender?rev=cc8c7b573da0f5b721fb48d8739fe5c3af8a5c04#riscv_common@0.1.0"]
 rustflags = ["-Zcrate-attr=feature(cfg_select)"]
 
-[profile.release.package."git+https://github.com/matter-labs/zksync-airbender?tag=v0.7.0-rc.1#riscv_common@0.1.0"]
+[profile.release.package."git+https://github.com/syscoin/zksync-airbender?rev=cc8c7b573da0f5b721fb48d8739fe5c3af8a5c04#riscv_common@0.1.0"]
 rustflags = ["-Zcrate-attr=feature(cfg_select)"]
