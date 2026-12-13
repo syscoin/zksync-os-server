@@ -3,27 +3,29 @@ mod validator;
 use crate::metrics::ViseRecorder;
 use crate::subpools::rate_limited_l2::{RateLimitedL2Subpool, TxGasRateLimiter};
 use crate::{L2PooledTransaction, TxGasRateLimitConfig, TxValidatorConfig};
-use alloy::consensus::transaction::Recovered;
-use alloy::primitives::TxHash;
+use alloy::consensus::{Transaction, transaction::Recovered};
+use alloy::primitives::{Address, B256, TxHash};
 use futures::Stream;
 use reth_chainspec::ChainSpecProvider;
 use reth_ethereum_primitives::Block as EthBlock;
 use reth_evm_ethereum::EthEvmConfig;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use reth_transaction_pool::blobstore::NoopBlobStore;
-use reth_transaction_pool::error::InvalidPoolTransactionError;
+use reth_transaction_pool::error::{InvalidPoolTransactionError, PoolError};
 use reth_transaction_pool::validate::EthTransactionValidatorBuilder;
 use reth_transaction_pool::{
     AddedTransactionOutcome, CoinbaseTipOrdering, Pool, PoolConfig, PoolResult, PoolTransaction,
-    TransactionListenerKind, TransactionOrigin, TransactionPoolExt,
+    TransactionListenerKind, TransactionOrigin, TransactionPool, TransactionPoolExt,
 };
 use reth_transaction_pool::{BestTransactions, ValidPoolTransaction};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
 use validator::ZkTransactionValidator;
+use zksync_os_multivm::AdmittedFrame;
 use zksync_os_reth_compat::provider::ZkProviderFactory;
 use zksync_os_storage_api::{ReadRepository, ReadStateHistory};
 use zksync_os_types::{FeeParams, L2Transaction, ProtocolSemanticVersion, ZkTransaction};
@@ -33,6 +35,30 @@ pub(crate) type RethPool<State, Repository> = Pool<
     CoinbaseTipOrdering<L2PooledTransaction>,
     NoopBlobStore,
 >;
+
+type Parent = (u64, B256);
+
+#[derive(Default, Debug)]
+pub struct FrameGate {
+    insertion: tokio::sync::Mutex<()>,
+    // Only exact on-chain nonces are admitted, so there is at most one
+    // reservation per sender. No scan of the ordinary transaction pool.
+    pending: Mutex<HashMap<Address, (TxHash, Parent)>>,
+}
+
+impl FrameGate {
+    pub(crate) fn retire(&self, parent: Parent) -> Vec<TxHash> {
+        let mut expired = vec![];
+        self.pending.lock().unwrap().retain(|_, (hash, snapshot)| {
+            if *snapshot == parent {
+                return true;
+            }
+            expired.push(*hash);
+            false
+        });
+        expired
+    }
+}
 
 #[allow(async_fn_in_trait)]
 #[auto_impl::auto_impl(&, Box, Arc)]
@@ -62,15 +88,50 @@ pub trait L2Subpool:
         )
     }
 
+    fn frame_gate(&self) -> &FrameGate;
+    fn current_frame(&self, admission: &AdmittedFrame) -> bool;
+
     fn add_admitted_frame(
         &self,
         transaction: L2Transaction,
-        admission: zksync_os_multivm::AdmittedFrame,
+        admission: AdmittedFrame,
     ) -> impl Future<Output = PoolResult<AddedTransactionOutcome>> + Send {
-        self.add_transaction(
-            TransactionOrigin::Private,
-            L2PooledTransaction::from_frame_admission(transaction, admission),
-        )
+        async move {
+            let sender = transaction.signer();
+            let hash = *transaction.hash();
+            let gate = self.frame_gate();
+            // Reth remains responsible for the fee bump and atomic slot swap.
+            let _guard = gate.insertion.lock().await;
+            if let Some(old) = self.get_transaction_by_sender_and_nonce(sender, transaction.nonce())
+                && !old
+                    .transaction
+                    .frame_admission
+                    .as_ref()
+                    .is_some_and(|held| admission.compatible_replacement(held))
+            {
+                return Err(PoolError::other(
+                    hash,
+                    std::io::Error::other("frame replacement changed fee asset or parent"),
+                ));
+            }
+            let accepted = self
+                .add_transaction(
+                    TransactionOrigin::Private,
+                    L2PooledTransaction::from_frame_admission(transaction, admission.clone()),
+                )
+                .await?;
+            let mut pending = gate.pending.lock().unwrap();
+            if !self.current_frame(&admission) || self.get(&hash).is_none() {
+                drop(pending);
+                self.remove_transactions(vec![hash]);
+                return Err(PoolError::other(
+                    hash,
+                    std::io::Error::other("frame parent changed during admission"),
+                ));
+            }
+            pending.insert(sender, (hash, admission.parent()));
+            Ok(accepted)
+        }
     }
 
     /// Arms the (optional) executed-gas rate limiter: from this moment on, canonical blocks
@@ -82,7 +143,11 @@ pub trait L2Subpool:
     fn arm_gas_rate_limiter(&self) {}
 
     fn best_transactions_stream(&self) -> L2TransactionsStream {
+        let pool = self.clone();
         L2TransactionsStream {
+            current: Box::new(move |admission| {
+                pool.get(&admission.hash()).is_some() && pool.current_frame(admission)
+            }),
             inner: Arc::new(Mutex::new(Inner {
                 last_polled_tx: None,
                 txs: self.best_transactions(),
@@ -96,6 +161,16 @@ pub trait L2Subpool:
 impl<State: ReadStateHistory + Clone, Repository: ReadRepository + Clone> L2Subpool
     for RethPool<State, Repository>
 {
+    fn frame_gate(&self) -> &FrameGate {
+        &self.validator().frames
+    }
+    fn current_frame(&self, admission: &AdmittedFrame) -> bool {
+        let head = self.block_info();
+        let tip = (head.last_seen_block_number, head.last_seen_block_hash);
+        // Before the first reth head update, only the canonical repository is initialized.
+        (tip == Parent::default() || tip == admission.parent())
+            && self.validator().current_frame(admission)
+    }
     fn update_pending_fee_params(&self, fee_params: FeeParams) {
         self.validator().update_fee_params(fee_params);
     }
@@ -106,6 +181,7 @@ impl<State: ReadStateHistory + Clone, Repository: ReadRepository + Clone> L2Subp
 }
 
 pub struct L2TransactionsStream {
+    current: Box<dyn Fn(&AdmittedFrame) -> bool + Send + Sync>,
     inner: Arc<Mutex<Inner>>,
     pending_txs_listener: mpsc::Receiver<TxHash>,
 }
@@ -128,6 +204,12 @@ impl Stream for L2TransactionsStream {
             {
                 let mut inner = this.inner.lock().unwrap();
                 if let Some(tx) = inner.txs.next() {
+                    // A best-tx iterator may outlive a replacement or a reorg.
+                    if let Some(admission) = &tx.transaction.frame_admission
+                        && !(this.current)(admission)
+                    {
+                        continue;
+                    }
                     inner.last_polled_tx = Some(tx.clone());
                     let (tx, signer) = tx.to_consensus().into_parts();
                     return Poll::Ready(Some(Recovered::new_unchecked(tx, signer).into()));
@@ -184,10 +266,10 @@ pub fn in_memory(
     // affected.
     let pool = ::metrics::with_local_recorder(&ViseRecorder, move || {
         let chain_spec = zk_provider_factory.chain_spec();
-        let local_chain = chain_spec.chain().id() == 31337;
+        let frame_chain = matches!(chain_spec.chain().id(), 31337 | 5757);
         let builder =
             EthTransactionValidatorBuilder::new(zk_provider_factory, EthEvmConfig::new(chain_spec));
-        let builder = if local_chain {
+        let builder = if frame_chain {
             builder.with_custom_tx_type(6)
         } else {
             builder
@@ -210,4 +292,33 @@ pub fn in_memory(
         pool,
         gas_rate_limit.map(|config| Arc::new(TxGasRateLimiter::new(&config))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_holds_follow_replacements_and_same_height_reorgs() {
+        let gate = FrameGate::default();
+        let sender = Address::with_last_byte(1);
+        let parent = (10, B256::with_last_byte(2));
+        let replacement = B256::with_last_byte(4);
+        {
+            let mut pending = gate.pending.lock().unwrap();
+            pending.insert(sender, (B256::with_last_byte(3), parent));
+            pending.insert(sender, (replacement, parent));
+        }
+        assert!(gate.retire(parent).is_empty());
+        assert_eq!(
+            gate.retire((10, B256::with_last_byte(5))),
+            vec![replacement]
+        );
+        assert!(gate.retire(parent).is_empty());
+        gate.pending
+            .lock()
+            .unwrap()
+            .insert(sender, (replacement, parent));
+        assert_eq!(gate.retire((11, parent.1)), vec![replacement]);
+    }
 }

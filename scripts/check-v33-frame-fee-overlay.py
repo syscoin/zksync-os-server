@@ -1,4 +1,4 @@
-"""Check the V33 Frame fee candidate without repinning the ordinary server."""
+"""Verify the locked V33 host dependencies and exercise the 5757 fee profile."""
 import argparse
 import json
 import os
@@ -9,7 +9,7 @@ import tempfile
 import tomllib
 
 OS_URL = "https://github.com/syscoin/zksync-os"
-CANDIDATE_REV = "854bebf631a37da7fd30811ce3b2b84bc8043423"
+CANDIDATE_REV = "d455f7f8b95b9de343fd948e0c3471c4da3489fd"
 CANDIDATE_SOURCE = f"git+{OS_URL}?rev={CANDIDATE_REV}#{CANDIDATE_REV}"
 ALIASES = {
     "zk_os_api_0_5_6": "zksync_os_api",
@@ -17,9 +17,7 @@ ALIASES = {
     "zk_ee_0_5_6": "zk_ee",
     "zk_os_basic_system_0_5_6": "basic_system",
 }
-MULTIVM_FEATURE = "v33-frame-admission-rehearsal"
-RPC_FEATURE = "v33-tank-estimate-fixture"
-RPC_VM_FEATURES = ["zk_os_forward_system_0_5_6/dev-frame-vm", "zk_os_api_0_5_6/dev-frame-vm"]
+MULTIVM_FEATURE = "zk_os_api_0_5_6/zksys-5757"
 
 
 def prepare_overlay(root: Path) -> None:
@@ -33,19 +31,6 @@ def prepare_overlay(root: Path) -> None:
     pinned = {p["name"] for p in lock["package"] if p.get("source") == CANDIDATE_SOURCE}
     if not set(ALIASES.values()) <= pinned:
         raise ValueError("the server lock does not contain all four V33 aliases")
-
-    # Keep private admission fixtures out of ordinary --all-features builds.
-    multivm = root / "lib/multivm/Cargo.toml"
-    text = multivm.read_text()
-    if "features" in tomllib.loads(text):
-        raise ValueError("unexpected multivm feature table; update overlay")
-    multivm.write_text(text + f"\n[features]\n{MULTIVM_FEATURE} = []\n")
-    rpc = root / "lib/rpc/Cargo.toml"
-    text = rpc.read_text()
-    if RPC_FEATURE in tomllib.loads(text)["features"] or text.count("[features]\n") != 1:
-        raise ValueError("unexpected RPC feature table; update overlay")
-    rpc.write_text(text.replace("[features]\n", f"[features]\n{RPC_FEATURE} = {json.dumps(RPC_VM_FEATURES)}\n"))
-
 
 def assert_resolved(metadata: dict) -> None:
     packages = {p["id"]: p for p in metadata["packages"]}
@@ -91,15 +76,17 @@ def main() -> None:
             cargo + ["metadata", "--locked", "--format-version=1"], cwd=root, env=env,
         ))
         assert_resolved(metadata)
-        for package, feature, filter_name in [
-            ("zksync_os_multivm", MULTIVM_FEATURE, "frame_fee_admission"),
-            ("zksync_os_rpc", RPC_FEATURE, "estimate_tank_fixture"),
-        ]:
-            subprocess.run(
-                cargo + ["test", "--locked", "-p", package, "--features", feature,
-                         "--lib", filter_name, "--", "--test-threads=1"],
-                cwd=root, env=env, check=True,
-            )
+        def run(*args):
+            subprocess.run(cargo + ["test", "--locked", *args], cwd=root, env=env, check=True)
+
+        run("-p", "zksync_os_multivm", "-p", "zksync_os_server", "-p", "zksync_os_mempool",
+            "-p", "zksync_os_network", "--features", MULTIVM_FEATURE, "--lib", "--",
+            "frame_fee_admission", "replay_profile_tests", "frame_holds",
+            "canonical_replays_only_advance_the_registered_chain")
+        run("-p", "zksync_os_rpc", "--features", MULTIVM_FEATURE,
+            "--lib", "estimate_tank", "--", "--ignored", "--test-threads=1")
+        run("-p", "zksync_os_network", "--test", "e2e",
+            "canonical_record_rejects_unselected_context_and_local_archive_tags")
 
 
 if __name__ == "__main__":

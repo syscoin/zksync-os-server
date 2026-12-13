@@ -1,110 +1,86 @@
-//! The ordinary estimate handler on an owned V8 state fixture.
-//!
-//! Compiled only into tests. An RPC client cannot supply a tank address, code,
-//! chain marker, credit or simulation override for this path. A release path
-//! still needs a registered immutable deployment and a versioned fee profile.
+//! A priced estimate must use the same parent, code and credits for every probe.
 use super::*;
 use alloy::consensus::Transaction;
-use alloy::primitives::{keccak256, ruint::aliases::B160};
-use zk_ee_0_5_6::{
-    common_structs::derive_flat_storage_key,
-    system::metadata::chain_config::{ChainConfig, DEFAULT_MAX_TX_GAS_LIMIT},
-    utils::Bytes32,
+use zk_ee_0_5_6::system::{
+    frame_context::fee_tank::{FrameFeeBalances, FrameFeeFundingError},
+    metadata::chain_config::{ChainConfig, DEFAULT_MAX_TX_GAS_LIMIT},
 };
-use zk_os_api_0_5_6::{FrameFeeBalances, FrameFeeFundingError};
-use zk_os_forward_system_0_5_6::run::RunBlockForward;
-use zksync_os_interface::tracing::{AnyTracer, AnyTxValidator, NopTracer, NopValidator};
+use zk_os_api_0_5_6::frame_profile::{self, FrameProfile, ZKSYS_CHAIN_ID};
+use zksync_os_interface::tracing::{NopTracer, NopValidator};
+use zksync_os_interface::traits::ReadStorage as _;
 use zksync_os_types::ExecutionVersion;
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct PinnedTank {
-    address: Address,
-    runtime_fingerprint: B256,
-    block_number: u64,
-    block_hash: B256,
-}
-
-fn fixture_error(message: &'static str) -> EthCallError {
+fn estimate_error(message: &'static str) -> EthCallError {
     EthCallError::ForwardSubsystemError(anyhow::anyhow!(message))
 }
 
-fn credit_key(tank: Address, sender: Address) -> B256 {
-    let mut input = [0u8; 64];
-    input[12..32].copy_from_slice(sender.as_slice());
-    flat_slot(tank, keccak256(input))
-}
-
-fn flat_slot(address: Address, slot: B256) -> B256 {
-    B256::from(
-        derive_flat_storage_key(
-            &B160::from_be_bytes(address.into_array()),
-            &Bytes32::from_array(slot.0),
-        )
-        .as_u8_array(),
-    )
-}
-
-fn read_word(view: &mut impl ViewState, key: B256) -> U256 {
-    U256::from_be_bytes(view.read(key).unwrap_or_default().0)
-}
-
-fn positive_price_for_fixture(request: &TransactionRequest, base: U256) -> bool {
-    base != U256::ZERO
+pub(super) fn priced(request: &TransactionRequest) -> bool {
+    matches!(request.transaction_type, None | Some(0..=2))
         && (request.gas_price.unwrap_or_default() != 0
             || request.max_fee_per_gas.unwrap_or_default() != 0
             || request.max_priority_fee_per_gas.unwrap_or_default() != 0)
 }
 
 impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
-    pub(super) fn estimate_with_fixture_tank(
+    pub(super) fn estimate_with_tank(
         &self,
         mut request: TransactionRequest,
-        block: Option<BlockId>,
-        context: BlockContext,
+        block: BlockId,
         overrides: Option<StateOverride>,
-        tank: PinnedTank,
     ) -> Result<U256, EthCallError> {
-        if block.is_some_and(|id| id.is_pending()) || overrides.is_some() {
-            return Err(fixture_error(
-                "fee estimate fixture requires unmodified resolved state",
-            ));
+        if overrides.is_some() || request.chain_id.is_some_and(|id| id != ZKSYS_CHAIN_ID) {
+            return Err(estimate_error("expected unmodified zkSYS state"));
+        }
+        // Resolve a numbered block once. Re-reading 'latest' across a reorg
+        // could pair a replaced header's prices with the new branch's funds.
+        let (context, number, hash) = if block.is_pending() {
+            let context = self.estimate_context(Some(block))?;
+            let parent = context
+                .block_number
+                .checked_sub(1)
+                .ok_or_else(|| estimate_error("missing pending parent"))?;
+            (
+                context,
+                parent,
+                B256::from(context.block_hashes.0[255].to_be_bytes::<32>()),
+            )
+        } else {
+            let number = self
+                .storage
+                .resolve_block_number(block)?
+                .ok_or(RpcStorageError::BlockNotFound(block))?;
+            let hash = canonical_block_hash(&self.storage, number)?;
+            self.storage.check_state_hash(block, number)?;
+            let context = self.estimate_context(Some(BlockId::number(number)))?;
+            if context.block_number != number {
+                return Err(estimate_error("zkSYS estimate block mismatch"));
+            }
+            (context, number, hash)
+        };
+        if context.chain_id != ZKSYS_CHAIN_ID
+            || context.execution_version != ExecutionVersion::V8 as u32
+        {
+            return Err(estimate_error("expected zkSYS V8 context"));
         }
         let check_snapshot = || {
-            if context.chain_id != 31337
-                || context.execution_version != ExecutionVersion::V8 as u32
-                || context.block_number != tank.block_number
-                || self
-                    .storage
-                    .replay_storage()
-                    .canonical_hash(tank.block_number)
-                    != Some(tank.block_hash)
+            if canonical_block_hash(&self.storage, number)? != hash
+                || (block.is_pending() && self.storage.replay_storage().latest_record() != number)
             {
-                return Err(fixture_error("fee estimate fixture snapshot mismatch"));
+                return Err(estimate_error("zkSYS estimate parent changed"));
             }
             Ok(())
         };
+        let mut view = self.storage.state_view_at(number)?;
         check_snapshot()?;
-        // No fallback to the latest height. All probes, nonce and optional
-        // policy replay share this precise immutable synthetic snapshot.
-        let mut view = self.storage.state_view_at(tank.block_number)?;
-        check_snapshot()?;
-
-        if !positive_price_for_fixture(&request, context.eip1559_basefee) {
-            return self.estimate_gas_with_view(request, context, view);
+        let key = B256::from(frame_profile::marker_key().as_u8_array());
+        if frame_profile::from_marker(context.chain_id, view.read(key).unwrap_or_default().0)
+            != FrameProfile::Canonical
+        {
+            return Err(estimate_error("missing zkSYS Frame profile"));
         }
-        let properties = view
-            .get_account(tank.address)
-            .ok_or_else(|| fixture_error("fee estimate fixture tank code missing"))?;
-        if B256::from(properties.bytecode_hash.as_u8_array()) != tank.runtime_fingerprint {
-            return Err(fixture_error("fee estimate fixture tank code mismatch"));
-        }
-        if request.chain_id.is_some_and(|id| id != context.chain_id) {
-            return Err(fixture_error("fee estimate fixture chain ID mismatch"));
-        }
-
         let sender = request.from.unwrap_or_default();
         let chain = ChainConfig::new(context.chain_id, false, DEFAULT_MAX_TX_GAS_LIMIT)
-            .map_err(|_| fixture_error("invalid fee estimate fixture chain config"))?;
+            .map_err(|_| estimate_error("invalid fee estimate chain config"))?;
         let top = request
             .gas
             .unwrap_or(context.gas_limit)
@@ -129,14 +105,12 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
                 inner.tx().max_fee_per_gas
             }
             _ => {
-                return Err(fixture_error(
-                    "unsupported fee estimate fixture transaction",
-                ));
+                return Err(estimate_error("unsupported fee estimate transaction"));
             }
         };
 
-        let credit = read_word(&mut view, credit_key(tank.address, sender));
-        let total = read_word(&mut view, flat_slot(tank.address, B256::with_last_byte(1)));
+        let tank = zksync_os_multivm::prepaid_credit(&mut view, sender)
+            .map_err(EthCallError::ForwardSubsystemError)?;
         let native = view.balance(sender);
         let native_value = tx.value();
         let cap = U256::from(fee_cap);
@@ -157,12 +131,12 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         };
         let regions = FrameFeeBalances {
             native_sys: native,
-            tank: Some((credit, total)),
+            tank,
         }
         .estimate_gas_regions(native_value, price, cap, top)
         .map_err(|err| match err {
             FrameFeeFundingError::InsufficientNativeValue => no_funds(),
-            _ => fixture_error("fee estimate fixture invalid credit state"),
+            _ => estimate_error("fee estimate invalid credit state"),
         })?;
 
         let run = |gas_limit, validator: Option<&mut PolicySession>| {
@@ -171,17 +145,17 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
             match validator {
                 Some(session) => {
                     let mut tracer = session.paired_tracer();
-                    fixture_simulate(attempt, context, view.clone(), tank, &mut tracer, session)
+                    execute_with(attempt, context, view.clone(), &mut tracer, session)
                 }
-                None => fixture_simulate(
+                None => execute_with(
                     attempt,
                     context,
                     view.clone(),
-                    tank,
                     &mut NopTracer,
                     &mut NopValidator,
                 ),
             }
+            .map_err(EthCallError::ForwardSubsystemError)
         };
         let mut failure = None;
         let limit = regions
@@ -217,41 +191,21 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
     }
 }
 
-fn fixture_simulate(
-    tx: ZkTransaction,
-    context: BlockContext,
-    view: impl ViewState,
-    tank: PinnedTank,
-    tracer: &mut impl AnyTracer,
-    validator: &mut impl AnyTxValidator,
-) -> Result<Result<TxOutput, InvalidTransaction>, EthCallError> {
-    let config = ChainConfig::new(context.chain_id, false, DEFAULT_MAX_TX_GAS_LIMIT)
-        .map_err(|_| fixture_error("invalid fee estimate fixture chain config"))?;
-    RunBlockForward {
-        fri_verifier_artifacts: None,
-    }
-    .simulate_tx_with_synthetic_estimate_tank(
-        config,
-        tx.encode(),
-        context,
-        view.clone(),
-        view,
-        tracer,
-        validator,
-        tank.address,
-    )
-    .map_err(|err| EthCallError::ForwardSubsystemError(anyhow::anyhow!(err)))
-}
-
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::RateLimits;
     use alloy::primitives::BlockNumber;
+    use alloy::primitives::{keccak256, ruint::aliases::B160};
     use httpmock::prelude::*;
     use serde_json::json;
     use std::collections::BTreeMap;
-    use std::sync::Arc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use std::time::Duration;
+    use zk_ee_0_5_6::{common_structs::derive_flat_storage_key, utils::Bytes32};
     use zk_os_api::helpers::set_properties_code;
     use zk_os_basic_system::system_implementation::flat_storage_model::{
         ACCOUNT_PROPERTIES_STORAGE_ADDRESS, AccountProperties, address_into_special_storage_key,
@@ -264,8 +218,29 @@ mod tests {
     };
     use zksync_os_tx_validators::policy_client::{Component, Config};
 
+    fn credit_key(tank: Address, sender: Address) -> B256 {
+        let mut input = [0u8; 64];
+        input[12..32].copy_from_slice(sender.as_slice());
+        flat_slot(tank, keccak256(input))
+    }
+
+    fn flat_slot(address: Address, slot: B256) -> B256 {
+        B256::from(
+            derive_flat_storage_key(
+                &B160::from_be_bytes(address.into_array()),
+                &Bytes32::from_array(slot.0),
+            )
+            .as_u8_array(),
+        )
+    }
+
+    fn read_word(view: &mut impl ViewState, key: B256) -> U256 {
+        U256::from_be_bytes(view.read(key).unwrap_or_default().0)
+    }
+
     const SENDER: Address = Address::new([0x31; 20]);
-    const TANK: Address = Address::new([0x42; 20]);
+    const TANK: Address = Address::new(frame_profile::ZKSYS_GAS_TANK_ADDRESS);
+    const TARGET: Address = Address::new([0x42; 20]);
     const BLOCK: u64 = 1;
     const HASH: B256 = B256::new([0x71; 32]);
     const CREDIT: u64 = 60_000 * 1007;
@@ -292,11 +267,15 @@ mod tests {
     struct Store {
         state: State,
         context: BlockContext,
+        replace_when_read: Option<Arc<AtomicBool>>,
     }
 
     impl ReadStateHistory for Store {
         fn state_view_at(&self, number: BlockNumber) -> StateResult<impl ViewState> {
             if number == BLOCK {
+                if let Some(changed) = &self.replace_when_read {
+                    changed.store(true, Ordering::Relaxed);
+                }
                 Ok(self.state.clone())
             } else {
                 Err(StateError::NotFound(number))
@@ -309,7 +288,15 @@ mod tests {
 
     impl ReadReplay for Store {
         fn canonical_hash(&self, number: BlockNumber) -> Option<B256> {
-            (number == BLOCK).then_some(HASH)
+            let changed = self
+                .replace_when_read
+                .as_ref()
+                .is_some_and(|v| v.load(Ordering::Relaxed));
+            (number == BLOCK).then_some(if changed {
+                B256::repeat_byte(0x72)
+            } else {
+                HASH
+            })
         }
         fn get_context(&self, number: BlockNumber) -> Option<BlockContext> {
             (number == BLOCK).then_some(self.context)
@@ -375,13 +362,19 @@ mod tests {
 
     fn fixture(policy: Option<PolicyClient>, credit: u64) -> EthCallHandler<Store> {
         let mut state = State::default();
-        let mut runtime_fingerprint = B256::ZERO;
+        let tank_runtime =
+            alloy::hex::decode(include_str!("fixtures/zk_sys_tank.hex").trim()).unwrap();
+        assert_eq!(
+            keccak256(&tank_runtime).0,
+            frame_profile::ZKSYS_GAS_TANK_RUNTIME_HASH
+        );
         for (address, runtime) in [
             (SENDER, &[0x00][..]),
+            (TANK, tank_runtime.as_slice()),
             // Revert if the actual GASPRICE is not 1007. An unpriced
             // policy rerun cannot accidentally pass the test.
             (
-                TANK,
+                TARGET,
                 &[
                     0x3a, 0x61, 0x03, 0xef, 0x14, 0x60, 0x0b, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x00,
                 ][..],
@@ -390,9 +383,6 @@ mod tests {
             let mut account = AccountProperties::default();
             let code = set_properties_code(&mut account, runtime);
             let fingerprint = B256::from(account.bytecode_hash.as_u8_array());
-            if address == TANK {
-                runtime_fingerprint = fingerprint;
-            }
             let hash = B256::from(account.compute_hash().as_u8_array());
             let key = zk_ee::common_structs::derive_flat_storage_key(
                 &ACCOUNT_PROPERTIES_STORAGE_ADDRESS,
@@ -405,6 +395,17 @@ mod tests {
         }
         let slots = Arc::make_mut(&mut state.slots);
         slots.insert(
+            flat_slot(
+                alloy::primitives::address!("000000000000000000000000000000000000800b"),
+                B256::ZERO,
+            ),
+            B256::with_last_byte(57),
+        );
+        slots.insert(
+            B256::from(frame_profile::marker_key().as_u8_array()),
+            B256::from(frame_profile::ZKSYS_MARKER),
+        );
+        slots.insert(
             credit_key(TANK, SENDER),
             B256::from(U256::from(credit).to_be_bytes::<32>()),
         );
@@ -415,8 +416,9 @@ mod tests {
 
         let store = Store {
             state,
+            replace_when_read: None,
             context: BlockContext {
-                chain_id: 31337,
+                chain_id: ZKSYS_CHAIN_ID,
                 block_number: BLOCK,
                 eip1559_basefee: U256::from(1000),
                 native_price: U256::ONE,
@@ -428,21 +430,19 @@ mod tests {
                 ..BlockContext::default()
             },
         };
-        let mut handler =
-            EthCallHandler::new(config(), store, 31337, watch::channel(None).1, policy);
-        handler.estimate_tank_fixture = Some(PinnedTank {
-            address: TANK,
-            runtime_fingerprint,
-            block_number: BLOCK,
-            block_hash: HASH,
-        });
-        handler
+        EthCallHandler::new(
+            config(),
+            store,
+            ZKSYS_CHAIN_ID,
+            watch::channel(None).1,
+            policy,
+        )
     }
 
     fn request(value: u64) -> TransactionRequest {
         serde_json::from_value(json!({
             "from": SENDER,
-            "to": TANK,
+            "to": TARGET,
             "gas": "0x186a0",
             "maxFeePerGas": "0x5dc",
             "maxPriorityFeePerGas": "0x7",
@@ -461,12 +461,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the zkOS zksys-5757 guest profile"]
     fn zero_sys_priced_request_and_policy_use_the_same_paid_probe() {
         let mock = MockServer::start();
         let admit = mock.mock(|when, then| {
             when.method(POST).path("/admit").json_body_includes(
                 json!({
-                    "from": SENDER, "to": TANK, "accessType": "write"
+                    "from": SENDER, "to": TARGET, "accessType": "write"
                 })
                 .to_string(),
             );
@@ -522,7 +523,23 @@ mod tests {
     }
 
     #[test]
-    fn fixture_rejects_missing_funds_native_value_and_noncanonical_inputs() {
+    #[ignore = "requires the zkOS zksys-5757 guest profile"]
+    fn pending_estimate_uses_the_sealed_parent() {
+        on_vm_thread(move || {
+            let handler = fixture(None, CREDIT);
+            let pending = handler
+                .estimate_gas_impl(request(0), Some(BlockId::pending()), None)
+                .unwrap();
+            let sealed = handler
+                .estimate_gas_impl(request(0), Some(BlockId::number(BLOCK)), None)
+                .unwrap();
+            assert_eq!(pending, sealed);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires the zkOS zksys-5757 guest profile"]
+    fn rejects_missing_funds_native_value_and_noncanonical_inputs() {
         on_vm_thread(move || {
             let block = Some(BlockId::number(BLOCK));
             let handler = fixture(None, CREDIT);
@@ -538,16 +555,34 @@ mod tests {
                     .is_err()
             );
 
-            let mut bad_hash = fixture(None, CREDIT);
-            bad_hash.estimate_tank_fixture.as_mut().unwrap().block_hash = B256::ZERO;
-            assert!(bad_hash.estimate_gas_impl(request(0), block, None).is_err());
-            let mut bad_code = fixture(None, CREDIT);
-            bad_code
-                .estimate_tank_fixture
-                .as_mut()
-                .unwrap()
-                .runtime_fingerprint = B256::ZERO;
-            assert!(bad_code.estimate_gas_impl(request(0), block, None).is_err());
+            let mut replaced = fixture(None, CREDIT);
+            replaced.storage.replace_when_read = Some(Arc::new(AtomicBool::new(false)));
+            for selector in [BlockId::number(BLOCK), BlockId::pending()] {
+                replaced
+                    .storage
+                    .replace_when_read
+                    .as_ref()
+                    .unwrap()
+                    .store(false, Ordering::Relaxed);
+                let error = replaced
+                    .estimate_gas_impl(request(0), Some(selector), None)
+                    .unwrap_err();
+                assert!(matches!(error, EthCallError::ForwardSubsystemError(err)
+                    if err.to_string().contains("parent changed")));
+            }
+            let mut wrong = request(0);
+            wrong.chain_id = Some(31337);
+            assert!(handler.estimate_gas_impl(wrong, block, None).is_err());
+            let mut bad = fixture(None, CREDIT);
+            Arc::make_mut(&mut bad.storage.state.slots)
+                .remove(&B256::from(frame_profile::marker_key().as_u8_array()));
+            assert!(bad.estimate_gas_impl(request(0), block, None).is_err());
+            let inconsistent = fixture(None, CREDIT + 1);
+            assert!(
+                inconsistent
+                    .estimate_gas_impl(request(0), block, None)
+                    .is_err()
+            );
             let unfunded = fixture(None, 0);
             assert!(matches!(
                 unfunded.estimate_gas_impl(request(0), block, None),

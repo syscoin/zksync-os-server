@@ -364,6 +364,7 @@ where
             ZksProtocolHandler::<P, _>::for_external_node(
                 replays,
                 ExternalNodeProtocolConfig {
+                    chain_id: 31337,
                     starting_block: Arc::new(RwLock::new(starting_block)),
                     record_overrides,
                     max_blocks_per_message: 64,
@@ -424,6 +425,7 @@ where
             self.add_rlpx_sub_protocol(ZksProtocolHandler::<ZksProtocolV5, _>::for_external_node(
                 replays,
                 ExternalNodeProtocolConfig {
+                    chain_id: 31337,
                     starting_block: Arc::new(RwLock::new(starting_block)),
                     record_overrides: vec![],
                     max_blocks_per_message: 64,

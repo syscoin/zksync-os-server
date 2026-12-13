@@ -35,9 +35,8 @@ use zksync_os_types::{
     ZkTransaction, ZkTxType,
 };
 
-#[cfg(all(test, feature = "v33-tank-estimate-fixture"))]
-#[path = "estimate_tank_fixture.rs"]
-mod estimate_tank_fixture;
+#[path = "estimate_tank.rs"]
+mod estimate_tank;
 
 #[derive(Clone, Debug)]
 pub struct EthCallHandler<RpcStorage> {
@@ -50,8 +49,6 @@ pub struct EthCallHandler<RpcStorage> {
     /// route their simulation through it (admit + judge fired by the
     /// bootloader inside `simulate_tx`). Block-build remains authoritative.
     policy_client: Option<PolicyClient>,
-    #[cfg(all(test, feature = "v33-tank-estimate-fixture"))]
-    estimate_tank_fixture: Option<estimate_tank_fixture::PinnedTank>,
 }
 
 /// Lets the interop fee updater (in `zksync_os_mempool`) issue read-only local `eth_call`s
@@ -74,7 +71,7 @@ pub(crate) struct PendingContext {
     pub parent_timestamp: u64,
 }
 
-fn canonical_block_hash(
+pub(crate) fn canonical_block_hash(
     storage: &impl ReadRpcStorage,
     height: u64,
 ) -> Result<B256, RpcStorageError> {
@@ -141,8 +138,6 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
             chain_id,
             last_constructed_block_context,
             policy_client,
-            #[cfg(all(test, feature = "v33-tank-estimate-fixture"))]
-            estimate_tank_fixture: None,
         }
     }
 
@@ -478,31 +473,30 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         Ok(tracer_output.results.pop().unwrap_or(JsonValue::Null))
     }
 
-    pub fn estimate_gas_impl(
-        &self,
-        request: TransactionRequest,
-        block: Option<BlockId>,
-        state_override: Option<StateOverride>,
-    ) -> Result<U256, EthCallError> {
+    fn estimate_context(&self, block: Option<BlockId>) -> Result<BlockContext, EthCallError> {
         let mut block_context = self.resolve_block_context(block)?;
-
         // Overestimate pubdata price to leave some space for fluctuations. Usual Ethereum tooling
         // assumes that gas limit stays constant in most scenarios, which is not the case in our system.
         block_context.pubdata_price = U256::from(
             f64::from(block_context.pubdata_price) * self.config.estimate_gas_pubdata_price_factor,
         );
 
-        #[cfg(all(test, feature = "v33-tank-estimate-fixture"))]
-        if let Some(tank) = self.estimate_tank_fixture {
-            return self.estimate_with_fixture_tank(
-                request,
-                block,
-                block_context,
-                state_override,
-                tank,
-            );
+        Ok(block_context)
+    }
+
+    pub fn estimate_gas_impl(
+        &self,
+        request: TransactionRequest,
+        block: Option<BlockId>,
+        state_override: Option<StateOverride>,
+    ) -> Result<U256, EthCallError> {
+        if self.chain_id == zk_os_api_0_5_6::frame_profile::ZKSYS_CHAIN_ID
+            && estimate_tank::priced(&request)
+        {
+            return self.estimate_with_tank(request, block.unwrap_or_default(), state_override);
         }
 
+        let block_context = self.estimate_context(block)?;
         // Choose storage view (with optional overrides) once and reuse it throughout.
         let storage_view = self
             .storage

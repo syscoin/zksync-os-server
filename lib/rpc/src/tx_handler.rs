@@ -1,4 +1,4 @@
-use crate::eth_call_handler::{build_pending_block_context, pending_context};
+use crate::eth_call_handler::pending_context;
 use crate::eth_impl::build_api_receipt;
 use crate::metrics::{TX_SUBMISSION, TxRejectionReason};
 use crate::tx_forwarder::{TxForwardError, TxForwarder};
@@ -109,21 +109,28 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
         };
 
         let (l2_tx, frame_admission) = if tx_bytes.first() == Some(&6) {
-            if self.chain_id != 31337
-                || self.config.local_private_payments_genesis.is_none()
-                || self.tx_forwarder.is_some()
-                || !self
-                    .config
-                    .address
-                    .parse::<std::net::SocketAddr>()
-                    .is_ok_and(|a| a.ip().is_loopback())
-            {
-                return Err(EthSendRawTransactionError::FailedToDecodeSignedTransaction);
-            }
-            let genesis = self
-                .config
-                .local_private_payments_genesis
-                .expect("checked above");
+            use zk_os_api_0_5_6::frame_profile::{FrameProfile, ZKSYS_CHAIN_ID};
+            let chain_id = self.chain_id;
+            let genesis = match (chain_id, self.config.local_private_payments_genesis) {
+                (ZKSYS_CHAIN_ID, None)
+                    if self.frame_profile == FrameProfile::Canonical
+                        && self.config.ordinary_fixture_max_blocks.is_none() =>
+                {
+                    None
+                }
+                (31337, Some(root))
+                    if self.tx_forwarder.is_none()
+                        && self
+                            .config
+                            .address
+                            .parse::<std::net::SocketAddr>()
+                            .is_ok_and(|addr| addr.ip().is_loopback()) =>
+                {
+                    Some(root)
+                }
+                _ => return Err(EthSendRawTransactionError::FailedToDecodeSignedTransaction),
+            };
+            let prepared = *self.last_constructed_block_context.borrow();
             let selected_profile = self.frame_profile;
             let fixture = self.config.ordinary_fixture_max_blocks.is_some();
             let raw = tx_bytes.clone();
@@ -137,11 +144,16 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 let _permit = permit;
                 use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
                 use zksync_os_interface::traits::ReadStorage as _;
-                let genesis_profile = crate::private_payments::checked_genesis(&storage, genesis)?;
+                // Public registration is checked when the listener starts. The parent's
+                // marker must still select that immutable profile on every send.
+                let genesis_profile = match genesis {
+                    Some(root) => crate::private_payments::checked_genesis(chain_id, &storage, root)?,
+                    None => FrameProfile::Canonical,
+                };
                 let ctx = if fixture {
                     crate::ordinary_fixture_context(storage.replay_storage())?
                 } else {
-                    build_pending_block_context(&storage, 31337)?
+                    pending_context(&storage, chain_id, prepared)?.block_context
                 };
                 let parent = ctx
                     .block_number
@@ -152,9 +164,9 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                     .get_context(parent)
                     .ok_or_else(|| anyhow::anyhow!("missing sealed context"))?;
                 anyhow::ensure!(
-                    sealed.chain_id == 31337
+                    sealed.chain_id == chain_id
                         && sealed.execution_version == zksync_os_types::ExecutionVersion::V8 as u32,
-                    "private chain context mismatch"
+                    "Frame chain context mismatch"
                 );
                 let mut state = storage.state_view_at(parent)?;
                 let key = B256::from(frame_profile::marker_key().as_u8_array());
@@ -169,12 +181,18 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                         .map_err(anyhow::Error::msg)?;
                     anyhow::ensure!(
                         alloy::consensus::Transaction::chain_id(&frame) == Some(ctx.chain_id),
-                        "private frame chain mismatch"
+                        "Frame chain mismatch"
                     );
                     let sender = frame.claimed_sender();
                     let recovered = L2Transaction::new_unchecked(L2Envelope::Frame(frame), sender);
                     let admission = zksync_os_multivm::AdmittedFrame::execute(&recovered, ctx, state)
                         .map_err(EthSendRawTransactionError::FrameRejected)?;
+                    anyhow::ensure!(
+                        storage.replay_storage().latest_record() == parent
+                            && U256::from_be_bytes(crate::eth_call_handler::canonical_block_hash(&storage, parent)?.0)
+                                == ctx.block_hashes.0[255],
+                        "Frame parent changed during verification"
+                    );
                     return Ok((recovered, Some(admission)));
                 }
                 anyhow::ensure!(profile == FrameProfile::Legacy, "unsupported frame profile");
@@ -207,7 +225,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
         } else {
             if self.frame_profile == zk_os_api_0_5_6::frame_profile::FrameProfile::Canonical {
                 return Err(EthSendRawTransactionError::FrameRejected(anyhow::anyhow!(
-                    "the private canonical guest only admits type-6 user transactions"
+                    "the canonical guest only admits type-6 user transactions"
                 )));
             }
             let transaction = L2Envelope::decode_2718(&mut tx_bytes.as_ref())

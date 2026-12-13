@@ -13,6 +13,7 @@ build = "build.rs"
 
 [dependencies]
 zk_os_api_0_5_6.workspace = true
+zk_ee_0_5_6.workspace = true
 zksync_os_interface.workspace = true
 zksync_os_storage_api.workspace = true
 zk_os_forward_system_0_1_2.workspace = true
@@ -39,6 +40,3 @@ url.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 test-casing.workspace = true
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("v33-frame-admission-rehearsal"))'] }

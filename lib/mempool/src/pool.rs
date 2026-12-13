@@ -436,6 +436,7 @@ pub fn update_local_l2_head(
     l2_transactions: Vec<TxHash>,
 ) {
     let (header, hash) = header.into_parts();
+    let number = header.number;
     let body = BlockBody::default();
     let block = Block::new(header, body);
     let sealed_block = SealedBlock::new_unchecked(block, hash);
@@ -456,4 +457,8 @@ pub fn update_local_l2_head(
         mined_transactions: l2_transactions,
         update_kind: PoolUpdateKind::Commit,
     });
+    let retired = pool.frame_gate().retire((number, hash));
+    if !retired.is_empty() {
+        pool.remove_transactions(retired);
+    }
 }

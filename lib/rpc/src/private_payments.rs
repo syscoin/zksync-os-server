@@ -43,6 +43,7 @@ pub fn committed_private_profile_marker(
 }
 
 pub(crate) fn checked_genesis(
+    chain_id: u64,
     storage: &impl ReadRpcStorage,
     expected: B256,
 ) -> anyhow::Result<FrameProfile> {
@@ -52,7 +53,7 @@ pub(crate) fn checked_genesis(
         storage.state_view_at(0)?.read(PROFILE_KEY) == Some(marker),
         "private genesis marker mismatch"
     );
-    let profile = frame_profile::from_marker(31337, marker.0);
+    let profile = frame_profile::from_marker(chain_id, marker.0);
     anyhow::ensure!(
         matches!(profile, FrameProfile::Legacy | FrameProfile::Canonical),
         "unsupported private genesis profile"
@@ -65,7 +66,7 @@ fn snapshot(
     requested: Option<u64>,
 ) -> anyhow::Result<(u64, B256)> {
     anyhow::ensure!(
-        checked_genesis(storage, genesis)? == FrameProfile::Legacy,
+        checked_genesis(31337, storage, genesis)? == FrameProfile::Legacy,
         "unsupported private payment RPC profile"
     );
     let height = requested.unwrap_or_else(|| storage.replay_storage().latest_record());

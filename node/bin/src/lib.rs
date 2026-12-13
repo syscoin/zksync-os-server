@@ -53,7 +53,7 @@ use crate::provider::{ProviderKind, build_node_provider};
 use crate::tree_manager::TreeManager;
 use alloy::consensus::BlobTransactionSidecar;
 use alloy::eips::BlockId;
-use alloy::primitives::{Address, BlockNumber};
+use alloy::primitives::{Address, B256, BlockNumber, b256};
 use alloy::providers::Provider;
 use anyhow::Context;
 use priority_tree_pipeline_step::PriorityTreePipelineStep;
@@ -63,6 +63,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use zk_os_api_0_5_6::frame_profile::{NEVM_CHAIN_ID, ZKSYS_CHAIN_ID};
 use zksync_os_backpressure::{BackpressureMonitor, PipelineSnapshot, PipelineTracker};
 use zksync_os_base_token_adjuster::{BaseTokenPriceHandle, BaseTokenPriceUpdater};
 use zksync_os_batch_verification::{
@@ -137,7 +138,16 @@ const BATCH_DB_NAME: &str = "batch";
 const CERTIFIED_BATCH_DB: &str = "batch-certified-v2";
 pub const INTERNAL_CONFIG_FILE_NAME: &str = "internal_config.json";
 
-fn private_replay_profile(
+// Era 5757 v33.2 qualification. Batch zero also commits to the header and leaf count.
+const ZKSYS_STORAGE_ROOT: B256 =
+    b256!("9ea207ce463663787a879ab8164959452539c60141cd5a24d73c1dda38fca286");
+const ZKSYS_BATCH_ZERO: B256 =
+    b256!("d1ea5af56a570abacb04af5eee3997e0b4697dfb4560e9716b402b8970f04651");
+const NEVM_GENESIS: B256 =
+    b256!("2112327cad6deec6ada8bd7e5d33d263b57742a8495f3b641faa326b55b1c666");
+
+fn frame_replay_profile(
+    chain_id: u64,
     tree: &dyn zksync_os_merkle_tree_api::MerkleTreeProver,
     genesis_root: alloy::primitives::B256,
 ) -> anyhow::Result<zksync_os_network::version::ReplayProfile> {
@@ -145,24 +155,39 @@ fn private_replay_profile(
     use zksync_os_network::version::ReplayProfile;
     let marker =
         zksync_os_rpc::committed_private_profile_marker(tree, genesis_root)?.unwrap_or_default();
-    match frame_profile::from_marker(31337, marker.0) {
-        FrameProfile::Disabled | FrameProfile::Legacy => Ok(ReplayProfile::Legacy),
+    match frame_profile::from_marker(chain_id, marker.0) {
+        FrameProfile::Disabled | FrameProfile::Legacy if chain_id == 31337 => {
+            Ok(ReplayProfile::Legacy)
+        }
         FrameProfile::Canonical => Ok(ReplayProfile::CanonicalFrames),
-        FrameProfile::Unsupported => anyhow::bail!("unsupported private replay genesis marker"),
+        _ => anyhow::bail!("unsupported frame genesis marker for chain {chain_id}"),
     }
 }
 
-async fn private_genesis_anchor(provider: &impl Provider) -> anyhow::Result<BlockId> {
+async fn check_zksys_parent(provider: &impl Provider) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        provider.get_chain_id().await? == NEVM_CHAIN_ID,
+        "5757 requires NEVM 57"
+    );
+    let parent = provider
+        .get_block_by_number(alloy::eips::BlockNumberOrTag::Earliest)
+        .await?
+        .context("missing NEVM genesis")?;
+    anyhow::ensure!(parent.header.hash == NEVM_GENESIS, "wrong NEVM genesis");
+    Ok(())
+}
+
+async fn frame_genesis_anchor(provider: &impl Provider) -> anyhow::Result<BlockId> {
     // Some private development providers do not implement the finalized tag. Reject
     // this qualification explicitly instead of retrying indefinitely or using latest.
     let block = provider
         .get_block_by_number(alloy::eips::BlockNumberOrTag::Finalized)
         .await?
-        .context("private replay requires an available finalized settlement header")?;
+        .context("frame replay requires an available finalized settlement header")?;
     Ok(BlockId::hash_canonical(block.header.hash))
 }
 
-fn check_private_replay_registration(
+fn check_frame_replay_registration(
     profile: zksync_os_network::version::ReplayProfile,
     genesis_config: &config::GenesisConfig,
     local_batch_zero: alloy::primitives::B256,
@@ -172,19 +197,56 @@ fn check_private_replay_registration(
     anyhow::ensure!(
         profile != ReplayProfile::CanonicalFrames
             || genesis_config.genesis_input_path.is_some()
-            || (genesis_config.chain_id == Some(31337)
+            || (matches!(genesis_config.chain_id, Some(31337 | ZKSYS_CHAIN_ID))
                 && genesis_config.bridgehub_address.is_some()),
         "canonical frame replay requires a local genesis file or a pinned Bridgehub and chain ID"
     );
     anyhow::ensure!(
         local_batch_zero == registered_batch_zero,
-        "private replay genesis differs from the registered settlement batch zero"
+        "frame replay genesis differs from the registered settlement batch zero"
     );
     Ok(())
 }
 
-/// Authenticates the private genesis selected by both the peer and ordinary RPC services.
-pub async fn verified_private_replay_profile(
+/// Resolve the registration at the same finalized block as batch zero. A latest-only
+/// Bridgehub lookup can observe a different mapping from the finalized one.
+async fn check_zksys_registration(
+    chain: &ZkChain<NodeProvider>,
+    config: &config::GenesisConfig,
+    anchor: BlockId,
+) -> anyhow::Result<()> {
+    use zksync_os_contract_interface::{IBridgehub, L2DACommitmentScheme};
+    let hub = config
+        .bridgehub_address
+        .context("5757 requires a pinned Bridgehub")?;
+    anyhow::ensure!(
+        config.chain_id == Some(ZKSYS_CHAIN_ID) && hub != Address::ZERO,
+        "5757 requires the configured edge identity"
+    );
+    let provider = chain.provider();
+    let diamond = IBridgehub::new(hub, provider)
+        .getZKChain(alloy::primitives::U256::from(ZKSYS_CHAIN_ID))
+        .block(anchor)
+        .call()
+        .await?;
+    anyhow::ensure!(
+        diamond == *chain.address() && diamond != Address::ZERO,
+        "5757 registration changed at finalized settlement"
+    );
+    anyhow::ensure!(
+        ProtocolSemanticVersion::try_from(chain.get_raw_protocol_version(anchor).await?)?
+            == ProtocolSemanticVersion::new(0, 33, 2)
+            && matches!(
+                chain.get_da_commitment_scheme(anchor).await?,
+                L2DACommitmentScheme::SYSCOIN_PODA
+            ),
+        "5757 requires direct v33.2 PoDA"
+    );
+    Ok(())
+}
+
+/// Authenticates the genesis selected by both the peer and ordinary RPC services.
+pub async fn verified_frame_replay_profile(
     tree: &dyn zksync_os_merkle_tree_api::MerkleTreeProver,
     genesis: &zksync_os_genesis::GenesisState,
     genesis_root: alloy::primitives::B256,
@@ -193,18 +255,22 @@ pub async fn verified_private_replay_profile(
     chain: &ZkChain<NodeProvider>,
 ) -> anyhow::Result<zksync_os_network::version::ReplayProfile> {
     use zksync_os_network::version::ReplayProfile;
-    anyhow::ensure!(
-        genesis.context.chain_id == 31337,
-        "wrong private frame chain"
-    );
-    let profile = private_replay_profile(tree, genesis_root)?;
+    let chain_id = genesis.context.chain_id;
+    let profile = frame_replay_profile(chain_id, tree, genesis_root)?;
     let batch_zero = load_genesis_stored_batch_info(genesis, genesis_root, leaves).await?;
     if profile == ReplayProfile::CanonicalFrames || chain.provider().requires_finalized_tag() {
         // A restored EN may fetch genesis JSON from its main node, even when L1 has
         // already executed later batches. Always bind that profile to registered batch zero.
-        let anchor = private_genesis_anchor(chain.provider()).await?;
+        let anchor = frame_genesis_anchor(chain.provider()).await?;
+        if chain_id == ZKSYS_CHAIN_ID {
+            anyhow::ensure!(
+                genesis_root == ZKSYS_STORAGE_ROOT && batch_zero.hash() == ZKSYS_BATCH_ZERO,
+                "5757 genesis does not match the qualified state"
+            );
+            check_zksys_registration(chain, genesis_config, anchor).await?;
+        }
         let registered = chain.stored_batch_hash(0, anchor).await?;
-        check_private_replay_registration(profile, genesis_config, batch_zero.hash(), registered)?;
+        check_frame_replay_registration(profile, genesis_config, batch_zero.hash(), registered)?;
     }
     Ok(profile)
 }
@@ -296,6 +362,12 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         L1State::resolve_diamond_proxy_l1(l1_provider.clone(), bridgehub_address, chain_id)
             .await
             .expect("failed to resolve L1 diamond proxy");
+
+    if chain_id == ZKSYS_CHAIN_ID {
+        check_zksys_parent(&l1_provider)
+            .await
+            .expect("wrong 5757 parent");
+    }
 
     let genesis = Genesis::new(
         genesis_input_source.clone(),
@@ -589,8 +661,8 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         ),
         None => (None, None, None),
     };
-    let replay_profile = if chain_id == 31337 {
-        verified_private_replay_profile(
+    let replay_profile = if matches!(chain_id, 31337 | ZKSYS_CHAIN_ID) {
+        verified_frame_replay_profile(
             &tree_db,
             genesis.state().await,
             genesis_root_hash,
@@ -599,7 +671,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
             &l1_state.diamond_proxy_l1,
         )
         .await
-        .expect("could not verify private genesis registration")
+        .expect("could not verify frame genesis registration")
     } else {
         zksync_os_network::version::ReplayProfile::Legacy
     };
@@ -646,6 +718,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
                 network_config,
                 runtime.clone(),
                 ZksProtocolConfig::ExternalNode(ExternalNodeProtocolConfig {
+                    chain_id,
                     starting_block: Arc::new(RwLock::new(starting_block)),
                     record_overrides,
                     max_blocks_per_message: config
@@ -2304,9 +2377,7 @@ mod tests {
 
 #[cfg(test)]
 mod replay_profile_tests {
-    use super::{
-        check_private_replay_registration, private_genesis_anchor, private_replay_profile,
-    };
+    use super::{check_frame_replay_registration, frame_genesis_anchor, frame_replay_profile};
     use crate::config::GenesisConfig;
     use alloy::primitives::B256;
     use zk_os_api_0_5_6::frame_profile::{CANONICAL_MARKER, LEGACY_MARKER, marker_key};
@@ -2324,7 +2395,7 @@ mod replay_profile_tests {
         let provider = ProviderBuilder::new().connect_mocked_client(responses);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            private_genesis_anchor(&provider),
+            frame_genesis_anchor(&provider),
         )
         .await
         .expect("missing finalized tag must not stall startup");
@@ -2337,6 +2408,41 @@ mod replay_profile_tests {
     }
 
     #[test]
+    fn qualified_5757_genesis_binds_the_header_and_leaves() {
+        use super::{ZKSYS_BATCH_ZERO, ZKSYS_STORAGE_ROOT};
+        use crate::batcher::util::genesis_batch_from_header;
+        let header = zksync_os_genesis::genesis_header().hash();
+        assert_eq!(
+            genesis_batch_from_header(header, ZKSYS_STORAGE_ROOT, 92).hash(),
+            ZKSYS_BATCH_ZERO
+        );
+        assert_ne!(
+            genesis_batch_from_header(header, ZKSYS_STORAGE_ROOT, 93).hash(),
+            ZKSYS_BATCH_ZERO
+        );
+    }
+
+    #[tokio::test]
+    async fn zksys_requires_the_canonical_nevm_parent() {
+        use alloy::providers::ProviderBuilder;
+        use alloy::rpc::types::Block;
+        use alloy::transports::mock::Asserter;
+        for (id, hash, allowed) in [
+            ("0x39", super::NEVM_GENESIS, true),
+            ("0x39", B256::ZERO, false),
+            ("0x539", super::NEVM_GENESIS, false),
+        ] {
+            let responses = Asserter::new();
+            responses.push_success(&id);
+            let mut block: Block = Block::default();
+            block.header.hash = hash;
+            responses.push_success(&block);
+            let provider = ProviderBuilder::new().connect_mocked_client(responses);
+            assert_eq!(super::check_zksys_parent(&provider).await.is_ok(), allowed);
+        }
+    }
+
+    #[test]
     fn canonical_peer_requires_an_independent_registered_genesis() {
         let batch = B256::repeat_byte(7);
         let mut identity = GenesisConfig {
@@ -2346,7 +2452,7 @@ mod replay_profile_tests {
             bytecode_supplier_address: None,
         };
         assert!(
-            check_private_replay_registration(
+            check_frame_replay_registration(
                 ReplayProfile::CanonicalFrames,
                 &identity,
                 batch,
@@ -2356,7 +2462,7 @@ mod replay_profile_tests {
         );
         identity.bridgehub_address = Some(alloy::primitives::Address::repeat_byte(2));
         assert!(
-            check_private_replay_registration(
+            check_frame_replay_registration(
                 ReplayProfile::CanonicalFrames,
                 &identity,
                 batch,
@@ -2365,7 +2471,7 @@ mod replay_profile_tests {
             .is_ok()
         );
         assert!(
-            check_private_replay_registration(
+            check_frame_replay_registration(
                 ReplayProfile::CanonicalFrames,
                 &identity,
                 batch,
@@ -2374,13 +2480,13 @@ mod replay_profile_tests {
             .is_err()
         );
         assert!(
-            check_private_replay_registration(ReplayProfile::Legacy, &identity, batch, B256::ZERO)
+            check_frame_replay_registration(ReplayProfile::Legacy, &identity, batch, B256::ZERO)
                 .is_err()
         );
         identity.bridgehub_address = None;
         identity.genesis_input_path = Some("pinned-genesis.json".into());
         assert!(
-            check_private_replay_registration(
+            check_frame_replay_registration(
                 ReplayProfile::CanonicalFrames,
                 &identity,
                 batch,
@@ -2392,7 +2498,10 @@ mod replay_profile_tests {
 
     #[test]
     fn peer_replay_profile_requires_the_pinned_genesis_marker() {
+        use zk_os_api_0_5_6::frame_profile::{self, FrameProfile, ZKSYS_MARKER};
+        let release = frame_profile::from_marker(5757, ZKSYS_MARKER) == FrameProfile::Canonical;
         for (marker, profile) in [
+            (Some(ZKSYS_MARKER), None),
             (None, Some(ReplayProfile::Legacy)),
             (Some(LEGACY_MARKER), Some(ReplayProfile::Legacy)),
             (Some(CANONICAL_MARKER), Some(ReplayProfile::CanonicalFrames)),
@@ -2407,8 +2516,12 @@ mod replay_profile_tests {
                 })
                 .collect();
             let genesis = tree.extend(&entries).unwrap().root_hash;
-            assert_eq!(private_replay_profile(&tree, genesis).ok(), profile);
-            assert!(private_replay_profile(&tree, B256::ZERO).is_err());
+            assert_eq!(frame_replay_profile(31337, &tree, genesis).ok(), profile);
+            assert_eq!(
+                frame_replay_profile(5757, &tree, genesis).ok(),
+                (release && marker == Some(ZKSYS_MARKER)).then_some(ReplayProfile::CanonicalFrames)
+            );
+            assert!(frame_replay_profile(31337, &tree, B256::ZERO).is_err());
         }
     }
 }

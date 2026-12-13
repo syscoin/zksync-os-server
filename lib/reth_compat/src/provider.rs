@@ -38,6 +38,25 @@ pub struct ZkProviderFactory<State, Repository> {
 }
 
 impl<State: ReadStateHistory, Repository: ReadRepository> ZkProviderFactory<State, Repository> {
+    pub fn is_frame_parent(&self, number: u64, hash: B256) -> bool {
+        self.repository.get_latest_block() == number
+            && self
+                .repository
+                .get_block_by_number(number)
+                .ok()
+                .flatten()
+                .is_some_and(|block| block.hash() == hash)
+    }
+
+    /// A same-height reorg must invalidate the view, even with an unchanged account.
+    pub fn frame_state(&self, number: u64, hash: B256) -> Option<impl ViewState + '_> {
+        if !self.is_frame_parent(number, hash) {
+            return None;
+        }
+        let state = self.state.state_view_at(number).ok()?;
+        self.is_frame_parent(number, hash).then_some(state)
+    }
+
     pub fn new(state: State, repository: Repository, chain_id: u64) -> Self {
         let (genesis, genesis_hash) = repository
             .get_block_by_number(0)

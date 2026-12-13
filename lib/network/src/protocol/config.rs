@@ -24,6 +24,8 @@ pub struct MainNodeProtocolConfig {
 /// optional `zks_2fa` handler.
 #[derive(Debug, Clone)]
 pub struct ExternalNodeProtocolConfig {
+    /// Both registered domains share zks/6. Check each record against our own chain.
+    pub chain_id: u64,
     /// Block number to start streaming from.
     pub starting_block: Arc<RwLock<BlockNumber>>,
     /// All overrides to pass through when requesting records.

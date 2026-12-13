@@ -220,6 +220,12 @@ impl<T> RateLimitedL2Subpool<T> {
 }
 
 impl<T: L2Subpool> L2Subpool for RateLimitedL2Subpool<T> {
+    fn frame_gate(&self) -> &super::l2::FrameGate {
+        self.inner.frame_gate()
+    }
+    fn current_frame(&self, admission: &zksync_os_multivm::AdmittedFrame) -> bool {
+        self.inner.current_frame(admission)
+    }
     fn arm_gas_rate_limiter(&self) {
         self.arm();
     }

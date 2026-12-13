@@ -113,7 +113,7 @@ pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
                 && tx_forwarder.is_none(),
             "private payments require a local 31337 main node"
         );
-        let profile = private_payments::checked_genesis(&storage, genesis)?;
+        let profile = private_payments::checked_genesis(31337, &storage, genesis)?;
         match profile {
             FrameProfile::Legacy => {
                 private_payments::register(&mut rpc, storage.clone(), genesis, || true)?
@@ -125,6 +125,15 @@ pub async fn spawn<RpcStorage: ReadRpcStorage, Mempool: L2Subpool>(
             _ => anyhow::bail!("unsupported private frame genesis"),
         }
         profile
+    } else if chain_id == zk_os_api_0_5_6::frame_profile::ZKSYS_CHAIN_ID {
+        let genesis = registered_frame_genesis
+            .ok_or_else(|| anyhow::anyhow!("5757 requires a registered Frame genesis"))?;
+        anyhow::ensure!(
+            private_payments::checked_genesis(chain_id, &storage, genesis)?
+                == FrameProfile::Canonical,
+            "5757 requires the canonical zkSYS guest"
+        );
+        FrameProfile::Canonical
     } else if registered_frame_genesis.is_some() {
         // A read-only canonical node must also refuse legacy writes before they reach the pool.
         FrameProfile::Canonical
@@ -320,7 +329,7 @@ pub fn ordinary_private_fixture_rpc<S: ReadRpcStorage, M: L2Subpool>(
             .is_loopback(),
         "expected loopback"
     );
-    let profile = private_payments::checked_genesis(&storage, genesis)?;
+    let profile = private_payments::checked_genesis(31337, &storage, genesis)?;
     let fixture_limit = config.ordinary_fixture_max_blocks;
     let capacity_pool = pool.clone();
     let capacity_storage = storage.clone();

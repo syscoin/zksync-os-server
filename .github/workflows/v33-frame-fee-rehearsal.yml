@@ -6,6 +6,10 @@ on:
       - .github/workflows/v33-frame-fee-rehearsal.yml
       - scripts/check-v33-frame-fee-overlay.py
       - scripts/test-v33-frame-fee-overlay.py
+      - lib/mempool/**
+      - lib/network/**
+      - lib/reth_compat/**
+      - node/bin/**
       - lib/multivm/**
       - lib/rpc/**
       - lib/types/**

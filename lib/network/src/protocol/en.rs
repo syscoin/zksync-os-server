@@ -32,6 +32,7 @@ pub(super) async fn run_en_connection<P: ZksProtocolVersionSpec>(
     config: ExternalNodeProtocolConfig,
 ) {
     let ExternalNodeProtocolConfig {
+        chain_id,
         starting_block,
         record_overrides,
         max_blocks_per_message,
@@ -53,6 +54,7 @@ pub(super) async fn run_en_connection<P: ZksProtocolVersionSpec>(
     }
     receive_replays(
         conn,
+        chain_id,
         starting_block,
         replay_sender,
         events_sender,
@@ -80,6 +82,7 @@ async fn send_replay_request<P: ZksProtocolVersionSpec>(
 
 async fn receive_replays<P: ZksProtocolVersionSpec>(
     mut conn: impl Stream<Item = ZksMessage<P>> + Unpin,
+    chain_id: u64,
     starting_block: Arc<RwLock<BlockNumber>>,
     replay_sender: mpsc::Sender<ReplayRecord>,
     events_sender: mpsc::UnboundedSender<ProtocolEvent>,
@@ -136,6 +139,13 @@ async fn receive_replays<P: ZksProtocolVersionSpec>(
                         }
                     };
 
+                    if P::VERSION == crate::version::ZksVersion::Zks6
+                        && record.block_context.chain_id != chain_id
+                    {
+                        tracing::info!(block_number, "canonical replay belongs to another chain");
+                        report_stalled();
+                        return;
+                    }
                     let Ok(permit) = replay_sender.reserve().await else {
                         tracing::trace!("network replay channel is closed");
                         return;
@@ -196,6 +206,7 @@ mod tests {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let peer_id = PeerId::random();
         let config = ExternalNodeProtocolConfig {
+            chain_id: 31337,
             starting_block: Arc::new(RwLock::new(1)),
             record_overrides: vec![],
             max_blocks_per_message: 64,
@@ -243,6 +254,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn canonical_replays_only_advance_the_registered_chain() {
+        use crate::version::ZksProtocolV6;
+        for (local, remote, patch, allowed) in [
+            (5757, 5757, 2, true),
+            (5757, 5757, 1, false),
+            (5757, 31337, 2, false),
+            (31337, 5757, 2, false),
+        ] {
+            let mut record = test_record(1);
+            record.block_context.chain_id = remote;
+            record.block_context.execution_version = 8;
+            record.protocol_version = ProtocolSemanticVersion::new(0, 33, patch);
+            let message = ZksMessage::<ZksProtocolV6>::block_replays(vec![record]);
+            let cursor = Arc::new(RwLock::new(1));
+            let (sender, mut receiver) = mpsc::channel(1);
+            let (events, _results) = mpsc::unbounded_channel();
+            receive_replays(
+                futures::stream::iter([message]),
+                local,
+                cursor.clone(),
+                sender,
+                events,
+                PeerId::random(),
+                INACTIVITY_TIMEOUT,
+            )
+            .await;
+            assert_eq!(receiver.try_recv().is_ok(), allowed);
+            assert_eq!(*cursor.read().unwrap(), if allowed { 2 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
     async fn simultaneous_peers_advance_one_shared_replay_cursor_once() {
         let cursor = Arc::new(RwLock::new(1));
         let (sender, mut receiver) = mpsc::channel(1);
@@ -252,6 +295,7 @@ mod tests {
             let message = ZksMessage::<ZksProtocolV5>::block_replays(vec![test_record(1)]);
             receive_replays(
                 futures::stream::iter([message]).chain(futures::stream::pending()),
+                31337,
                 cursor.clone(),
                 sender.clone(),
                 events.clone(),

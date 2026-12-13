@@ -1255,7 +1255,7 @@ pub struct L1SenderConfig {
     pub operator_prove_sk: Option<SignerConfig>,
 
     /// Signer to execute batches on L1.
-    /// Can be arbitrary funded address - execute submission is permissionless.
+    /// The v33 ValidatorTimelock requires `EXECUTOR_ROLE` for this chain.
     /// Not required for External Nodes, which do not send L1 transactions.
     /// On a Main Node, required at runtime only when settling on L1 (see `operator_commit_sk`).
     #[config(secret, alias = "operator_execute_pk", with = SignerConfigDeserializer)]

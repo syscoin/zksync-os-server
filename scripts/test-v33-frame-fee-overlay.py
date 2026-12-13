@@ -3,7 +3,6 @@ import importlib.util
 from pathlib import Path
 import shutil
 import tempfile
-import tomllib
 import unittest
 
 SPEC = importlib.util.spec_from_file_location(
@@ -33,9 +32,6 @@ class OverlayTests(unittest.TestCase):
         overlay.prepare_overlay(self.root)
         self.assertEqual(manifest.read_bytes(), old_manifest)
         self.assertEqual(lock.read_bytes(), old_lock)
-        for crate, feature in [("multivm", overlay.MULTIVM_FEATURE), ("rpc", overlay.RPC_FEATURE)]:
-            source = tomllib.loads((self.root / f"lib/{crate}/Cargo.toml").read_text())
-            self.assertIn(feature, source["features"])
 
     def test_stale_candidate_ref_fails_closed(self):
         manifest = self.root / "Cargo.toml"

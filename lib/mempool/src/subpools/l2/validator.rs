@@ -1,7 +1,7 @@
 use crate::L2PooledTransaction as Tx;
 use alloy::consensus::Transaction;
 use alloy::primitives::U256;
-use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
+use reth_chainspec::ChainSpecProvider;
 use reth_ethereum_primitives::Block as EthBlock;
 use reth_evm_ethereum::EthEvmConfig;
 use reth_primitives_traits::SealedBlock;
@@ -13,6 +13,8 @@ use reth_transaction_pool::{
 };
 use std::sync::RwLock;
 use zk_os_api::helpers::validate_l2_tx_intrinsic_native_resources;
+use zksync_os_reth_compat::provider::ZkProviderFactory;
+use zksync_os_storage_api::{ReadRepository, ReadStateHistory};
 use zksync_os_types::{FeeParams, ProtocolSemanticVersion};
 
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +49,7 @@ impl reth_transaction_pool::error::PoolTransactionError for PrivateFramePoolErro
 #[derive(Debug)]
 pub(crate) struct ZkTransactionValidator<Client> {
     inner: EthTransactionValidator<Client, Tx, EthEvmConfig>,
+    pub(super) frames: super::FrameGate,
     fee_params: RwLock<FeeParams>,
     /// Protocol version expected for the next produced block. Drives version-gated
     /// stateless checks (e.g. intrinsic native resources, available from v31).
@@ -67,6 +70,7 @@ impl<Client> ZkTransactionValidator<Client> {
         };
         Self {
             inner,
+            frames: Default::default(),
             fee_params: RwLock::new(fee_params),
             protocol_version: RwLock::new(None),
         }
@@ -81,10 +85,14 @@ impl<Client> ZkTransactionValidator<Client> {
     }
 }
 
-impl<Client> ZkTransactionValidator<Client>
-where
-    Client: ChainSpecProvider<ChainSpec: EthChainSpec + EthereumHardforks> + StateProviderFactory,
+impl<State: ReadStateHistory + Clone, Repository: ReadRepository + Clone>
+    ZkTransactionValidator<ZkProviderFactory<State, Repository>>
 {
+    pub(super) fn current_frame(&self, admission: &zksync_os_multivm::AdmittedFrame) -> bool {
+        let (number, hash) = admission.parent();
+        self.inner.client().is_frame_parent(number, hash)
+    }
+
     /// Checks that the transaction's `gas_limit` and `gas_price` covers the intrinsic native
     /// resources (computational + pubdata) cost under the currently cached fee params.
     fn validate_intrinsic_native_resources(
@@ -166,6 +174,47 @@ where
             return TransactionValidationOutcome::Invalid(transaction, err);
         }
 
+        if let zksync_os_types::L2Envelope::Frame(frame) = transaction.transaction.inner() {
+            // Legacy private payments are local only. A 5757 frame always needs
+            // the exact signed canonical guest observation for this parent.
+            let chain = self.inner.client().chain_spec().chain().id();
+            if frame.is_general() {
+                let account = transaction.frame_admission.as_ref().and_then(|admission| {
+                    if !matches!(origin, TransactionOrigin::Private)
+                        || transaction.chain_id() != Some(chain)
+                        || admission.reservation() != transaction.cost
+                    {
+                        return None;
+                    }
+                    let (number, hash) = admission.parent();
+                    let view = self.inner.client().frame_state(number, hash)?;
+                    let account = admission.recheck(&transaction.transaction, view)?;
+                    self.current_frame(admission).then_some(account)
+                });
+                if let Some((state_nonce, balance, bytecode_hash)) = account {
+                    return TransactionValidationOutcome::Valid {
+                        balance,
+                        state_nonce,
+                        bytecode_hash,
+                        transaction: reth_transaction_pool::validate::ValidTransaction::new(
+                            transaction,
+                            None,
+                        ),
+                        propagate: false,
+                        authorities: None,
+                    };
+                }
+            }
+            if frame.is_general() || chain != 31337 {
+                return TransactionValidationOutcome::Invalid(
+                    transaction,
+                    InvalidPoolTransactionError::Other(Box::new(PrivateFramePoolError(
+                        "missing or stale signed frame admission",
+                    ))),
+                );
+            }
+        }
+
         if maybe_state.is_none() {
             match self.inner.client().latest() {
                 Ok(new_state) => {
@@ -178,53 +227,6 @@ where
         }
 
         let state = maybe_state.as_deref().expect("provider is set");
-        if matches!(transaction.transaction.inner(), zksync_os_types::L2Envelope::Frame(frame) if frame.is_general())
-        {
-            // Old EOA bytecode rules cannot apply to an account that authorizes in EVM code.
-            // Only a self-paying ordinary-guest receipt can authorize entry into this local lane.
-            let checked = transaction.frame_admission.as_ref().is_some_and(|a| {
-                a.hash() == *transaction.hash() && a.reservation() == transaction.cost
-            });
-            if !matches!(origin, TransactionOrigin::Private)
-                || !checked
-                || transaction.chain_id() != Some(31337)
-            {
-                return TransactionValidationOutcome::Invalid(
-                    transaction,
-                    reth_transaction_pool::error::InvalidPoolTransactionError::Other(Box::new(
-                        PrivateFramePoolError("missing private frame authorization"),
-                    )),
-                );
-            }
-            let account = match state.basic_account(transaction.sender_ref()) {
-                Ok(account) => account.unwrap_or_default(),
-                Err(error) => {
-                    return TransactionValidationOutcome::Error(
-                        *transaction.hash(),
-                        Box::new(error),
-                    );
-                }
-            };
-            if transaction.nonce() != account.nonce || transaction.cost > account.balance {
-                return TransactionValidationOutcome::Invalid(
-                    transaction,
-                    reth_transaction_pool::error::InvalidPoolTransactionError::Other(Box::new(
-                        PrivateFramePoolError("private frame account or reservation changed"),
-                    )),
-                );
-            }
-            return TransactionValidationOutcome::Valid {
-                balance: account.balance,
-                state_nonce: account.nonce,
-                bytecode_hash: account.bytecode_hash,
-                transaction: reth_transaction_pool::validate::ValidTransaction::new(
-                    transaction,
-                    None,
-                ),
-                propagate: false,
-                authorities: None,
-            };
-        }
         self.inner.validate_stateful(origin, transaction, state)
     }
 
@@ -260,9 +262,8 @@ where
     }
 }
 
-impl<Client> TransactionValidator for ZkTransactionValidator<Client>
-where
-    Client: ChainSpecProvider<ChainSpec: EthChainSpec + EthereumHardforks> + StateProviderFactory,
+impl<State: ReadStateHistory + Clone, Repository: ReadRepository + Clone> TransactionValidator
+    for ZkTransactionValidator<ZkProviderFactory<State, Repository>>
 {
     type Transaction = Tx;
     type Block = EthBlock;

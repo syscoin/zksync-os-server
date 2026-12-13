@@ -6,7 +6,7 @@
 //!   encodings; `zks/3`/`zks/4` additionally carried the verifier messages inline (message IDs
 //!   0x02–0x06) before those moved to the standalone `zks_2fa` subprotocol.
 //! - `zks/5` — legacy replay-only capability, `v3` record encoding.
-//! - `zks/6` — private V33 canonical frame profile, `v5` record encoding.
+//! - `zks/6` — registered V33 canonical frame profiles, `v5` record encoding.
 //!
 //! Versions evolve additively and are removed only in a later breaking release once the whole
 //! fleet speaks a newer one; retired version numbers are never reused. See the "Version
@@ -73,9 +73,12 @@ impl ZksProtocolV6 {
         execution_version: u32,
         protocol_version: &ProtocolSemanticVersion,
     ) -> bool {
-        chain_id == 31337
-            && execution_version == ExecutionVersion::V8 as u32
-            && protocol_version.is_direct_poda_v33()
+        execution_version == ExecutionVersion::V8 as u32
+            && match chain_id {
+                31337 => protocol_version.is_direct_poda_v33(),
+                5757 => protocol_version == &ProtocolSemanticVersion::new(0, 33, 2),
+                _ => false,
+            }
     }
 }
 
@@ -85,8 +88,18 @@ impl ZksProtocolVersionSpec for ZksProtocolV6 {
     const VERSION: ZksVersion = ZksVersion::Zks6;
 
     fn can_serve(record: &ReplayRecord) -> bool {
-        Self::supports_context(record.block_context.chain_id, record.block_context.execution_version, &record.protocol_version)
-            && record.transactions.iter().all(|tx| !matches!(tx.envelope(), ZkEnvelope::L2(L2Envelope::Frame(frame)) if !frame.is_general()))
+        use alloy::consensus::Transaction;
+        let context = &record.block_context;
+        Self::supports_context(
+            context.chain_id,
+            context.execution_version,
+            &record.protocol_version,
+        ) && record.transactions.iter().all(|tx| match tx.envelope() {
+            ZkEnvelope::L2(L2Envelope::Frame(frame)) => {
+                frame.is_general() && frame.chain_id() == Some(context.chain_id)
+            }
+            _ => true,
+        })
     }
 }
 
@@ -106,7 +119,7 @@ pub enum ZksVersion {
     Zks0 = 0,
     /// The `zks` protocol version 5. Replay-only; verifier messages moved to `zks_2fa`.
     Zks5 = 5,
-    /// Private V33 canonical frame replay.
+    /// Registered V33 canonical frame replay.
     Zks6 = 6,
 }
 

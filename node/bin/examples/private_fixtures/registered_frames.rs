@@ -225,7 +225,7 @@ impl Registered {
             .tree
             .root_info(0)?
             .context("no registered fixture tree")?;
-        let profile = zksync_os_server::verified_private_replay_profile(
+        let profile = zksync_os_server::verified_frame_replay_profile(
             storage.tree.as_ref(),
             &self.genesis,
             root,
