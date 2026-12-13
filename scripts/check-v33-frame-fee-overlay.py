@@ -79,8 +79,10 @@ def main() -> None:
         def run(*args):
             subprocess.run(cargo + ["test", "--locked", *args], cwd=root, env=env, check=True)
 
+        env.update(RUST_MIN_STACK=str(64 << 20),
+                   PALI_FRAME_FIXTURE=str(root / "lib/multivm/tests/fixtures/pali-5757-prepaid.bin"))
         run("-p", "zksync_os_multivm", "-p", "zksync_os_server", "-p", "zksync_os_mempool",
-            "-p", "zksync_os_network", "--features", MULTIVM_FEATURE, "--lib", "--",
+            "-p", "zksync_os_network", "--features", MULTIVM_FEATURE, "--lib", "--", "--include-ignored",
             "frame_fee_admission", "replay_profile_tests", "frame_holds",
             "canonical_replays_only_advance_the_registered_chain")
         run("-p", "zksync_os_rpc", "--features", MULTIVM_FEATURE,
