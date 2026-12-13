@@ -1,0 +1,552 @@
+--- a/contracts/src/zksys/ZkSysPriorityGuardV1.sol
++++ b/contracts/src/zksys/ZkSysPriorityGuardV1.sol
+@@ -335,7 +335,7 @@
+     ) external {
+         Work memory pending = work;
+         _checkWork(pending, workId);
+-        if (batchCounts.length < 2 || batchCounts.length > 100 || itemHashes.length > maxPriorityPerPackage) {
++        if (batchCounts.length != 1 || itemHashes.length > maxPriorityPerPackage) {
+             revert InvalidPrefix();
+         }
+         uint256 end = uint256(priorityCursor) + itemHashes.length;
+@@ -370,7 +370,7 @@
+         Work memory pending = work;
+         _checkWork(pending, workId);
+         if (
+-            counts.length < 2 || counts.length > 100 || hashes.length != counts.length
++            counts.length != 1 || hashes.length != counts.length
+                 || batchTo != uint256(pending.batchFrom) + counts.length - 1
+         ) revert InvalidPrefix();
+         uint256 total;
+--- a/contracts/src/zksys/ZkSysProofGateV1.sol
++++ b/contracts/src/zksys/ZkSysProofGateV1.sol
+@@ -15,6 +15,8 @@
+ } from "./ZkSysServiceTypesV1.sol";
+
+ interface IZkSysNativeSettlementV1 {
++    function getZKsyncOSMaxTxGasLimit() external view returns (uint64);
++    function getPubdataContent() external view returns (uint8);
+     function getVerifier() external view returns (address);
+     function getChainId() external view returns (uint256);
+     function getSemverProtocolVersion() external view returns (uint32, uint32, uint32);
+@@ -24,9 +26,8 @@
+ }
+
+ interface IZkSysProductionVerifierV1 {
+-    function IS_TESTNET_VERIFIER() external view returns (bool);
+-    function verificationKeyHash(uint256 proofType) external view returns (bytes32);
+-    function plonkVerifiers(uint32 version) external view returns (address);
++    function verificationKeyHash() external view returns (bytes32);
++    function RECURSION_HASH() external view returns (bytes32);
+ }
+
+ interface IZkSysProverTimelockV1 {
+@@ -35,11 +36,7 @@
+     function proveBatchesSharedBridge(address chain, uint256 from, uint256 to, bytes calldata proofData) external;
+ }
+
+-interface IZkSysL1MessengerV1 {
+-    function sendToL1(bytes calldata message) external returns (bytes32);
+-}
+-
+-/// @notice Opt-in Gateway proof lane binding native V8 validity to both operator endorsements.
++/// @notice Settle one direct 5757 batch. Paid work requires sequencer and roster endorser approval.
+ /// @dev Deployment must remove every alternative diamond validator/prover path, including emergency
+ /// priority mode. The diamond validator mapping is not enumerable, so sole timelock PROVER_ROLE
+ /// membership alone cannot establish that global deployment invariant. Existing commit/execute
+@@ -49,9 +46,6 @@
+     bytes32 public constant ACCEPTED_DOMAIN = keccak256("ZKSYS_ACCEPTED_SERVICE_V1");
+     bytes32 public constant ACTIVATION_DOMAIN = keccak256("ZKSYS_SERVICE_ACTIVATION_V1");
+     bytes32 private constant PROVER_ROLE = keccak256("PROVER_ROLE");
+-    uint256 private constant V8_PROOF_TYPE = 0x802;
+-    IZkSysL1MessengerV1 private constant MESSENGER = IZkSysL1MessengerV1(address(0x8008));
+-
+     struct StoredBatch {
+         uint64 batchNumber;
+         bytes32 batchHash;
+@@ -76,7 +70,6 @@
+         bytes32 upgradeTxHash;
+         bytes32 dependencyRootsRollingHash;
+         uint256 settlementChainId;
+-        bytes32 edgeDARefsRoot;
+     }
+
+     error InvalidConfiguration();
+@@ -96,8 +89,7 @@
+     bytes32 public immutable productionVkHash;
+     address public immutable productionVerifier;
+     bytes32 public immutable verifierCodeHash;
+-    address public immutable plonkVerifier;
+-    bytes32 public immutable plonkVerifierCodeHash;
++    bytes32 public immutable recursionHash;
+     bytes32 public immutable chainConfigHash;
+     IZkSysPriorityGuardV1 public immutable priorityGuard;
+     IZkSysServiceMessageSinkV1 public immutable messageSink;
+@@ -126,8 +118,7 @@
+                 || policyHash_ == bytes32(0) || productionVkHash_ == bytes32(0)
+                 || address(priorityGuard_).code.length == 0 || priorityGuard_.acceptanceGate() != address(this)
+                 || address(priorityGuard_.chain()) != address(chain_) || priorityGuard_.policyHash() != policyHash_
+-                || (address(messageSink_) != address(0)
+-                    && (address(messageSink_).code.length == 0 || messageSink_.publisher() != address(this)))
++                || address(messageSink_).code.length == 0 || messageSink_.publisher() != address(this)
+         ) revert InvalidConfiguration();
+         chain = chain_;
+         timelock = timelock_;
+@@ -140,9 +131,11 @@
+         messageSink = messageSink_;
+         productionVerifier = chain_.getVerifier();
+         verifierCodeHash = productionVerifier.codehash;
+-        plonkVerifier = IZkSysProductionVerifierV1(productionVerifier).plonkVerifiers(8);
+-        plonkVerifierCodeHash = plonkVerifier.codehash;
+-        chainConfigHash = keccak256(abi.encode(childChainId, uint256(0), uint256(1 << 24)));
++        recursionHash = IZkSysProductionVerifierV1(productionVerifier).RECURSION_HASH();
++        if (recursionHash == bytes32(0) || productionVkHash != keccak256(abi.encode(address(0x67), recursionHash))) {
++            revert InvalidConfiguration();
++        }
++        chainConfigHash = _configHash();
+         uint256 verified = chain_.getTotalBatchesVerified();
+         lastAcceptedPackage = keccak256(
+             abi.encode(block.chainid, address(this), childChainId, verified, chain_.storedBatchHash(verified))
+@@ -164,7 +157,7 @@
+                 || coordinator_.childChainId() != childChainId || coordinator_.childChainAddress() != address(chain)
+                 || coordinator_.sequencer() != sequencer || coordinator_.policyHash() != policyHash
+                 || coordinator_.productionVkHash() != productionVkHash
+-                || coordinator_.nativeRootDraw() != (address(messageSink) != address(0))
++                || !coordinator_.nativeRootDraw()
+                 || coordinator_.acceptedParent() != lastAcceptedPackage
+                 || coordinator_.nextBatch() != chain.getTotalBatchesVerified() + 1
+         ) revert InvalidConfiguration();
+@@ -205,10 +198,9 @@
+         if (
+             proposed.domainVersion != 1 || proposed.policyHash != policyHash || proposed.chainId != childChainId
+                 || proposed.chainAddress != address(chain) || proposed.parent != lastAcceptedPackage
+-                || proposed.protocolVersion != 32 || proposed.vkHash != productionVkHash
++                || proposed.protocolVersion != 33 || proposed.vkHash != productionVkHash
+                 || proposed.sequencer != sequencer || proposed.sequencerBeneficiary == address(0)
+-                || proposed.batchFrom != chain.getTotalBatchesVerified() + 1 || proposed.batchTo <= proposed.batchFrom
+-                || proposed.batchTo - proposed.batchFrom >= 100 || proposed.manifestHash == bytes32(0)
++                || proposed.batchFrom != chain.getTotalBatchesVerified() + 1 || proposed.batchTo != proposed.batchFrom || proposed.manifestHash == bytes32(0)
+                 || proposed.proofHash != bytes32(0) || proposed.wrapper != address(0)
+                 || proposed.wrapperBeneficiary != address(0) || proposed.rosterRoot != bytes32(0) || proposed.turn != 0
+         ) revert InvalidPackage();
+@@ -225,7 +217,7 @@
+         frozen.manifestHash = proposed.manifestHash;
+         frozen.reportHash = proposed.reportHash;
+         if (
+-            proposed.batchTo <= proposed.batchFrom || proposed.batchTo - proposed.batchFrom >= 100
++            proposed.batchTo != proposed.batchFrom
+                 || proposed.manifestHash == bytes32(0)
+                 || ZkSysServiceTypesV1.hashPackage(frozen) != ZkSysServiceTypesV1.hashPackage(proposed)
+         ) revert InvalidPackage();
+@@ -307,10 +299,9 @@
+         if (
+             accepted.domainVersion != 1 || accepted.policyHash != policyHash || accepted.chainId != childChainId
+                 || accepted.chainAddress != address(chain) || accepted.parent != lastAcceptedPackage
+-                || accepted.protocolVersion != 32 || accepted.vkHash != productionVkHash
++                || accepted.protocolVersion != 33 || accepted.vkHash != productionVkHash
+                 || accepted.sequencer != sequencer || accepted.sequencerBeneficiary == address(0)
+-                || accepted.batchFrom == 0 || accepted.batchTo < accepted.batchFrom
+-                || accepted.batchTo - accepted.batchFrom >= 100 || accepted.manifestHash == bytes32(0)
++                || accepted.batchFrom == 0 || accepted.batchTo != accepted.batchFrom || accepted.manifestHash == bytes32(0)
+                 || accepted.proofHash != keccak256(proofData)
+                 || accepted.reportHash != ZkSysServiceTypesV1.hashReport(duties)
+                 || accepted.batchFrom != chain.getTotalBatchesVerified() + 1
+@@ -319,49 +310,35 @@
+         (StoredBatch memory previous, StoredBatch[] memory batches, uint256[] memory proof) =
+             abi.decode(proofData[1:], (StoredBatch, StoredBatch[], uint256[]));
+         if (
+-            batches.length < 2 || batches.length != accepted.batchTo - accepted.batchFrom + 1
+-                || outputs.length != batches.length || proof.length != 46 || proof[0] != V8_PROOF_TYPE || proof[1] != 0
++            batches.length != 1 || outputs.length != 1 || proof.length != 0
+                 || previous.batchNumber != accepted.batchFrom - 1
+                 || keccak256(abi.encode(previous, batches, proof)) != keccak256(proofData[1:])
+                 || duties.length > batches.length
+         ) revert InvalidProofData();
+
+-        bytes32[] memory statements = new bytes32[](batches.length);
+-        uint256[] memory priorityCounts = new uint256[](batches.length);
+-        bytes32[] memory priorityHashes = new bytes32[](batches.length);
+-        for (uint256 i; i < batches.length; ++i) {
+-            StoredBatch memory batch = batches[i];
+-            BatchOutput calldata output = outputs[i];
++        StoredBatch memory batch = batches[0];
++        BatchOutput calldata output = outputs[0];
++        if (
++            batch.batchNumber != accepted.batchFrom || _outputHash(output) != batch.commitment
++                || output.settlementChainId != block.chainid || batch.numberOfLayer1Txs != output.l1TxCount
++                || batch.priorityOperationsHash != output.priorityOperationsHash
++                || batch.dependencyRootsRollingHash != output.dependencyRootsRollingHash
++                || batch.l2LogsTreeRoot != output.l2LogsRoot
++        ) revert InvalidProofData();
++        if (duties.length != 0) {
++            DutySuccessV1 calldata duty = duties[0];
++            uint256 count = output.l1TxCount + output.l2TxCount;
++            bytes32 statement = keccak256(abi.encode(previous.batchHash, batch.batchHash, chainConfigHash, batch.commitment));
+             if (
+-                batch.batchNumber != accepted.batchFrom + i || _outputHash(output) != batch.commitment
+-                    || output.settlementChainId != block.chainid || batch.numberOfLayer1Txs != output.l1TxCount
+-                    || batch.priorityOperationsHash != output.priorityOperationsHash
+-                    || batch.dependencyRootsRollingHash != output.dependencyRootsRollingHash
+-                    || batch.l2LogsTreeRoot != output.l2LogsRoot
+-            ) revert InvalidProofData();
+-            statements[i] =
+-                keccak256(abi.encodePacked(previous.batchHash, batch.batchHash, chainConfigHash, batch.commitment));
+-            priorityCounts[i] = output.l1TxCount;
+-            priorityHashes[i] = output.priorityOperationsHash;
+-            previous = batch;
++                count == 0 || count != duty.transactionCount || duty.batchNumber != batch.batchNumber
++                    || duty.statementHash != statement || duty.period != accepted.period
++                    || duty.receiptId != keccak256(abi.encode(recursionHash, statement))
++            ) revert InvalidDutyStatement();
+         }
+-        uint256 seen;
+-        for (uint256 i; i < duties.length; ++i) {
+-            DutySuccessV1 calldata duty = duties[i];
+-            if (duty.batchNumber < accepted.batchFrom || duty.batchNumber > accepted.batchTo) {
+-                revert InvalidDutyStatement();
+-            }
+-            uint256 index = duty.batchNumber - accepted.batchFrom;
+-            uint256 bit = uint256(1) << index;
+-            uint256 count = outputs[index].l1TxCount + outputs[index].l2TxCount;
+-            if (
+-                seen & bit != 0 || count == 0 || count != duty.transactionCount
+-                    || duty.statementHash != statements[index] || duty.period != accepted.period
+-                    || duty.friProofHash == bytes32(0)
+-            ) revert InvalidDutyStatement();
+-            seen |= bit;
+-        }
+-
++        uint256[] memory priorityCounts = new uint256[](1);
++        bytes32[] memory priorityHashes = new bytes32[](1);
++        priorityCounts[0] = output.l1TxCount;
++        priorityHashes[0] = output.priorityOperationsHash;
+         priorityGuard.consume(priorityWorkId, accepted.batchTo, priorityCounts, priorityHashes);
+         // The native Executor checks committed batch hashes and invokes the production verifier.
+         // Reversion also rolls back coordinator acceptance; a signature can never substitute for proof validity.
+@@ -382,24 +359,25 @@
+     }
+
+     function _publishMessage(bytes memory message) private {
+-        if (address(messageSink) == address(0)) MESSENGER.sendToL1(message);
+-        else messageSink.publish(message);
++        messageSink.publish(message);
+     }
+
+     function _emptyReportHash() private pure returns (bytes32) {
+         return ZkSysServiceTypesV1.hashReport(new DutySuccessV1[](0));
+     }
+
++    function _configHash() private view returns (bytes32) {
++        return keccak256(abi.encode(childChainId, uint256(0), chain.getZKsyncOSMaxTxGasLimit(), chain.getPubdataContent()));
++    }
++
+     function _checkVerifier() private view {
+         (uint32 major, uint32 minor, uint32 patch) = chain.getSemverProtocolVersion();
+         if (
+-            major != 0 || minor != 32 || patch != 0 || childChainId == 0 || chain.getChainId() != childChainId
++            major != 0 || minor != 33 || patch != 2 || childChainId == 0 || chain.getChainId() != childChainId
+                 || chain.getVerifier() != productionVerifier || productionVerifier.code.length == 0
+                 || productionVerifier.codehash != verifierCodeHash
+-                || IZkSysProductionVerifierV1(productionVerifier).plonkVerifiers(8) != plonkVerifier
+-                || plonkVerifier.code.length == 0 || plonkVerifier.codehash != plonkVerifierCodeHash
+-                || IZkSysProductionVerifierV1(productionVerifier).IS_TESTNET_VERIFIER()
+-                || IZkSysProductionVerifierV1(productionVerifier).verificationKeyHash(V8_PROOF_TYPE) != productionVkHash
++                || _configHash() != chainConfigHash
++                || IZkSysProductionVerifierV1(productionVerifier).verificationKeyHash() != productionVkHash
+         ) revert SettlementConfigurationChanged();
+     }
+
+@@ -424,8 +402,7 @@
+                 output.l2LogsRoot,
+                 output.upgradeTxHash,
+                 output.dependencyRootsRollingHash,
+-                output.settlementChainId,
+-                output.edgeDARefsRoot
++                output.settlementChainId
+             )
+         );
+     }
+--- a/contracts/src/zksys/ZkSysProverServiceRegistryV1.sol
++++ b/contracts/src/zksys/ZkSysProverServiceRegistryV1.sol
+@@ -320,11 +320,10 @@
+             accepted.domainVersion != ZkSysServiceTypesV1.DOMAIN_VERSION || accepted.policyHash != policyHash
+                 || laneAddress == address(0) || accepted.chainAddress != laneAddress
+                 || (laneVk != bytes32(0) && accepted.vkHash != laneVk) || accepted.sequencer != sharedSequencer
+-                || accepted.batchFrom == 0 || accepted.batchTo < accepted.batchFrom
+-                || accepted.batchTo - accepted.batchFrom >= ZkSysServiceTypesV1.MAX_BATCHES_PER_PACKAGE
++                || accepted.batchFrom == 0 || accepted.batchTo != accepted.batchFrom
+                 || accepted.vkHash == bytes32(0) || accepted.proofHash == bytes32(0)
+                 || accepted.manifestHash == bytes32(0) || accepted.sequencer == address(0)
+-                || accepted.sequencerBeneficiary == address(0) || accepted.protocolVersion != 32
++                || accepted.sequencerBeneficiary == address(0) || accepted.protocolVersion != 33
+                 || duties.length > accepted.batchTo - accepted.batchFrom + 1
+                 || ZkSysServiceTypesV1.hashReport(duties) != accepted.reportHash
+         ) revert InvalidPackage();
+@@ -344,7 +343,7 @@
+                     || duty.period < subscription_.firstPeriod || duty.period > subscription_.lastPeriod
+                     || subscription_.services != (ZkSysServiceTypesV1.FRI_SERVICE | ZkSysServiceTypesV1.WRAPPER_SERVICE)
+                     || duty.batchNumber < accepted.batchFrom || duty.batchNumber > accepted.batchTo
+-                    || duty.statementHash == bytes32(0) || duty.friProofHash == bytes32(0) || duty.transactionCount == 0
++                    || duty.statementHash == bytes32(0) || duty.receiptId == bytes32(0) || duty.transactionCount == 0
+                     || duty.assignmentId == bytes32(0) || duty.attempt == 0 || duty.slot >= dutiesPerRound
+             ) revert InvalidDuty();
+             if (!subscription_.operator
+--- a/contracts/src/zksys/ZkSysRootServiceV1.sol
++++ b/contracts/src/zksys/ZkSysRootServiceV1.sol
+@@ -16,7 +16,7 @@
+     function receiveRootActivation(bytes32 vkHash, bytes32 qualifiedRosterRoot) external;
+ }
+
+-/// @notice NEVM outbox for messages emitted atomically by the Gateway's native proof gate.
++/// @notice NEVM outbox for messages emitted atomically by the direct proof gate.
+ /// @dev Publication has no independent verifier or owner attestation. A failed native proof reverts
+ /// the gate transaction and this outbox together; the Bridgehub relay is retryable and fee-funded.
+ contract ZkSysRootServiceMessageSinkV1 is IZkSysServiceMessageSinkV1 {
+@@ -53,7 +53,7 @@
+         if (
+             config.publisher == address(0) || address(config.bridgehub).code.length == 0 || config.gatewayChainId == 0
+                 || config.gatewayChainAddress == address(0) || config.registryChainId == 0
+-                || config.registryChainId == config.gatewayChainId || config.registryReceiver == address(0)
++                || config.registryChainId != config.gatewayChainId || config.registryReceiver == address(0)
+                 || config.policyHash == bytes32(0)
+         ) revert InvalidConfiguration();
+         publisher = config.publisher;
+--- a/contracts/src/zksys/ZkSysServiceMessageReceiversV1.sol
++++ b/contracts/src/zksys/ZkSysServiceMessageReceiversV1.sol
+@@ -41,148 +41,50 @@
+     bytes32[] merkleProof;
+ }
+
+-/// @notice Child-chain receiver for proof-authenticated Gateway service messages.
+-/// @dev V32's canonical message verifier checks the imported Gateway root. Its history-stability
+-/// assumption is the same as native interop; this is not an independent root-finality mechanism.
++/// @notice Only the aliased NEVM outbox can submit a direct service report.
+ contract ZkSysAcceptedServiceReceiverV1 {
+-    bytes32 public constant ACCEPTED_DOMAIN = keccak256("ZKSYS_ACCEPTED_SERVICE_V1");
+-    bytes32 public constant ACTIVATION_DOMAIN = keccak256("ZKSYS_SERVICE_ACTIVATION_V1");
+-    IZkSysL2MessageVerificationV1 public constant MESSAGE_VERIFICATION =
+-        IZkSysL2MessageVerificationV1(address(0x10009));
+-
+     error InvalidConfiguration();
+     error MessageNotIncluded();
+-    error WrongRegistry();
+-
+-    uint256 public immutable gatewayChainId;
+-    address public immutable gatewayGate;
+-    address public immutable rootMessageSink;
+     address public immutable aliasedRootMessageSink;
+     ZkSysProverServiceRegistryV1 public immutable registry;
+-    mapping(bytes32 messageHash => bool relayed) public relayedMessages;
+-    mapping(bytes32 messageHash => bool relayed) public relayedRootMessages;
+-    bytes32 public childActivationVk;
+-    bytes32 public rootActivationVk;
+-    bytes32 public activationRosterRoot;
+-
+-    constructor(
+-        uint256 gatewayChainId_,
+-        address gatewayGate_,
+-        ZkSysProverServiceRegistryV1 registry_,
+-        address rootMessageSink_
+-    ) {
+-        if (gatewayChainId_ == 0 || gatewayGate_ == address(0) || address(registry_) == address(0)) {
+-            revert InvalidConfiguration();
++    mapping(bytes32 digest => bool delivered) public relayed;
++
++    constructor(address sink, ZkSysProverServiceRegistryV1 registry_) {
++        if (sink == address(0) || address(registry_) == address(0)) revert InvalidConfiguration();
++        registry = registry_;
++        unchecked {
++            aliasedRootMessageSink = address(uint160(sink) + uint160(0x1111000000000000000000000000000000001111));
+         }
+-        // The registry constructor authenticates this receiver's code, so its expected address is
+-        // pinned before deploying the registry; the reciprocal binding is checked on every relay.
+-        gatewayChainId = gatewayChainId_;
+-        gatewayGate = gatewayGate_;
+-        registry = registry_;
+-        rootMessageSink = rootMessageSink_;
+-        if (rootMessageSink_ != address(0)) {
+-            unchecked {
+-                aliasedRootMessageSink =
+-                    address(uint160(rootMessageSink_) + uint160(0x1111000000000000000000000000000000001111));
+-            }
+-        } else {
+-            aliasedRootMessageSink = address(0);
+-        }
+-    }
+-
+-    function relayAccepted(
+-        AcceptedPackageV1 calldata accepted,
+-        DutySuccessV1[] calldata duties,
+-        bool bootstrap,
+-        ServiceMessageProofV1 calldata inclusion
+-    ) external {
+-        if (accepted.chainId != block.chainid) revert WrongRegistry();
+-        bytes memory data = abi.encode(ACCEPTED_DOMAIN, ZkSysServiceTypesV1.hashPackage(accepted), bootstrap);
+-        bytes32 messageHash = keccak256(data);
+-        if (relayedMessages[messageHash]) return;
+-        _authenticate(data, inclusion);
+-        relayedMessages[messageHash] = true;
+-        if (bootstrap) registry.acceptBootstrapDuties(accepted, duties);
+-        else registry.acceptDuties(accepted, duties);
+-    }
+-
+-    function relayActivation(bytes32 vkHash, bytes32 qualifiedRosterRoot, ServiceMessageProofV1 calldata inclusion)
+-        external
+-    {
+-        bytes memory data = abi.encode(ACTIVATION_DOMAIN, vkHash, qualifiedRosterRoot);
+-        bytes32 messageHash = keccak256(data);
+-        if (relayedMessages[messageHash]) return;
+-        _authenticate(data, inclusion);
+-        relayedMessages[messageHash] = true;
+-        _recordActivation(vkHash, qualifiedRosterRoot, false);
++    }
++
++    function _authenticate() private view {
++        if (msg.sender != aliasedRootMessageSink) revert MessageNotIncluded();
++        if (registry.acceptanceSource() != address(this) || registry.gatewayChainId() != 0) revert InvalidConfiguration();
+     }
+
+     function receiveRootAccepted(AcceptedPackageV1 calldata accepted, DutySuccessV1[] calldata duties, bool bootstrap)
+         external
+     {
+-        _authenticateRoot();
+-        if (accepted.chainId != gatewayChainId) revert WrongRegistry();
+-        bytes32 messageHash =
+-            keccak256(abi.encode(ACCEPTED_DOMAIN, ZkSysServiceTypesV1.hashPackage(accepted), bootstrap));
+-        if (relayedRootMessages[messageHash]) return;
+-        relayedRootMessages[messageHash] = true;
++        _authenticate();
++        if (accepted.chainId != block.chainid || accepted.reportHash != ZkSysServiceTypesV1.hashReport(duties)) {
++            revert InvalidConfiguration();
++        }
++        bytes32 digest = keccak256(abi.encode(ZkSysServiceTypesV1.hashPackage(accepted), bootstrap));
++        if (relayed[digest]) return;
++        relayed[digest] = true;
+         if (bootstrap) registry.acceptBootstrapDuties(accepted, duties);
+         else registry.acceptDuties(accepted, duties);
+     }
+
+-    function receiveRootActivation(bytes32 vkHash, bytes32 qualifiedRosterRoot) external {
+-        _authenticateRoot();
+-        bytes32 messageHash = keccak256(abi.encode(ACTIVATION_DOMAIN, vkHash, qualifiedRosterRoot));
+-        if (relayedRootMessages[messageHash]) return;
+-        relayedRootMessages[messageHash] = true;
+-        _recordActivation(vkHash, qualifiedRosterRoot, true);
+-    }
+-
+-    function _recordActivation(bytes32 vkHash, bytes32 root, bool fromRoot) private {
+-        (, bytes32 expectedVk) = registry.supportedLane(fromRoot ? gatewayChainId : block.chainid);
+-        if (
+-            vkHash == bytes32(0) || vkHash != expectedVk || root == bytes32(0)
+-                || root != registry.publishedRosterRoot(registry.firstServicePeriod())
+-                || (activationRosterRoot != bytes32(0) && activationRosterRoot != root)
+-        ) revert WrongRegistry();
+-        if (fromRoot) {
+-            if (rootActivationVk != bytes32(0) && rootActivationVk != vkHash) revert WrongRegistry();
+-            rootActivationVk = vkHash;
+-        } else {
+-            if (childActivationVk != bytes32(0) && childActivationVk != vkHash) revert WrongRegistry();
+-            childActivationVk = vkHash;
+-        }
+-        activationRosterRoot = root;
+-        if (childActivationVk != bytes32(0) && (rootMessageSink == address(0) || rootActivationVk != bytes32(0))) {
+-            registry.activateService(childActivationVk, root);
+-        }
+-    }
+-
+-    function _checkRegistry() private view {
+-        if (
+-            address(registry).code.length == 0 || registry.acceptanceSource() != address(this)
+-                || (rootMessageSink == address(0)) != (registry.gatewayChainId() == 0)
+-                || (rootMessageSink != address(0) && registry.gatewayChainId() != gatewayChainId)
+-        ) revert WrongRegistry();
+-    }
+-
+-    function _authenticateRoot() private view {
+-        _checkRegistry();
+-        if (rootMessageSink == address(0) || msg.sender != aliasedRootMessageSink) revert MessageNotIncluded();
+-    }
+-
+-    function _authenticate(bytes memory data, ServiceMessageProofV1 calldata inclusion) private view {
+-        _checkRegistry();
+-        if (address(MESSAGE_VERIFICATION).code.length == 0) revert MessageNotIncluded();
+-        ZkSysL2MessageV1 memory message =
+-            ZkSysL2MessageV1({txNumberInBatch: inclusion.txNumberInBatch, sender: gatewayGate, data: data});
+-        if (!MESSAGE_VERIFICATION.proveL2MessageInclusionShared(
+-                gatewayChainId, inclusion.blockOrBatchNumber, inclusion.messageIndex, message, inclusion.merkleProof
+-            )) revert MessageNotIncluded();
+-    }
+-}
+-
+-/// @notice Gateway roster source populated only by executed child-chain message proofs.
++    function receiveRootActivation(bytes32 vkHash, bytes32 root) external {
++        _authenticate();
++        bytes32 digest = keccak256(abi.encode(vkHash, root));
++        if (relayed[digest]) return;
++        relayed[digest] = true;
++        registry.activateService(vkHash, root);
++    }
++}
++
+ contract ZkSysQualifiedRosterReceiverV1 is IZkSysWrapperRosterSourceV1 {
+     bytes32 public constant ROSTER_DOMAIN = keccak256("ZKSYS_QUALIFIED_WRAPPER_ROSTER_V1");
+
+--- a/contracts/src/zksys/ZkSysServiceTypesV1.sol
++++ b/contracts/src/zksys/ZkSysServiceTypesV1.sol
+@@ -39,7 +39,7 @@
+     bytes32 subscriptionHash;
+     uint64 batchNumber;
+     bytes32 statementHash;
+-    bytes32 friProofHash;
++    bytes32 receiptId;
+     uint64 transactionCount;
+     uint64 period;
+     uint16 slot;
+@@ -59,13 +59,12 @@
+     uint32 internal constant DOMAIN_VERSION = 1;
+     uint8 internal constant FRI_SERVICE = 1;
+     uint8 internal constant WRAPPER_SERVICE = 2;
+-    uint64 internal constant MAX_BATCHES_PER_PACKAGE = 100;
+
+     bytes32 internal constant SUBSCRIPTION_TYPEHASH = keccak256(
+         "ProverSubscriptionV1(address account,address operator,address beneficiary,address sequencer,uint64 firstPeriod,uint64 lastPeriod,uint64 nonce,uint8 services)"
+     );
+     bytes32 internal constant DUTY_TYPEHASH = keccak256(
+-        "DutySuccessV1(address account,bytes32 subscriptionHash,uint64 batchNumber,bytes32 statementHash,bytes32 friProofHash,uint64 transactionCount,uint64 period,uint16 slot,uint32 attempt,bytes32 assignmentId)"
++        "DutySuccessV1(address account,bytes32 subscriptionHash,uint64 batchNumber,bytes32 statementHash,bytes32 receiptId,uint64 transactionCount,uint64 period,uint16 slot,uint32 attempt,bytes32 assignmentId)"
+     );
+     bytes32 internal constant PACKAGE_TYPEHASH = keccak256(
+         "AcceptedPackageV1(uint32 domainVersion,bytes32 policyHash,uint256 chainId,address chainAddress,bytes32 parent,uint64 batchFrom,uint64 batchTo,uint32 protocolVersion,bytes32 vkHash,uint64 period,bytes32 rosterRoot,uint32 turn,bytes32 manifestHash,bytes32 reportHash,bytes32 proofHash,address sequencer,address sequencerBeneficiary,address wrapper,address wrapperBeneficiary)"
+@@ -83,7 +82,7 @@
+                 duty.subscriptionHash,
+                 duty.batchNumber,
+                 duty.statementHash,
+-                duty.friProofHash,
++                duty.receiptId,
+                 duty.transactionCount,
+                 duty.period,
+                 duty.slot,
+--- a/contracts/src/zksys/ZkSysWrapperCoordinatorV1.sol
++++ b/contracts/src/zksys/ZkSysWrapperCoordinatorV1.sol
+@@ -238,9 +238,8 @@
+             proposed.domainVersion != ZkSysServiceTypesV1.DOMAIN_VERSION || proposed.policyHash != policyHash
+                 || proposed.chainId != childChainId || proposed.chainAddress != childChainAddress
+                 || proposed.parent != acceptedParent || proposed.batchFrom != nextBatch
+-                || proposed.batchTo <= proposed.batchFrom
+-                || proposed.batchTo - proposed.batchFrom >= ZkSysServiceTypesV1.MAX_BATCHES_PER_PACKAGE
+-                || proposed.batchTo == type(uint64).max || proposed.protocolVersion != 32
++                || proposed.batchTo != proposed.batchFrom
++                || proposed.batchTo == type(uint64).max || proposed.protocolVersion != 33
+                 || proposed.vkHash != productionVkHash || proposed.period != period || proposed.rosterRoot != root
+                 || proposed.sequencer != sequencer || proposed.sequencerBeneficiary == address(0)
+                 || proposed.manifestHash == bytes32(0) || proposed.reportHash == bytes32(0) || proposed.turn != 0
+@@ -275,8 +274,7 @@
+         if (!packageOpen) revert NoOpenPackage();
+         AcceptedPackageV1 memory expected = _frozenPackage;
+         if (
+-            proposed.batchTo <= expected.batchFrom
+-                || proposed.batchTo - expected.batchFrom >= ZkSysServiceTypesV1.MAX_BATCHES_PER_PACKAGE
++            proposed.batchTo != expected.batchFrom
+                 || proposed.batchTo == type(uint64).max || proposed.manifestHash == bytes32(0)
+                 || proposed.reportHash == bytes32(0)
+         ) revert InvalidPackage();
