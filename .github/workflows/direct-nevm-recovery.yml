@@ -5,6 +5,8 @@ on:
     branches: [codex/v33-linux-recovery-checks]
   pull_request:
     paths:
+      - 'Cargo.lock'
+      - 'loadbase/Cargo.lock'
       - '.github/workflows/direct-nevm-recovery.yml'
       - 'node/bin/src/batcher/direct_poda.rs'
       - 'node/bin/src/batcher/direct_range.rs'
@@ -53,7 +55,7 @@ jobs:
           echo "f669130691cf7c62e4c87736c62b1f147b87131c9768325cd60c056ccf340d7d  $ZKSYS_V33_GENESIS" | sha256sum --check
       - name: Check the assembled host lock
         run: |
-          echo "640be8cfb207de9d904d24c185cb6bbbcf9c9c332eff5263b7e725994370eb05  Cargo.lock" | sha256sum --check
+          echo "54af94988249f65239d665fe2b51ac51da33e0cb8425fe7cc7e3fdd7874fe69b  Cargo.lock" | sha256sum --check
           echo "a3c50de6e6a4b5050c5ccb2345ae8513766a96a3111e8b3ff21762891fd21627  loadbase/Cargo.lock" | sha256sum --check
       - name: Qualify selected recovery and local replay controls
         shell: bash

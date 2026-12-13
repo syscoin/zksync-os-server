@@ -36,7 +36,7 @@ jobs:
       - name: Install the matched host toolchain and native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes libclang-dev libssl-dev pkg-config
+          sudo apt-get install --yes libclang-dev libssl-dev pkg-config protobuf-compiler
           rustup component add rust-src
       - name: Compile and exercise the exact V33 fee candidate
         env:
