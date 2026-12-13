@@ -9,7 +9,7 @@ import tempfile
 import tomllib
 
 OS_URL = "https://github.com/syscoin/zksync-os"
-CANDIDATE_REV = "d455f7f8b95b9de343fd948e0c3471c4da3489fd"
+CANDIDATE_REV = "b5878cf67e4cf614ab96c7f3419f379cb8142cd6"
 CANDIDATE_SOURCE = f"git+{OS_URL}?rev={CANDIDATE_REV}#{CANDIDATE_REV}"
 ALIASES = {
     "zk_os_api_0_5_6": "zksync_os_api",

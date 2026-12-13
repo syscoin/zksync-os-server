@@ -55,7 +55,7 @@ jobs:
           echo "f669130691cf7c62e4c87736c62b1f147b87131c9768325cd60c056ccf340d7d  $ZKSYS_V33_GENESIS" | sha256sum --check
       - name: Check the assembled host lock
         run: |
-          echo "54af94988249f65239d665fe2b51ac51da33e0cb8425fe7cc7e3fdd7874fe69b  Cargo.lock" | sha256sum --check
+          echo "a9ce671b2e4fae1f9fd7ae3a2dcf44111b6825b6977c61aeff001a2bc1c81041  Cargo.lock" | sha256sum --check
           echo "a3c50de6e6a4b5050c5ccb2345ae8513766a96a3111e8b3ff21762891fd21627  loadbase/Cargo.lock" | sha256sum --check
       - name: Qualify selected recovery and local replay controls
         shell: bash

@@ -21,7 +21,7 @@ There is no ERC-4337 EntryPoint, bundler, SimpleAccount or wallet paymaster depl
 ## Prepaid fees on 5757
 
 The V33 execution guest and the four V33 host dependencies use zkOS
-`d455f7f8b95b9de343fd948e0c3471c4da3489fd`. Build the sequencer and external
+`b5878cf67e4cf614ab96c7f3419f379cb8142cd6`. Build the sequencer and external
 nodes with `--features zk_os_api_0_5_6/zksys-5757`. Run
 `python3 scripts/check-v33-frame-fee-overlay.py` to verify the locked
 sources and exercise priced estimates, reservations and registration.
