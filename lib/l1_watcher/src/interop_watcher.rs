@@ -29,8 +29,7 @@ pub struct InteropWatcher {
 impl InteropWatcher {
     /// Creates a resolver so startup can derive the scan block from the replayed interop cursor.
     ///
-    /// The resolver resumes at the block containing the cursor, rather than the following block,
-    /// so that later roots emitted in the same block are not skipped.
+    /// Rescan the last imported root's block in case it also contains newer roots.
     pub async fn create_watcher(
         config: L1WatcherConfig,
         l1_bridgehub: Bridgehub<NodeProvider>,
@@ -106,8 +105,6 @@ impl ProcessRawEvents for InteropWatcher {
             )));
         }
 
-        // Because startup rescans the block containing the cursor, only that first scanned L1 block
-        // can contain roots that were already imported.
         if log_id < self.starting_interop_root_id {
             tracing::debug!(
                 log_id,

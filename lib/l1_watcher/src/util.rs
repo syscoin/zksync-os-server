@@ -301,11 +301,13 @@ pub async fn find_l1_execute_block_by_batch_number(
     .await
 }
 
-/// Finds the first L1 block where MessageRoot's counter reached `next_interop_root_id`.
-///
-/// The input is the next root the chain has not imported. For example, cursor 42 resolves to the
-/// block that advanced the counter to 42. A zero cursor has no on-chain anchor yet and resolves to
-/// block 0.
+// MessageRoot increments before emitting. The persisted cursor names the next
+// root, which can still be in the future when we restart at the tip.
+fn interop_cursor_reached(last_emitted: u64, next_to_import: u64) -> bool {
+    last_emitted >= next_to_import.saturating_sub(1)
+}
+
+/// Resume at the last imported root's block. A fresh chain starts at block zero.
 pub async fn find_l1_block_by_interop_root_id(
     bridgehub: Bridgehub<NodeProvider>,
     next_interop_root_id: u64,
@@ -323,7 +325,7 @@ pub async fn find_l1_block_by_interop_root_id(
         let message_root = message_root.clone();
         async move {
             let res = message_root.interop_root_log_id(block.into()).await?;
-            Ok(res >= next_interop_root_id)
+            Ok(interop_cursor_reached(res, next_interop_root_id))
         }
     })
     .await
@@ -811,6 +813,16 @@ mod tests {
         Address, B256, BlockId, IExecutor, ReportCommittedBatchRangeZKsyncOS, RpcLog, SolEvent,
         U256, find_first_true_block, live_commit_height, surviving_commit_log,
     };
+    #[test]
+    fn interop_restart_does_not_require_a_future_root() {
+        use super::interop_cursor_reached;
+        assert!(interop_cursor_reached(0, 0));
+        assert!(interop_cursor_reached(0, 1));
+        assert!(!interop_cursor_reached(1, 3));
+        assert!(interop_cursor_reached(2, 3));
+        assert!(interop_cursor_reached(3, 3));
+    }
+
     #[test]
     fn same_block_commit_revert_and_recommit_selects_only_the_surviving_range() {
         let block_hash = B256::repeat_byte(1);
