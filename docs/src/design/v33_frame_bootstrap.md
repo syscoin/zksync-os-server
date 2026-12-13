@@ -20,8 +20,8 @@ There is no ERC-4337 EntryPoint, bundler, SimpleAccount or wallet paymaster depl
 
 ## Prepaid fees on 5757
 
-The V33 execution guest and the four V33 host dependencies use zkOS
-`b5878cf67e4cf614ab96c7f3419f379cb8142cd6`. Build the sequencer and external
+The four V33 host dependencies use the same source as the priced 5757 guest at zkOS
+`34194ed65f27c15beb460c536b4ee3474fdb641d`. Build the sequencer and external
 nodes with `--features zk_os_api_0_5_6/zksys-5757`. Run
 `python3 scripts/check-v33-frame-fee-overlay.py` to verify the locked
 sources and exercise priced estimates, reservations and registration.
@@ -32,6 +32,11 @@ hash, the authenticated Frame marker and a configured Bridgehub. Server
 checks the NEVM 57 genesis and resolves the registered diamond, protocol
 0.33.2, PoDA scheme 5 and stored batch zero at one finalized block. The
 private 31337 loopback configuration cannot enable public payments.
+
+At 100 native units per gas, the signature check including the warm call costs
+10,100 gas for compact depths 1 through 8, 20,100 for depths 9 through 255,
+and 80,100 for stateless signatures. These are per-check limits. Deployment,
+rotation and application execution have separate budgets.
 
 The fee guest uses the existing ZkSysGasTank contract. A fresh chain needs
 the matching deployment, token permissions and funded prepaid credits.
