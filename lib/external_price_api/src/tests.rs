@@ -1,6 +1,8 @@
 use std::str::FromStr;
 
-use crate::{APIToken, PriceApiClient};
+use crate::{
+    APIToken, ForcedPriceClientConfig, PriceApiClient, forced_price_client::ForcedPriceClient,
+};
 use alloy::primitives::Address;
 use chrono::Utc;
 use httpmock::MockServer;
@@ -64,4 +66,20 @@ pub(crate) async fn error_test(setup: SetupFn) -> anyhow::Error {
 
     assert!(api_price.is_err());
     api_price.unwrap_err()
+}
+
+#[tokio::test]
+async fn zero_step_keeps_the_forced_price_fixed() {
+    let client = ForcedPriceClient::new(ForcedPriceClientConfig {
+        prices: [(Address::ZERO, 1.0)].into(),
+        fluctuation: 20.0,
+        next_value_fluctuation: 0.0,
+    });
+    let expected = Ratio::new(1u64.into(), 10u64.pow(18).into());
+    for _ in 0..2 {
+        assert_eq!(
+            client.fetch_ratio(APIToken::ETH).await.unwrap().ratio,
+            expected
+        );
+    }
 }

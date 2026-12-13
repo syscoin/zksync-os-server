@@ -86,8 +86,8 @@ impl PriceApiClient for ForcedPriceClient {
             .unwrap_or(base_ratio.clone());
 
         let mut rng = rand::rng();
-        let next_fluctuation =
-            rng.random_range(-self.next_value_fluctuation_limit..self.next_value_fluctuation_limit);
+        let next_fluctuation = rng
+            .random_range(-self.next_value_fluctuation_limit..=self.next_value_fluctuation_limit);
         let multiplier = fluctuation_to_multiplier(next_fluctuation);
         let mut new_ratio = previous_ratio * multiplier;
 
