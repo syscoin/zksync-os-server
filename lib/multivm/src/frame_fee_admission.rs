@@ -636,8 +636,8 @@ mod tests {
         assert_eq!((hold.native, hold.prepaid), (q(1), q(0)));
     }
 
-    // The external fixture is the worker's flat state dump followed by the
-    // two length-prefixed signed frames. Counts and lengths are u32 LE.
+    // The worker's synthetic tank and ERC-20 state precedes the two signed Frames
+    // from the pinned zkOS api/tests/fixtures/pali-5757-prepaid.hex (u32 LE lengths).
     #[test]
     #[ignore = "requires synthetic PALI_FRAME_FIXTURE and a 64 MiB VM test stack"]
     fn pali_5757_signed_prepaid_admission() {
@@ -698,7 +698,7 @@ mod tests {
             ..BlockContext::default()
         };
         let mut credit = q(10_000_000_000);
-        for (nonce, reserve) in [(0, 2_563_524_935), (2, 2_043_831_368)] {
+        for (nonce, reserve) in [(0, 1_465_894_935), (2, 946_201_368)] {
             let frame = FrameEnvelope::parse_general(bytes(&mut data).into()).unwrap();
             let sender = frame.claimed_sender();
             let tx = L2Transaction::new_unchecked(L2Envelope::Frame(frame), sender);
