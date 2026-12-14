@@ -2,7 +2,8 @@ use crate::watcher::{L1WatcherError, StartResolver};
 use crate::{EventSink, L1WatcherConfig, ProcessL1Event, util};
 use alloy::eips::{BlockId, BlockNumberOrTag};
 use alloy::primitives::BlockNumber;
-use alloy::rpc::types::Log;
+use alloy::rpc::types::{Filter, Log};
+use alloy::sol_types::SolEvent;
 use std::sync::Arc;
 use std::time::Duration;
 use zksync_os_contract_interface::IMailbox::NewPriorityRequest;
@@ -17,6 +18,8 @@ use zksync_os_types::L1PriorityEnvelope;
 /// `L1PriorityEnvelope` into its sink.
 pub struct L1TxWatcher {
     next_l1_priority_id: u64,
+    next_position: (BlockNumber, u64),
+    max_blocks: u64,
     zk_chain: ZkChain<NodeProvider>,
     cached_total_priority_ops_resp: Option<u64>,
     sink: Box<dyn EventSink<Arc<L1PriorityEnvelope>>>,
@@ -38,12 +41,15 @@ impl L1TxWatcher {
         let provider = zk_chain.provider().clone();
         let address = (*zk_chain.address()).into();
 
+        let max_blocks = config.max_blocks_to_process.max(1);
         let resolve_start = move |next_l1_priority_id: u64| async move {
             let next_l1_block =
                 find_l1_block_by_priority_id(&zk_chain, next_l1_priority_id).await?;
             tracing::info!(next_l1_block, "resolved on L1");
             let processor = Self {
                 next_l1_priority_id,
+                next_position: (next_l1_block, 0),
+                max_blocks,
                 zk_chain,
                 cached_total_priority_ops_resp: None,
                 sink: Box::new(sink),
@@ -79,15 +85,140 @@ async fn find_l1_block_by_priority_id(
     .await
 }
 
-// SYSCOIN: A restart scan includes the block containing the previous priority ID.
-// Replaying that prefix is expected, but jumping over a new ID breaks FIFO execution.
-fn is_next_priority(next: u64, id: u64) -> Result<bool, L1WatcherError> {
-    if id > next {
+fn position(log: &Log) -> Result<(BlockNumber, u64), L1WatcherError> {
+    log.block_number
+        .zip(log.log_index)
+        .ok_or_else(|| L1WatcherError::Other(anyhow::anyhow!("unmined priority log")))
+}
+
+fn trigger_present(logs: &[Log], trigger: &Log) -> Result<bool, L1WatcherError> {
+    let seen = logs
+        .iter()
+        .find(|log| log.block_number == trigger.block_number && log.log_index == trigger.log_index);
+    if let Some(log) = seen
+        && log != trigger
+    {
         return Err(L1WatcherError::Other(anyhow::anyhow!(
-            "missing priority transaction {next}, received {id}"
+            "priority trigger changed during recovery"
         )));
     }
-    Ok(id == next)
+    Ok(seen.is_some())
+}
+
+impl L1TxWatcher {
+    // SYSCOIN: The missing ID may be in a window that already returned an incomplete
+    // or empty response. Only a successfully delivered request is a safe lower bound.
+    async fn recover_gap(
+        &mut self,
+        provider: &NodeProvider,
+        trigger: &Log,
+        target: u64,
+    ) -> Result<(), L1WatcherError> {
+        let stop = position(trigger)?;
+        if stop < self.next_position {
+            return Err(L1WatcherError::Other(anyhow::anyhow!(
+                "priority gap behind the delivered prefix"
+            )));
+        }
+        let mut delay = Duration::from_millis(200);
+        loop {
+            let missing = self.next_l1_priority_id;
+            let mut from = self.next_position.0;
+            if missing == target {
+                from = stop.0;
+            } else if stop.0.saturating_sub(from) >= self.max_blocks {
+                // Bound historical lookups after long idle periods by the observed trigger.
+                let chain = &self.zk_chain;
+                from = util::find_first_true_block(from, stop.0, |block| async move {
+                    Ok(chain.get_total_priority_txs_at_block(block.into()).await? > missing)
+                })
+                .await
+                .map_err(L1WatcherError::Other)?;
+            }
+            let to = stop.0.min(from.saturating_add(self.max_blocks - 1));
+            let filter = Filter::new()
+                .address(*self.zk_chain.address())
+                .event_signature(NewPriorityRequest::SIGNATURE_HASH)
+                .from_block(from)
+                .to_block(to);
+            let logs = match provider.uncached_mined_logs(&filter).await {
+                Ok(logs) => Self::order_events(logs)?,
+                Err(err)
+                    if err.as_transport_err().is_some_and(|e| e.is_retry_err())
+                        || err.as_error_resp().is_some_and(|e| e.is_retry_err()) =>
+                {
+                    Vec::new()
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let still_present = trigger_present(&logs, trigger)?;
+            for log in logs {
+                let pos = position(&log)?;
+                if pos >= stop {
+                    break;
+                }
+                let event = NewPriorityRequest::decode_log(&log.inner)?.data;
+                let tx = L1PriorityEnvelope::try_from(event)
+                    .map_err(|e| L1WatcherError::Convert(e.into()))?;
+                if tx.priority_id() > self.next_l1_priority_id {
+                    break;
+                }
+                if tx.priority_id() == target {
+                    return Err(L1WatcherError::Other(anyhow::anyhow!(
+                        "duplicate priority trigger"
+                    )));
+                }
+                self.enqueue(tx, pos).await?;
+            }
+            if still_present && self.next_l1_priority_id == target {
+                return Ok(());
+            }
+            if self.next_l1_priority_id == missing {
+                tracing::warn!(missing, target, from, to, ?delay, "priority gap");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+
+    async fn enqueue(
+        &mut self,
+        tx: L1PriorityEnvelope,
+        pos: (BlockNumber, u64),
+    ) -> Result<(), L1WatcherError> {
+        let id = tx.priority_id();
+        if id < self.next_l1_priority_id {
+            return Ok(());
+        }
+        if id != self.next_l1_priority_id
+            || pos < self.next_position
+            || id == u64::MAX
+            || pos.1 == u64::MAX
+        {
+            return Err(L1WatcherError::Other(anyhow::anyhow!(
+                "out-of-order priority transaction {id} at {pos:?}"
+            )));
+        }
+        while self
+            .cached_total_priority_ops_resp
+            .is_none_or(|total| total <= id)
+        {
+            let total = self
+                .zk_chain
+                .get_total_priority_txs_at_block(BlockId::Number(BlockNumberOrTag::Latest))
+                .await?;
+            self.cached_total_priority_ops_resp = Some(total);
+            if total <= id {
+                tracing::debug!(priority_id = id, hash = ?tx.hash(), "waiting for tx to be visible at the latest L1 block");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        }
+        tracing::debug!(priority_id = id, hash = ?tx.hash(), "sending new priority transaction for processing");
+        self.sink.push(Arc::new(tx)).await;
+        self.next_l1_priority_id = id + 1;
+        self.next_position = (pos.0, pos.1 + 1);
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -103,49 +234,14 @@ impl ProcessL1Event for L1TxWatcher {
 
     async fn process_event(
         &mut self,
-        _provider: &NodeProvider,
+        provider: &NodeProvider,
         tx: L1PriorityEnvelope,
-        _log: Log,
+        log: Log,
     ) -> Result<(), L1WatcherError> {
-        if !is_next_priority(self.next_l1_priority_id, tx.priority_id())? {
-            tracing::debug!(
-                priority_id = tx.priority_id(),
-                hash = ?tx.hash(),
-                "skipping already processed priority transaction",
-            );
-        } else {
-            if let Some(total_priority_ops) = self.cached_total_priority_ops_resp
-                && total_priority_ops > tx.priority_id()
-            {
-                // tx is visible at the latest L1 block, we can proceed with inserting it to subpool
-            } else {
-                tracing::debug!(
-                    priority_id = tx.priority_id(),
-                    hash = ?tx.hash(),
-                    "waiting for tx to be visible at the latest L1 block"
-                );
-                let mut timer = tokio::time::interval(Duration::from_secs(10));
-                loop {
-                    timer.tick().await;
-                    let total_priority_ops = self
-                        .zk_chain
-                        .get_total_priority_txs_at_block(BlockId::Number(BlockNumberOrTag::Latest))
-                        .await?;
-                    self.cached_total_priority_ops_resp = Some(total_priority_ops);
-                    if total_priority_ops > tx.priority_id() {
-                        break;
-                    }
-                }
-            };
-            self.next_l1_priority_id = tx.priority_id() + 1;
-            tracing::debug!(
-                priority_id = tx.priority_id(),
-                hash = ?tx.hash(),
-                "sending new priority transaction for processing",
-            );
-            self.sink.push(Arc::new(tx)).await;
+        if tx.priority_id() > self.next_l1_priority_id {
+            self.recover_gap(provider, &log, tx.priority_id()).await?;
         }
-        Ok(())
+        self.enqueue(tx, position(&log)?).await
     }
 }
 
@@ -168,9 +264,106 @@ mod tests {
     }
 
     #[test]
-    fn priority_scan_accepts_restart_overlap_but_never_skips_a_gap() {
-        assert!(!is_next_priority(2, 1).unwrap());
-        assert!(is_next_priority(2, 2).unwrap());
-        assert!(is_next_priority(2, 3).is_err());
+    fn recovery_requires_the_same_trigger_even_after_the_gap_closes() {
+        let trigger = Log {
+            block_number: Some(12),
+            log_index: Some(3),
+            ..Log::default()
+        };
+        assert!(!trigger_present(&[], &trigger).unwrap());
+        assert!(trigger_present(std::slice::from_ref(&trigger), &trigger).unwrap());
+        let changed = Log {
+            block_hash: Some(alloy::primitives::B256::ZERO),
+            ..trigger.clone()
+        };
+        assert!(trigger_present(&[changed], &trigger).is_err());
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink<Arc<L1PriorityEnvelope>> for std::sync::mpsc::Sender<u64> {
+        async fn push(&mut self, item: Arc<L1PriorityEnvelope>) {
+            self.send(item.priority_id()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_priority_gap_without_skipping_or_repeating_the_prefix() {
+        use crate::ProcessRawEvents;
+        use alloy::network::EthereumWallet;
+        use alloy::primitives::{Address, B256, U256, keccak256};
+        use alloy::providers::ProviderBuilder;
+        use alloy::sol_types::SolValue;
+        use alloy::transports::mock::Asserter;
+        use zksync_os_contract_interface::L2CanonicalTransaction;
+
+        let priority = |id: u64| {
+            let zero = U256::ZERO;
+            let transaction = L2CanonicalTransaction {
+                txType: U256::from(127),
+                from: zero,
+                to: zero,
+                gasLimit: U256::from(200_000),
+                gasPerPubdataByteLimit: U256::from(800),
+                maxFeePerGas: zero,
+                maxPriorityFeePerGas: zero,
+                paymaster: zero,
+                nonce: U256::from(id),
+                value: zero,
+                reserved: [zero; 4],
+                data: Default::default(),
+                signature: Default::default(),
+                factoryDeps: vec![],
+                paymasterInput: Default::default(),
+                reservedDynamic: Default::default(),
+            };
+            let event = NewPriorityRequest {
+                txId: transaction.nonce,
+                txHash: keccak256(transaction.abi_encode()),
+                expirationTimestamp: 0,
+                transaction,
+                factoryDeps: vec![],
+            };
+            let block = if id < 3 { 9 } else { 10 };
+            Log {
+                inner: alloy::primitives::Log {
+                    address: Address::ZERO,
+                    data: event.encode_log_data(),
+                },
+                block_number: Some(block),
+                block_hash: Some(B256::repeat_byte(block as u8)),
+                log_index: Some(id),
+                ..Log::default()
+            }
+        };
+        let mock = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(mock.clone()),
+        )
+        .await
+        .unwrap();
+        let (sink, rx) = std::sync::mpsc::channel::<u64>();
+        let mut watcher = L1TxWatcher {
+            next_l1_priority_id: 2,
+            next_position: (9, 0),
+            max_blocks: 5,
+            zk_chain: ZkChain::new(Address::ZERO, provider.clone()),
+            cached_total_priority_ops_resp: Some(5),
+            sink: Box::new(sink),
+        };
+        // The first read still omits ID 2. The second stops at ID 2, and the third
+        // includes both the restart overlap and the already delivered prefix.
+        mock.push_success(&[priority(3), priority(4)]);
+        mock.push_success(&[priority(4), priority(2)]);
+        mock.push_success(&[priority(4), priority(1), priority(3), priority(2)]);
+        watcher
+            .process_raw_event(&provider, priority(4))
+            .await
+            .unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [2, 3, 4]);
+        assert_eq!(watcher.next_l1_priority_id, 5);
+        assert!(mock.read_q().is_empty());
     }
 }
