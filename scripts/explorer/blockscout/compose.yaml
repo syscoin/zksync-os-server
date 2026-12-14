@@ -8,6 +8,9 @@ services:
     environment:
       CHAIN_ID: ${ZKSYS_CHAIN}
       GENESIS_HASH: ${ZKSYS_GENESIS_HASH:?set the expected v33 genesis block hash}
+      GENESIS_ROOT: ${ZKSYS_GENESIS_ROOT:?set the expected v33 genesis state commitment}
+      CHECKPOINT_HEIGHT: ${ZKSYS_CHECKPOINT_HEIGHT:-}
+      CHECKPOINT_HASH: ${ZKSYS_CHECKPOINT_HASH:-}
       RPC: &rpc ${ZKSYS_INDEXER_RPC:?set the private zkOS endpoint}
     volumes:
       - ./check.py:/check.py:ro
@@ -129,4 +132,6 @@ services:
 
 volumes:
   data:
+    name: ${COMPOSE_PROJECT_NAME}-${ZKSYS_GENESIS_ROOT}-${ZKSYS_CHECKPOINT_HASH:-bootstrap}-data
   dets:
+    name: ${COMPOSE_PROJECT_NAME}-${ZKSYS_GENESIS_ROOT}-${ZKSYS_CHECKPOINT_HASH:-bootstrap}-dets
