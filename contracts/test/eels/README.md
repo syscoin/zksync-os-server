@@ -42,8 +42,10 @@ without consent. Kind 3 records approval even if the application reverts
 and transfers nothing. The eight-transaction `birth` sequence enables protection
 during deployment, cancels a payment and transitions to recovery only.
 
-Bogota charges 250,000 gas for the checksum-pinned SHRINCS WASM verifier
-at `0x0102`. These synthetic tests cover reference execution and signing
-domains. Qualify native zkOS pricing, public admission, indexing and proof
+The test harness registers a checksum-pinned SHRINCS WASM verifier at
+`0x0102` in the Bogota reference VM and assigns it a fixed 250,000 gas.
+This price is local to the reference tests. On zkSYS 5757 the bootloader
+verifies SHRINCS in native Rust and meters the selected signature path.
+These synthetic tests cover reference execution and signing domains. Qualify native zkOS pricing, public admission, indexing and proof
 settlement separately. Run `contracts/test-frame-account.sh` for the recovery
 contract tests.

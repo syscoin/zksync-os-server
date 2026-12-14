@@ -32,6 +32,11 @@ pending request immediately. Weakening the policy is subject to the active
 policy too. Review existing token allowances before enabling protection.
 They can permit transfers outside the account.
 
+The delay uses the inclusion block's L2 timestamp. The zkOS proof binds
+the batch timestamps and NEVM bounds them at commit. A late batch or
+late alert reduces the time available to respond. A 48-hour policy does
+not guarantee 48 hours of notice.
+
 A configured guardian can freeze spending and clear the pending request.
 A threshold vote also freezes the account. Recovery replaces commitments at
 the same address after the separate recovery delay. If spending-key consent
@@ -40,6 +45,11 @@ account with that option cannot recover from losing its only key. A protected
 account can use either spending key. Without that option the guardian threshold
 can take control after the delay. A freeze persists through proposal expiry.
 A fresh proposal can be made with a new salt.
+
+The recovery epoch is the policy version. Installing a policy or completing
+recovery invalidates votes on previous versions, even if the module address
+stays the same. The owner and approver each have a separate key rotation
+counter. These counters do not measure elapsed time.
 
 Alerts give the holder time to act. They cannot guarantee delivery or detect
 offline reuse of signing state. Two keys under one recovery phrase share the
@@ -92,12 +102,13 @@ private 31337 loopback configuration cannot enable public payments.
 At 100 native units per gas, the signature check including the warm call costs
 10,100 gas for compact depths 1 through 8, 20,100 for depths 9 through 255,
 and 80,100 for stateless signatures. These are per-check costs. Pali's
-native 5757 fixture budgets 30,100 for a compact proof on a deployed
+5757 Guardian client budgets 30,100 for a compact proof on a deployed
 account without an approval key to cover fixed transaction costs. Its
 548-byte compact proofs on deployment or under dual protection use 10,100.
 Deployment, rotation and application execution have separate budgets.
-The [reference VM tests](../../../contracts/test/eels/README.md) use a
-separate verification schedule.
+The zkOS bootloader verifies the signature in native Rust. The independent
+reference VM tests in `contracts/test/eels/README.md` use a separate gas
+schedule.
 
 The fee guest uses the existing ZkSysGasTank contract. A fresh chain needs
 the matching deployment, token permissions and funded prepaid credits.
