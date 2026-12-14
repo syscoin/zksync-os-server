@@ -229,11 +229,36 @@ impl<BatchStorage: WriteBatch> L1PersistBatchWatcher<BatchStorage> {
 
 // SYSCOIN: Upstream fix. A restart reads the entire commit block, including any
 // reports superseded by a revert before the final commitment in that block.
-fn surviving_reports(logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
-    if !logs
-        .iter()
-        .any(|log| log.topic0() == Some(&BlocksRevert::SIGNATURE_HASH))
-    {
+fn surviving_reports(mut logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
+    // SYSCOIN: Only certified scans have already checked the RPC ordering.
+    // A log index is unique within a block, not across the entire poll window.
+    let position = |log: &Log| log.block_number.zip(log.log_index);
+    let mut previous = None;
+    let mut ordered = true;
+    let mut has_revert = false;
+    for log in &logs {
+        let current = position(log);
+        if log.removed || current.is_none() {
+            return Err(L1WatcherError::Other(anyhow::anyhow!(
+                "expected a mined settlement log with a block number and log index"
+            )));
+        }
+        ordered &= previous < current;
+        previous = current;
+        has_revert |= log.topic0() == Some(&BlocksRevert::SIGNATURE_HASH);
+    }
+    if !ordered {
+        logs.sort_unstable_by_key(position);
+        if logs
+            .windows(2)
+            .any(|pair| position(&pair[0]) == position(&pair[1]))
+        {
+            return Err(L1WatcherError::Other(anyhow::anyhow!(
+                "duplicate settlement log position"
+            )));
+        }
+    }
+    if !has_revert {
         return Ok(logs);
     }
 
@@ -419,13 +444,43 @@ mod tests {
         .unwrap();
         assert_eq!(across_blocks, [report(7, 69, 41, 0), execution]);
 
+        let old = report(7, 70, 42, 1);
+        let replacement = report(7, 75, 42, 3);
         let logs = vec![
             report(6, 60, 42, 0),
-            report(7, 70, 42, 1),
-            rollback,
-            report(7, 75, 42, 3),
+            old.clone(),
+            rollback.clone(),
+            replacement.clone(),
         ];
-        let retained = surviving_reports(logs).unwrap();
+        let retained = surviving_reports(logs.clone()).unwrap();
+        assert_eq!(
+            surviving_reports(logs.into_iter().rev().collect()).unwrap(),
+            retained
+        );
+        let earlier = report(6, 60, 41, 3);
+        assert_eq!(
+            surviving_reports(vec![
+                replacement.clone(),
+                earlier.clone(),
+                rollback.clone(),
+                old.clone()
+            ])
+            .unwrap(),
+            [earlier, replacement]
+        );
+        let mut duplicate = old.clone();
+        duplicate.log_index = rollback.log_index;
+        assert!(surviving_reports(vec![duplicate, rollback.clone()]).is_err());
+        let mut missing = old.clone();
+        missing.log_index = None;
+        assert!(surviving_reports(vec![missing, rollback.clone()]).is_err());
+        let mut missing = rollback.clone();
+        missing.block_number = None;
+        assert!(surviving_reports(vec![old.clone(), missing]).is_err());
+        assert!(surviving_reports(vec![old.clone(), old.clone()]).is_err());
+        let mut removed = old;
+        removed.removed = true;
+        assert!(surviving_reports(vec![removed]).is_err());
         let ranges = retained
             .iter()
             .map(|log| {
