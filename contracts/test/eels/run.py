@@ -31,6 +31,9 @@ def address(value):
     return Address(unhex(value).rjust(20, b"\x00"))
 
 
+GUARDIAN_ACTIVITY = keccak256(b"GuardianActivity(uint8,bytes32,uint256)")
+
+
 class PreState:
     def __init__(self, accounts, code, storage):
         self.accounts = accounts
@@ -88,6 +91,117 @@ def account_artifacts(solc):
     return factory, impl_addr, impl_code, template
 
 
+def check_guardian(fixture, state, env, sender, guardian, module, recipient):
+    """Execute independently signed payments, votes and recovery against the same funded proxy."""
+    from ethereum.forks.bogota.exceptions import FrameTransactionExecutionError
+    assert fixture["tariff"] == "reference" and env.chain_id == 5757
+    assert address(fixture["accountModule"]) == module and address(fixture["recipient"]) == recipient
+    assert fixture["scenario"] in ("birth", "owner", "approver")
+    birth = fixture["scenario"] == "birth"
+    labels = [
+        "enable-at-birth", "queue-payment", "cancel", "queue-recovery",
+        "recovery-only", "vote", "recover", "ordinary-again",
+    ] if birth else [
+        "ordinary", "enable", "dual", "reverted-call", "add-delay", "queue", "release",
+        "second-request", "freeze", "vote", "missing-consent", "consent", "recover",
+        "queue-removal", "remove", "ordinary-again",
+    ]
+    assert [t["label"] for t in fixture["transactions"]] == labels
+    kinds = {
+        "enable": [1], "enable-at-birth": [1], "dual": [3], "reverted-call": [3],
+        "add-delay": [3, 1], "release": [3], "cancel": [4], "freeze": [5],
+        "vote": [6], "consent": [7], "recover": [8], "remove": [3, 1], "recovery-only": [3, 1],
+    }
+    queued, proposal = bytes(32), None
+    paid = 0
+    remaining = {sender: 10**18, guardian: 10**18}
+    def block(i, time):
+        return replace(env, state=BlockState(pre_state=state), number=Uint(i),
+                       time=U256(int(time)), slot_number=U64(i), block_access_list_builder=BlockAccessListBuilder())
+    def rejected(i, raw, time):
+        try:
+            process_transaction(block(i, time), BlockOutput(), decode_transaction(unhex(raw)), Uint(0))
+        except FrameTransactionExecutionError as exc:
+            if "VERIFY frame failed" in str(exc):
+                return
+            raise
+        raise AssertionError("expected account VERIFY to refuse the payment")
+    for i, entry in enumerate(fixture["transactions"], 1):
+        raw = unhex(entry["raw"])
+        tx = decode_transaction(raw)
+        assert tx.chain_id == 5757 and tx.sender == (guardian if entry["voting"] else sender)
+        assert get_transaction_hash(raw) == unhex(entry["id"])
+        assert compute_frame_signature_hash(tx) == unhex(entry["digest"])
+        when = int(entry["time"])
+        if entry["label"] in ("release", "remove", "recovery-only"):
+            rejected(i, entry["raw"], when - 1)
+            rejected(i, entry["raw"], when + 7 * 86400)
+        if entry["label"] == "vote" and not birth:
+            rejected(i, fixture["stale"]["raw"], fixture["releaseAt"])
+        current = block(i, when)
+        out = BlockOutput()
+        process_transaction(current, out, tx, Uint(0))
+        encoded = trie_get(out.receipts_trie, rlp.encode(Uint(0)))
+        assert encoded[0] == 6
+        receipt = rlp.decode_to(FrameTransactionReceipt, encoded[1:])
+        frames = receipt.frame_receipts
+        status = [int(fr.status) for fr in frames]
+        gas = [(int(fr.gas_used.execution), int(fr.gas_used.state)) for fr in frames]
+        print(entry["label"], status, gas, flush=True)
+        assert receipt.payer == tx.sender
+        logs = [log for frame in frames for log in frame.logs if log.address == sender]
+        expected = [2] if entry["app"] == "queueProtected" else kinds.get(entry["label"], [])
+        assert [int.from_bytes(log.topics[1], "big") for log in logs] == expected
+        for log, kind in zip(logs, expected):
+            assert len(log.topics) == 3 and log.topics[0] == GUARDIAN_ACTIVITY and len(log.data) == 32
+            if kind == 2:
+                queued = unhex(entry["queued"])
+            if kind == 6:
+                proposal = log.topics[2]
+                assert proposal != bytes(32)
+            request = queued if kind in (2, 4, 5) else proposal if kind >= 6 else unhex(entry["digest"])
+            assert log.topics[2] == request
+            detail = {1: int(entry["delay"]), 2: int(entry["readyAt"]), 6: when + 60}.get(kind, 0)
+            assert int.from_bytes(log.data, "big") == detail
+            if kind == 7:
+                assert proposal == unhex(entry["consent"])
+        assert status == [1] * (entry["proofs"] + 2 + (int(entry["nonce"]) == 2)) + [int(not entry["revert"])]
+        view = TransactionState(parent=current.state)
+        def slot(index, addr=sender):
+            return int(get_storage(view, addr, Bytes32(index.to_bytes(32, "big"))))
+        assert get_account(view, tx.sender).nonce == int(entry["nonce"])
+        assert slot(0, tx.sender) == int(entry["expectedOwner"], 16)
+        assert slot(1, tx.sender) & (2**64 - 1) == int(entry["rotation"])
+        assert slot(3) == int(entry["module"], 16)
+        assert slot(4) == int(entry["epoch"])
+        assert slot(5) == int(entry["approval"], 16)
+        assert slot(6) & (2**64 - 1) == int(entry["index"])
+        assert slot(6) >> 64 & (2**48 - 1) == int(entry["delay"])
+        assert slot(6) >> 112 & (2**128 - 1) == int(entry["singleFee"])
+        assert slot(6) >> 240 == (int(entry["required"]) << 1 | int(entry["frozen"]))
+        assert slot(7) == int(entry["queued"], 16)
+        assert slot(8) == int(entry["readyAt"])
+        assert slot(9) == int(entry["consent"], 16)
+        if entry["label"] == "recover":
+            assert slot(0) == int(fixture["restoredOwner"], 16)
+            assert slot(3) == (0 if birth else int.from_bytes(module, "big"))
+        if entry["label"] == "consent":
+            assert int(entry["rotation"]) == (9 if fixture["scenario"] == "owner" else 8)
+        if entry["label"] == "cancel":
+            assert slot(5) and slot(7) == slot(8) == 0
+        paid += int(entry["paid"])
+        assert get_account(view, recipient).balance == paid
+        for payer in (sender, guardian):
+            new_balance = int(get_account(view, payer).balance)
+            if payer == tx.sender:
+                assert 0 < remaining[payer] - new_balance - int(entry["paid"]) <= 5_000_000_000_000
+            else:
+                assert remaining[payer] == new_balance
+            remaining[payer] = new_balance
+        state.apply(extract_block_diff(current.state))
+    assert paid == (11 if birth else 60) and slot(3) == slot(5) == slot(6) == 0
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Run qualification with Python assertions enabled.")
@@ -108,21 +222,23 @@ def main():
     sender = address(fixture["sender"])
     recovery = compile_evm(solc, root / "src/pali/PaliFrameRecovery.sol")
     assert keccak256(template) == unhex(fixture["creationCodeHash"])
+    guardian_flow = fixture.get("suite") == "guardian"
     assert factory == address(fixture["factory"])
     # SYSCOIN: The release domain must come from the caller independently of the signed fixture.
-    if fixture["chainId"] != args.chain_id:
+    if int(fixture["chainId"]) != args.chain_id:
         raise ValueError("Fixture belongs to a different chain")
     suite = fixture.get("suite")
-    assert suite in (None, "value-transfer", "priced", "priced-value-transfer")
+    assert suite in (None, "value-transfer", "priced", "priced-value-transfer", "guardian")
     values = suite in ("value-transfer", "priced-value-transfer")
     price = 5001 if suite in ("priced", "priced-value-transfer") else 2
-    assert len(fixture["transactions"]) == (4 if values else 2)
+    if not guardian_flow:
+        assert len(fixture["transactions"]) == (4 if values else 2)
     recipient = address("aaaa000000000000000000000000000000000070")
     reverter = address("aaaa000000000000000000000000000000000099")
     forwarder = address("aaaa000000000000000000000000000000000066")
 
     module = address("aaaa000000000000000000000000000000000088")
-    guardian = address("42")
+    guardian = address(fixture["voter"]) if guardian_flow else address("42")
     arguments = subprocess.check_output([
         "cast", "abi-encode", "f(address,address[],uint256,uint48,uint48)",
         fixture["sender"], "[0x" + guardian.hex() + "]", "1", "60", "3600",
@@ -140,6 +256,8 @@ def main():
         codes[forwarder] = unhex("5f5f5f5f3473") + recipient + unhex("5af115602157005b5f5ffd")
     accounts = {addr: Account(Uint(1), U256(0), keccak256(code)) for addr, code in codes.items()}
     accounts[sender] = Account(Uint(0), U256(10**18), EMPTY_CODE_HASH)
+    if guardian_flow:
+        accounts[guardian] = Account(Uint(0), U256(10**18), EMPTY_CODE_HASH)
     guardian_slot = keccak256(guardian.rjust(32, b"\x00") + bytes(32))
     state = PreState(accounts, {keccak256(code): code for code in codes.values()}, {(module, guardian_slot): U256(1)})
     def as_hex(value):
@@ -169,6 +287,8 @@ def main():
         return verdict == "valid"
 
     PROTOCOL_VERIFIERS[address("0102")] = ProtocolVerifier(gas_cost=ExecutionGas(Uint(250_000)), verify=verify)
+    if guardian_flow:
+        return check_guardian(fixture, state, env, sender, guardian, module, recipient)
     balance = 10**18
     for i, entry in enumerate(fixture["transactions"]):
         raw = unhex(entry["raw"])
@@ -200,23 +320,29 @@ def main():
         used = int(output.cumulative_gas_used)
         paid = (12345, 321, 0, 19)[i] if values else 0
         assert balance - int(current.balance) == price * used + paid
-        value_state = {}
+        assert all(not fr.logs for fr in frames[:-1])
+        events = [(log.address, tuple(log.topics), log.data) for log in frames[-1].logs]
+        state_fields = {}
         if values:
             def transfer(origin, target, amount):
                 return (address("ff" * 19 + "fe"),
                         (keccak256(b"Transfer(address,address,uint256)"), origin.rjust(32, b"\0"), target.rjust(32, b"\0")),
                         amount.to_bytes(32, "big"))
-            assert all(not fr.logs for fr in frames[:-1])
-            events = [(log.address, tuple(log.topics), log.data) for log in frames[-1].logs]
             expected_events = ([transfer(sender, recipient, paid)] if i < 2 else [] if reverted else
                                [transfer(sender, forwarder, paid), transfer(forwarder, recipient, paid)])
-            assert events == expected_events
             balances = {as_hex(a): hex(get_account(view, a).balance) for a in (recipient, reverter, forwarder)}
             assert get_account(view, recipient).balance == (12345, 12666, 12666, 12685)[i]
             assert get_account(view, reverter).balance == get_account(view, forwarder).balance == 0
-            value_state = {"recipientBalances": balances, "transferLogs": [
+            state_fields["recipientBalances"] = balances
+        else:
+            expected_events = [] if reverted else [
+                (sender, (GUARDIAN_ACTIVITY, (1).to_bytes(32, "big"), unhex(entry["signatureHash"])), bytes(32))
+            ]
+        assert events == expected_events
+        if values or events:
+            state_fields["transferLogs" if values else "guardianLogs"] = [
                 {"address": as_hex(a), "topics": [as_hex(t) for t in topics], "data": as_hex(data)}
-                for a, topics, data in events]}
+                for a, topics, data in events]
         if fixture_output is not None:
             expected.append({
                 "raw": entry["raw"], "id": as_hex(get_transaction_hash(raw)),
@@ -227,7 +353,7 @@ def main():
                                   "state": hex(fr.gas_used.state)} for fr in frames],
                 "nonce": hex(current.nonce), "balance": hex(current.balance),
                 "storage": {hex(slot_id): hex(slot(slot_id)) for slot_id in (0, 1, 3, 4)},
-                "accountCode": as_hex(expected_code), **value_state,
+                "accountCode": as_hex(expected_code), **state_fields,
             })
         state.apply(extract_block_diff(env.state))
         balance = int(current.balance)

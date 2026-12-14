@@ -18,6 +18,59 @@ python3 contracts/frame-bootstrap.py --solc /path/to/solc-0.8.28 > frame-bootstr
 
 There is no ERC-4337 EntryPoint, bundler, SimpleAccount or wallet paymaster deployment in this Server profile. In particular, protocol L1 transaction fields historically named `paymaster` are not a reason to deploy a wallet paymaster or to change protocol transaction encoding. Multicall3 is not a prerequisite for Frame auth or guardian recovery; an application may define it independently if it demonstrably needs it. The private `ordinary_private_fixture --prepare-release-genesis` example does not produce the 5757 release image.
 
+## Spending and recovery on the same account
+
+Set protection on the deployed proxy. Its address and balance stay in place.
+The wallet uses separate SHRINCS keys for the owner and approver. Both prove
+the same transaction digest through `0x0102`. The account checks the proofs
+and the mandatory rotation before the requested call. With zero delay it
+requires both signatures immediately. With a positive delay the owner can
+queue only an exact digest, with zero tip and a capped fee. The request
+cannot pay the recipient. Both keys authorize the matching call at or after
+the deadline and before the seven-day window closes. Both can cancel a
+pending request immediately. Weakening the policy is subject to the active
+policy too. Review existing token allowances before enabling protection.
+They can permit transfers outside the account.
+
+A configured guardian can freeze spending and clear the pending request.
+A threshold vote also freezes the account. Recovery replaces commitments at
+the same address after the separate recovery delay. If spending-key consent
+is enabled, one surviving key must approve the exact proposal. A single-key
+account with that option cannot recover from losing its only key. A protected
+account can use either spending key. Without that option the guardian threshold
+can take control after the delay. A freeze persists through proposal expiry.
+A fresh proposal can be made with a new salt.
+
+Alerts give the holder time to act. They cannot guarantee delivery or detect
+offline reuse of signing state. Two keys under one recovery phrase share the
+same backup risk. Use a separately controlled account for independent custody.
+Restore signing without assuming that a missing local journal grants access
+to fresh compact slots. Existing immutable proxies created with different
+implementation bytes cannot acquire this policy. Verify the new bootstrap
+before deriving or funding addresses.
+
+## Guardian activity
+
+The account proxy emits `GuardianActivity(uint8 indexed kind, bytes32 indexed request, uint256 detail)`.
+Read events at the proxy address and keep their block, transaction and log indices.
+A transaction can emit multiple events. For example, releasing a queued policy change
+can emit both an approval and the new policy.
+
+| Kind | Action | Request | Detail |
+| --- | --- | --- | --- |
+| 1 | Set or clear policy | Signing digest | Delay in seconds |
+| 2 | Queue protected action | Queued digest | Earliest execution time |
+| 3 | Approve with both keys | Signing digest | 0 |
+| 4 | Cancel | Queued digest | 0 |
+| 5 | Freeze | Pending digest, or zero | 0 |
+| 6 | Reach recovery threshold | Proposal | Earliest recovery time |
+| 7 | Consent to recovery | Proposal | 0 |
+| 8 | Recover | Proposal | 0 |
+
+Kind 3 records approval in the rotation frame. It can survive a reverted
+application with receipt status zero. Show the approval separately from the
+payment result. Confirm a transfer from the application outcome and transfer logs.
+
 ## Prepaid fees on 5757
 
 The four V33 host dependencies use zkOS
@@ -38,8 +91,13 @@ private 31337 loopback configuration cannot enable public payments.
 
 At 100 native units per gas, the signature check including the warm call costs
 10,100 gas for compact depths 1 through 8, 20,100 for depths 9 through 255,
-and 80,100 for stateless signatures. These are per-check limits. Deployment,
-rotation and application execution have separate budgets.
+and 80,100 for stateless signatures. These are per-check costs. Pali's
+native 5757 fixture budgets 30,100 for a compact proof on a deployed
+account without an approval key to cover fixed transaction costs. Its
+548-byte compact proofs on deployment or under dual protection use 10,100.
+Deployment, rotation and application execution have separate budgets.
+The [reference VM tests](../../../contracts/test/eels/README.md) use a
+separate verification schedule.
 
 The fee guest uses the existing ZkSysGasTank contract. A fresh chain needs
 the matching deployment, token permissions and funded prepaid credits.
