@@ -241,13 +241,14 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         mut cap: BlockNumber,
         certified: Option<(u64, B256)>,
     ) -> Result<(), L1WatcherError> {
+        let mut uncached = self.block_boundary == BlockBoundary::RequiredFinalized;
         'windows: while self.next_block <= cap {
             let from_block = self.next_block;
             // Inspect up to `self.max_blocks_to_process` blocks at a time
             let to_block = cap.min(from_block + self.max_blocks_to_process - 1);
 
             let events = self
-                .extract_logs_from_l1_blocks(from_block, to_block)
+                .extract_logs_from_l1_blocks(from_block, to_block, uncached)
                 .await?;
             if let Some(certified) = certified
                 && let ValueOrArray::Value(address) = self.address
@@ -270,7 +271,12 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
             METRICS.events_loaded[&self.processor.name()].inc_by(events.len() as u64);
             METRICS.most_recently_scanned_l1_block[&self.processor.name()].set(to_block);
 
+            let mut refresh_after = None;
             for event in events {
+                if refresh_after.is_some() && event.block_number != refresh_after {
+                    break;
+                }
+                let height = event.block_number;
                 match self
                     .processor
                     .process_raw_event(&self.provider, event)
@@ -290,9 +296,15 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
                     }
                     result => result?,
                 }
+                if self.processor.take_suffix_refresh() {
+                    // Later blocks can change while this block stays canonical, even
+                    // when the original response had no more logs.
+                    refresh_after = height;
+                    uncached = true;
+                }
             }
 
-            self.next_block = to_block + 1;
+            self.next_block = refresh_after.unwrap_or(to_block) + 1;
         }
 
         Ok(())
@@ -305,6 +317,7 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         &self,
         from: BlockNumber,
         to: BlockNumber,
+        uncached: bool,
     ) -> Result<Vec<Log>, L1WatcherError> {
         let mut filter = Filter::new()
             .from_block(from)
@@ -314,7 +327,7 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         if let Some(topic1) = self.processor.topic1_filter() {
             filter = filter.topic1(topic1);
         }
-        let new_logs = if self.block_boundary == BlockBoundary::RequiredFinalized {
+        let new_logs = if uncached {
             // The shared cache can still hold logs from the previous latest head after a reorg.
             self.provider.uncached_mined_logs(&filter).await?
         } else {

@@ -34,6 +34,11 @@ pub trait ProcessRawEvents: Send + Sync + 'static {
         None
     }
 
+    /// After a slow recovery, keep the checked block but refetch later blocks.
+    fn take_suffix_refresh(&mut self) -> bool {
+        false
+    }
+
     /// Invoked each time a new log matching the filter is found.
     ///
     /// `provider` is the settlement-layer provider the [`L1Watcher`](crate::L1Watcher) used to
@@ -100,6 +105,10 @@ where
         ProcessL1Event::topic1_filter(self)
     }
 
+    fn take_suffix_refresh(&mut self) -> bool {
+        ProcessL1Event::take_suffix_refresh(self)
+    }
+
     async fn process_raw_event(
         &mut self,
         provider: &NodeProvider,
@@ -133,6 +142,11 @@ pub trait ProcessL1Event {
     /// where topic1 equals the given value are forwarded to [`Self::process_event`].
     fn topic1_filter(&self) -> Option<B256> {
         None
+    }
+
+    /// After a slow recovery, keep the checked block but refetch later blocks.
+    fn take_suffix_refresh(&mut self) -> bool {
+        false
     }
 
     /// Invoked each time a new event is found.

@@ -25,6 +25,7 @@ pub struct L1TxWatcher {
     max_blocks: u64,
     zk_chain: ZkChain<NodeProvider>,
     cached_total_priority_ops_resp: Option<u64>,
+    refresh_suffix: bool,
     sink: Box<dyn EventSink<Arc<L1PriorityEnvelope>>>,
 }
 
@@ -56,6 +57,7 @@ impl L1TxWatcher {
                 max_blocks,
                 zk_chain,
                 cached_total_priority_ops_resp: None,
+                refresh_suffix: false,
                 sink: Box::new(sink),
             };
             Ok((next_l1_block, processor))
@@ -172,6 +174,7 @@ impl L1TxWatcher {
             self.next_position = (start, 0);
         }
         self.cached_total_priority_ops_resp = None;
+        self.refresh_suffix = false;
         Err(L1WatcherError::PriorityReorg(self.next_position.0))
     }
 
@@ -306,14 +309,18 @@ impl L1TxWatcher {
                 "out-of-order priority transaction {id} at {pos:?}"
             )));
         }
-        while !self.visible(id).await? {
-            tracing::debug!(priority_id = id, hash = ?tx.hash(), "waiting for tx to be visible at the latest L1 block");
-            // The count may never catch up to an orphaned event.
+        let mut visible = self.visible(id).await?;
+        if !visible {
+            self.refresh_suffix = true;
+            // A replacement can make the count sufficient for a different transaction
+            // with this ID. Check the headers after the count, including on success.
             loop {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                if self.check_priority_anchor(provider, pos.0, hash).await? {
+                if self.check_priority_anchor(provider, pos.0, hash).await? && visible {
                     break;
                 }
+                tracing::debug!(priority_id = id, "waiting for canonical priority request");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                visible = self.visible(id).await?;
             }
         }
         tracing::debug!(priority_id = id, hash = ?tx.hash(), "sending new priority transaction for processing");
@@ -336,6 +343,10 @@ impl ProcessL1Event for L1TxWatcher {
         crate::traits::ordered_mined_logs(logs)
     }
 
+    fn take_suffix_refresh(&mut self) -> bool {
+        std::mem::take(&mut self.refresh_suffix)
+    }
+
     async fn process_event(
         &mut self,
         provider: &NodeProvider,
@@ -344,6 +355,7 @@ impl ProcessL1Event for L1TxWatcher {
     ) -> Result<(), L1WatcherError> {
         if tx.priority_id() > self.next_l1_priority_id {
             self.recover_gap(provider, &log, tx.priority_id()).await?;
+            self.refresh_suffix = true;
         }
         self.enqueue(provider, tx, &log).await
     }
@@ -456,6 +468,7 @@ mod tests {
             max_blocks: 5,
             zk_chain: ZkChain::new(Address::ZERO, provider.clone()),
             cached_total_priority_ops_resp: Some(5),
+            refresh_suffix: false,
             sink: Box::new(sink),
         };
         // The first read still omits ID 2. The second stops at ID 2, and the third
@@ -482,6 +495,7 @@ mod tests {
             .unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [2, 3, 4]);
         assert_eq!(watcher.next_l1_priority_id, 5);
+        assert!(ProcessRawEvents::take_suffix_refresh(&mut watcher));
         // A matching trigger does not authorize replay of an orphaned delivery.
         mock.push_success(&block(11, B256::repeat_byte(11)));
         mock.push_success(&block(10, B256::repeat_byte(99)));
@@ -534,6 +548,22 @@ mod tests {
         );
         scan.poll(11, None).await.unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [5]);
+
+        // During repair, only the suffix changes. Keep the other request in the
+        // checked block, but do not deliver the disappeared request in block 13.
+        let at = |id, height| Log {
+            block_number: Some(height),
+            block_hash: Some(B256::repeat_byte(height as u8)),
+            ..priority(id)
+        };
+        mock.push_success(&[at(7, 12), at(8, 12), at(9, 13)]);
+        mock.push_success(&count(10));
+        mock.push_success(&[at(6, 12), at(7, 12)]);
+        mock.push_success(&block(12, B256::repeat_byte(12)));
+        mock.push_success(&block(11, B256::repeat_byte(12)));
+        mock.push_success(&Vec::<Log>::new());
+        scan.poll(13, None).await.unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [6, 7, 8]);
         assert!(mock.read_q().is_empty());
     }
 }
