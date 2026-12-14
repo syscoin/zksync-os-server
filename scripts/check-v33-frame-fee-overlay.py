@@ -84,7 +84,9 @@ def main() -> None:
         run("-p", "zksync_os_multivm", "-p", "zksync_os_server", "-p", "zksync_os_mempool",
             "-p", "zksync_os_network", "--features", MULTIVM_FEATURE, "--lib", "--", "--include-ignored",
             "frame_fee_admission", "replay_profile_tests", "frame_holds",
-            "canonical_replays_only_advance_the_registered_chain")
+            "canonical_replays_only_advance_the_registered_chain",
+            "batcher::direct_poda::tests", "batcher::direct_range::tests",
+            "prover_api::direct_receipts::tests", "direct_finality_tests")
         run("-p", "zksync_os_rpc", "--features", MULTIVM_FEATURE,
             "--lib", "--", "--include-ignored", "--test-threads=1", "estimate_tank", "sandbox::")
         run("-p", "zksync_os_network", "--test", "e2e",

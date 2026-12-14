@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Tag of an image to build."
+        description: "Git tag to build and publish."
         type: string
         required: true
   push:
@@ -25,10 +25,12 @@ jobs:
 
   build-images:
     name: Build and Push Docker Images
-    runs-on: matterlabs-ci-runner-high-performance
+    runs-on: ubuntu-24.04
     permissions:
       packages: write
       contents: read
+    outputs:
+      source: ${{ steps.checkout.outputs.commit }}
     strategy:
       matrix:
         component:
@@ -37,10 +39,11 @@ jobs:
     steps:
 
       - name: Checkout
+        id: checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      - name: login to Docker registries
-        run: gcloud auth configure-docker us-docker.pkg.dev -q
+        with:
+          ref: ${{ inputs.tag_name && format('refs/tags/{0}', inputs.tag_name) || github.sha }}
+          persist-credentials: false
 
       - name: Login to GitHub Container Registry
         uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
@@ -55,9 +58,7 @@ jobs:
         env:
           DOCKER_METADATA_SHORT_SHA_LENGTH: 7
         with:
-          images: |
-            ghcr.io/${{ github.repository_owner }}/${{ matrix.component }}
-            us-docker.pkg.dev/matterlabs-infra/matterlabs-docker/${{ matrix.component }}
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.component }}
           tags: |
             type=raw,value=${{ inputs.tag_name }},enable=${{ inputs.tag_name != '' }}
             type=ref,event=tag
@@ -78,13 +79,7 @@ jobs:
         uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c434f0b7a4 # v6.15.0
         with:
           context: .
-          load: true
           file: ./Dockerfile
-          build-args: |
-            SCCACHE_GCS_BUCKET=matterlabs-infra-sccache-storage
-            SCCACHE_GCS_SERVICE_ACCOUNT=gha-ci-runners@matterlabs-infra.iam.gserviceaccount.com
-            SCCACHE_GCS_RW_MODE=READ_WRITE
-            RUSTC_WRAPPER=sccache
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           push: ${{ github.event_name != 'pull_request' }}
@@ -101,4 +96,5 @@ jobs:
     uses: ./.github/workflows/sbom-analysis-reusable.yaml
     secrets: inherit
     with:
+      source: ${{ needs.build-images.outputs.source }}
       version: ${{ inputs.tag_name || (github.ref_type == 'tag' && github.ref_name) || github.sha }}

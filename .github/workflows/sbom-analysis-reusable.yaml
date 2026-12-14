@@ -3,6 +3,9 @@ name: SBOM generation and upload to Dependency Track
 on:
   workflow_call:
     inputs:
+      source:
+        required: true
+        type: string
       version:
         description: Version string to sync (e.g. 1.2.3)
         required: true
@@ -17,8 +20,12 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
 
       - name: Create or verify Dependency Track collection project
+        if: vars.DEPENDENCY_TRACK_SERVER_HOSTNAME || vars.DEPENDENCY_TRACK_PARENT_PROJECT_UUID
         shell: bash
         run: |
           bash .github/scripts/create-dtrack-collection-project.sh
@@ -38,17 +45,22 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ inputs.source }}
+          persist-credentials: false
 
       - name: Generate CycloneDX file on code analysis
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
           path: .
           output-file: "bom-code.cdx.json"
+          artifact-name: "bom-code.cdx.json"
           format: 'cyclonedx-json@1.6'
-          upload-artifact: 'false'
+          upload-artifact: ${{ !vars.DEPENDENCY_TRACK_SERVER_HOSTNAME }}
           upload-release-assets: 'false'
 
       - name: Upload CycloneDX file to Dependency Track
+        if: vars.DEPENDENCY_TRACK_SERVER_HOSTNAME || vars.DEPENDENCY_TRACK_PARENT_PROJECT_UUID
         uses: DependencyTrack/gh-upload-sbom@b717d6595efa77a7ff1b18b57ac28597afc75d77 # v4.0.0
         with:
           serverhostname: ${{ vars.DEPENDENCY_TRACK_SERVER_HOSTNAME }}
@@ -79,11 +91,13 @@ jobs:
           registry-username: ${{ github.repository_owner }}
           registry-password: ${{ secrets.GITHUB_TOKEN }}
           output-file: "bom-${{ matrix.app }}-image.cdx.json"
+          artifact-name: "bom-${{ matrix.app }}-image.cdx.json"
           format: 'cyclonedx-json@1.6'
-          upload-artifact: 'false'
+          upload-artifact: ${{ !vars.DEPENDENCY_TRACK_SERVER_HOSTNAME }}
           upload-release-assets: 'false'
 
       - name: Upload CycloneDX file to Dependency Track
+        if: vars.DEPENDENCY_TRACK_SERVER_HOSTNAME || vars.DEPENDENCY_TRACK_PARENT_PROJECT_UUID
         uses: DependencyTrack/gh-upload-sbom@b717d6595efa77a7ff1b18b57ac28597afc75d77 # v4.0.0
         with:
           serverhostname: ${{ vars.DEPENDENCY_TRACK_SERVER_HOSTNAME }}
