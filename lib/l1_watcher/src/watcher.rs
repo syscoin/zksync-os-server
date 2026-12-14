@@ -271,11 +271,9 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
             METRICS.events_loaded[&self.processor.name()].inc_by(events.len() as u64);
             METRICS.most_recently_scanned_l1_block[&self.processor.name()].set(to_block);
 
-            let mut refresh_after = None;
-            for event in events {
-                if refresh_after.is_some() && event.block_number != refresh_after {
-                    break;
-                }
+            let mut through = to_block;
+            let mut events = events.into_iter();
+            while let Some(event) = events.next() {
                 let height = event.block_number;
                 match self
                     .processor
@@ -296,15 +294,22 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
                     }
                     result => result?,
                 }
-                if self.processor.take_suffix_refresh() {
-                    // Later blocks can change while this block stays canonical, even
-                    // when the original response had no more logs.
-                    refresh_after = height;
+                if let Some(mut refresh) = self.processor.take_suffix_refresh() {
+                    cap = cap.min(refresh.confirmed_through);
+                    through = height.ok_or_else(|| {
+                        L1WatcherError::Other(anyhow::anyhow!("unmined refresh log"))
+                    })?;
                     uncached = true;
+                    let tail = events.take_while(|log| log.block_number == height);
+                    crate::traits::SuffixRefresh::merge(&mut refresh.same_block, tail);
+                    events = self
+                        .processor
+                        .filter_events(refresh.same_block)?
+                        .into_iter();
                 }
             }
 
-            self.next_block = refresh_after.unwrap_or(to_block) + 1;
+            self.next_block = through + 1;
         }
 
         Ok(())

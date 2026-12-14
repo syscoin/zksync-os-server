@@ -1,3 +1,4 @@
+use crate::traits::SuffixRefresh;
 use crate::watcher::{L1WatcherError, StartResolver};
 use crate::{EventSink, L1WatcherConfig, ProcessL1Event, util};
 use alloy::eips::{BlockId, BlockNumberOrTag};
@@ -25,7 +26,8 @@ pub struct L1TxWatcher {
     max_blocks: u64,
     zk_chain: ZkChain<NodeProvider>,
     cached_total_priority_ops_resp: Option<u64>,
-    refresh_suffix: bool,
+    confirmations: u64,
+    refresh_suffix: Option<SuffixRefresh>,
     sink: Box<dyn EventSink<Arc<L1PriorityEnvelope>>>,
 }
 
@@ -57,7 +59,8 @@ impl L1TxWatcher {
                 max_blocks,
                 zk_chain,
                 cached_total_priority_ops_resp: None,
-                refresh_suffix: false,
+                confirmations: config.confirmations,
+                refresh_suffix: None,
                 sink: Box::new(sink),
             };
             Ok((next_l1_block, processor))
@@ -174,8 +177,41 @@ impl L1TxWatcher {
             self.next_position = (start, 0);
         }
         self.cached_total_priority_ops_resp = None;
-        self.refresh_suffix = false;
         Err(L1WatcherError::PriorityReorg(self.next_position.0))
+    }
+
+    async fn checked_window(
+        &mut self,
+        provider: &NodeProvider,
+        height: BlockNumber,
+        expected: B256,
+        ready: bool,
+    ) -> Result<Option<SuffixRefresh>, L1WatcherError> {
+        // A shorter head can leave both checked hashes unchanged. Sample the
+        // confirmation boundary before the headers, never after them.
+        let confirmed_through = if ready {
+            match provider.get_block_number().await {
+                Ok(tip) => tip.saturating_sub(self.confirmations),
+                Err(err) if retryable(&err) => return Ok(None),
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            BlockNumber::MAX
+        };
+        if !self
+            .check_priority_anchor(provider, height, expected)
+            .await?
+        {
+            return Ok(None);
+        }
+        if confirmed_through < height {
+            self.cached_total_priority_ops_resp = None;
+            return Err(L1WatcherError::PriorityReorg(self.next_position.0));
+        }
+        Ok(Some(SuffixRefresh {
+            confirmed_through,
+            same_block: Vec::new(),
+        }))
     }
 
     async fn visible(&mut self, id: u64) -> Result<bool, L1WatcherError> {
@@ -237,7 +273,7 @@ impl L1TxWatcher {
         provider: &NodeProvider,
         trigger: &Log,
         target: u64,
-    ) -> Result<(), L1WatcherError> {
+    ) -> Result<SuffixRefresh, L1WatcherError> {
         let stop = position(trigger)?;
         let expected = block_hash(trigger)?;
         if stop < self.next_position {
@@ -245,40 +281,57 @@ impl L1TxWatcher {
                 "priority gap behind the delivered prefix"
             )));
         }
+        let mut same_block = Vec::new();
         let mut delay = Duration::from_millis(200);
         loop {
             let missing = self.next_l1_priority_id;
             // Even a historical count lookup can fail if the fork moved under it.
             let response = self.read_gap(provider, stop.0, target).await;
-            let logs = if self
-                .check_priority_anchor(provider, stop.0, expected)
+            let ready = response.as_ref().is_ok_and(|logs| !logs.is_empty());
+            if let Some(mut refresh) = self
+                .checked_window(provider, stop.0, expected, ready)
                 .await?
             {
-                response?
-            } else {
-                Vec::new()
-            };
-            let still_present = trigger_present(&logs, trigger)?;
-            for log in logs {
-                let pos = position(&log)?;
-                if pos >= stop {
-                    break;
-                }
-                let event = NewPriorityRequest::decode_log(&log.inner)?.data;
-                let tx = L1PriorityEnvelope::try_from(event)
-                    .map_err(|e| L1WatcherError::Convert(e.into()))?;
-                if tx.priority_id() > self.next_l1_priority_id {
-                    break;
-                }
-                if tx.priority_id() == target {
+                let logs = response?;
+                let still_present = trigger_present(&logs, trigger)?;
+                if logs.iter().any(|log| {
+                    log.block_number == trigger.block_number && log.block_hash != Some(expected)
+                }) {
                     return Err(L1WatcherError::Other(anyhow::anyhow!(
-                        "duplicate priority trigger"
+                        "inconsistent priority block in repair"
                     )));
                 }
-                self.enqueue(provider, tx, &log).await?;
-            }
-            if still_present && self.next_l1_priority_id == target {
-                return Ok(());
+                for log in &logs {
+                    let pos = position(log)?;
+                    if pos >= stop {
+                        break;
+                    }
+                    let event = NewPriorityRequest::decode_log(&log.inner)?.data;
+                    let tx = L1PriorityEnvelope::try_from(event)
+                        .map_err(|e| L1WatcherError::Convert(e.into()))?;
+                    if tx.priority_id() > self.next_l1_priority_id {
+                        break;
+                    }
+                    if tx.priority_id() == target {
+                        return Err(L1WatcherError::Other(anyhow::anyhow!(
+                            "duplicate priority trigger"
+                        )));
+                    }
+                    self.enqueue(provider, tx, log).await?;
+                }
+                // An earlier incomplete reply can be the only one reporting a
+                // later request on this same, still canonical block.
+                SuffixRefresh::merge(
+                    &mut same_block,
+                    logs.into_iter().filter(|log| {
+                        log.block_number == trigger.block_number
+                            && log.log_index > trigger.log_index
+                    }),
+                );
+                if still_present && self.next_l1_priority_id == target {
+                    refresh.same_block = same_block;
+                    return Ok(refresh);
+                }
             }
             if self.next_l1_priority_id == missing {
                 tracing::warn!(missing, target, block = stop.0, ?delay, "priority gap");
@@ -311,11 +364,13 @@ impl L1TxWatcher {
         }
         let mut visible = self.visible(id).await?;
         if !visible {
-            self.refresh_suffix = true;
             // A replacement can make the count sufficient for a different transaction
             // with this ID. Check the headers after the count, including on success.
             loop {
-                if self.check_priority_anchor(provider, pos.0, hash).await? && visible {
+                if let Some(refresh) = self.checked_window(provider, pos.0, hash, visible).await?
+                    && visible
+                {
+                    self.refresh_suffix = Some(refresh);
                     break;
                 }
                 tracing::debug!(priority_id = id, "waiting for canonical priority request");
@@ -343,8 +398,8 @@ impl ProcessL1Event for L1TxWatcher {
         crate::traits::ordered_mined_logs(logs)
     }
 
-    fn take_suffix_refresh(&mut self) -> bool {
-        std::mem::take(&mut self.refresh_suffix)
+    fn take_suffix_refresh(&mut self) -> Option<SuffixRefresh> {
+        self.refresh_suffix.take()
     }
 
     async fn process_event(
@@ -353,10 +408,11 @@ impl ProcessL1Event for L1TxWatcher {
         tx: L1PriorityEnvelope,
         log: Log,
     ) -> Result<(), L1WatcherError> {
-        if tx.priority_id() > self.next_l1_priority_id {
-            self.recover_gap(provider, &log, tx.priority_id()).await?;
-            self.refresh_suffix = true;
-        }
+        self.refresh_suffix = if tx.priority_id() > self.next_l1_priority_id {
+            Some(self.recover_gap(provider, &log, tx.priority_id()).await?)
+        } else {
+            None
+        };
         self.enqueue(provider, tx, &log).await
     }
 }
@@ -468,7 +524,8 @@ mod tests {
             max_blocks: 5,
             zk_chain: ZkChain::new(Address::ZERO, provider.clone()),
             cached_total_priority_ops_resp: Some(5),
-            refresh_suffix: false,
+            confirmations: 0,
+            refresh_suffix: None,
             sink: Box::new(sink),
         };
         // The first read still omits ID 2. The second stops at ID 2, and the third
@@ -485,17 +542,25 @@ mod tests {
             vec![priority(4), priority(1), priority(3), priority(2)],
         ] {
             mock.push_success(&logs);
+            mock.push_success(&alloy::primitives::U64::from(12));
             mock.push_success(&block(10, B256::repeat_byte(10)));
+            if logs.len() == 4 {
+                mock.push_success(&block(9, B256::repeat_byte(9)));
+            }
         }
-        // Only the last repair has already forwarded a prefix (ID 2 at block 9).
-        mock.push_success(&block(9, B256::repeat_byte(9)));
         watcher
             .process_raw_event(&provider, priority(4))
             .await
             .unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [2, 3, 4]);
         assert_eq!(watcher.next_l1_priority_id, 5);
-        assert!(ProcessRawEvents::take_suffix_refresh(&mut watcher));
+        assert_eq!(
+            ProcessRawEvents::take_suffix_refresh(&mut watcher)
+                .unwrap()
+                .confirmed_through,
+            12
+        );
+        watcher.confirmations = 2;
         // A matching trigger does not authorize replay of an orphaned delivery.
         mock.push_success(&block(11, B256::repeat_byte(11)));
         mock.push_success(&block(10, B256::repeat_byte(99)));
@@ -527,6 +592,7 @@ mod tests {
         mock.push_success(&block(10, B256::repeat_byte(10)));
         mock.push_success(&count(7));
         mock.push_success(&[replacement.clone()]);
+        mock.push_success(&alloy::primitives::U64::from(13));
         mock.push_success(&block(11, B256::repeat_byte(12)));
         mock.push_success(&block(10, B256::repeat_byte(10)));
         mock.push_success(&alloy::primitives::U64::from(13));
@@ -549,21 +615,26 @@ mod tests {
         scan.poll(11, None).await.unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [5]);
 
-        // During repair, only the suffix changes. Keep the other request in the
-        // checked block, but do not deliver the disappeared request in block 13.
+        // Only the first repair has 8 and only the initial poll has 9. Block 13 lost a
+        // confirmation while 12 stayed canonical. Wait for a fresh confirmed poll.
         let at = |id, height| Log {
             block_number: Some(height),
             block_hash: Some(B256::repeat_byte(height as u8)),
             ..priority(id)
         };
-        mock.push_success(&[at(7, 12), at(8, 12), at(9, 13)]);
-        mock.push_success(&count(10));
-        mock.push_success(&[at(6, 12), at(7, 12)]);
-        mock.push_success(&block(12, B256::repeat_byte(12)));
-        mock.push_success(&block(11, B256::repeat_byte(12)));
-        mock.push_success(&Vec::<Log>::new());
+        mock.push_success(&[at(7, 12), at(9, 12), at(10, 13)]);
+        mock.push_success(&count(11));
+        for repair in [[at(7, 12), at(8, 12)], [at(6, 12), at(7, 12)]] {
+            mock.push_success(&repair);
+            mock.push_success(&alloy::primitives::U64::from(14));
+            mock.push_success(&block(12, B256::repeat_byte(12)));
+            mock.push_success(&block(11, B256::repeat_byte(12)));
+        }
         scan.poll(13, None).await.unwrap();
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [6, 7, 8]);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [6, 7, 8, 9]);
+        mock.push_success(&[at(10, 13)]);
+        scan.poll(13, None).await.unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [10]);
         assert!(mock.read_q().is_empty());
     }
 }

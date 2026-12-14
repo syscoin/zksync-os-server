@@ -4,6 +4,25 @@ use alloy::rpc::types::{Log, Topic};
 use alloy::sol_types::SolEvent;
 use zksync_os_provider::NodeProvider;
 
+/// Limits a slow poll to the refreshed confirmation boundary. A repair can
+/// also reveal later entries missing from the original response for this block.
+pub struct SuffixRefresh {
+    pub confirmed_through: u64,
+    pub same_block: Vec<Log>,
+}
+
+impl SuffixRefresh {
+    pub(crate) fn merge(entries: &mut Vec<Log>, tail: impl Iterator<Item = Log>) {
+        let len = entries.len();
+        entries.extend(tail);
+        if len > 0 && entries.len() != len {
+            // Leave conflicting entries for the normal position check.
+            entries.sort_by_key(|log| log.log_index);
+            entries.dedup();
+        }
+    }
+}
+
 /// A "raw" event processor that works with decoded logs.
 /// Provides more flexibility compared to [`ProcessL1Event`], but requires the author
 /// to handle log decoding manually.
@@ -35,8 +54,8 @@ pub trait ProcessRawEvents: Send + Sync + 'static {
     }
 
     /// After a slow recovery, keep the checked block but refetch later blocks.
-    fn take_suffix_refresh(&mut self) -> bool {
-        false
+    fn take_suffix_refresh(&mut self) -> Option<SuffixRefresh> {
+        None
     }
 
     /// Invoked each time a new log matching the filter is found.
@@ -105,7 +124,7 @@ where
         ProcessL1Event::topic1_filter(self)
     }
 
-    fn take_suffix_refresh(&mut self) -> bool {
+    fn take_suffix_refresh(&mut self) -> Option<SuffixRefresh> {
         ProcessL1Event::take_suffix_refresh(self)
     }
 
@@ -145,8 +164,8 @@ pub trait ProcessL1Event {
     }
 
     /// After a slow recovery, keep the checked block but refetch later blocks.
-    fn take_suffix_refresh(&mut self) -> bool {
-        false
+    fn take_suffix_refresh(&mut self) -> Option<SuffixRefresh> {
+        None
     }
 
     /// Invoked each time a new event is found.
