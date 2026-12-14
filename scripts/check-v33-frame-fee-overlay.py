@@ -9,7 +9,7 @@ import tempfile
 import tomllib
 
 OS_URL = "https://github.com/syscoin/zksync-os"
-CANDIDATE_REV = "fdebc243e2ca4dd8d2d0ad827d588832f7e6d945"
+CANDIDATE_REV = "1f44f31477d409b53adc017ac59673550b6f7eb6"
 CANDIDATE_SOURCE = f"git+{OS_URL}?rev={CANDIDATE_REV}#{CANDIDATE_REV}"
 ALIASES = {
     "zk_os_api_0_5_6": "zksync_os_api",
@@ -86,7 +86,7 @@ def main() -> None:
             "frame_fee_admission", "replay_profile_tests", "frame_holds",
             "canonical_replays_only_advance_the_registered_chain")
         run("-p", "zksync_os_rpc", "--features", MULTIVM_FEATURE,
-            "--lib", "estimate_tank", "--", "--ignored", "--test-threads=1")
+            "--lib", "--", "--include-ignored", "--test-threads=1", "estimate_tank", "sandbox::")
         run("-p", "zksync_os_network", "--test", "e2e",
             "canonical_record_rejects_unselected_context_and_local_archive_tags")
 

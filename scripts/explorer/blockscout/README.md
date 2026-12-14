@@ -58,6 +58,13 @@ The checker verifies the private endpoint's chain ID, block zero hash, genesis c
 
 If the checker or RPC is unavailable, the backend exits before migrations and Docker retries under `unless-stopped`. If the two containers have different pins or RPC URLs, recreate both with the same environment using the Compose command above. Check the approved history before changing any pin. After editing either startup script, run `up -d --force-recreate check backend` and then `restart proxy` with the same Compose profile. Nginx resolves the backend address at startup, and Docker may assign a new address when it recreates the backend.
 
+For a signed Frame, `callTracer` groups the ordered EVM calls under a zero-value
+self-call by the signer. The root carries the transaction gas and result. It
+does not change the RPC transaction's null destination. Ignore reverted
+subtrees, including earlier calls reversed by a later atomic failure. Native
+proofs and skipped actions have no EVM call. Use the receipt for committed
+logs and fee amounts.
+
 Verify the public RPC against the same identifiers before exposing the proxy through TLS. Check a pending and confirmed Frame in the account API and the receipt in `/api/eth-rpc`. A Frame with multiple external targets must have no invented contract creation address. Confirm the parent links, token metadata and contract addresses against the new deployment before advertising them.
 
 Follow [Token metadata](TOKEN-METADATA.md) after indexing to check or import approved ERC-20 icons. No token addresses or administrator credentials are supplied by the normal stack.
