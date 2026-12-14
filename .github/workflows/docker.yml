@@ -61,11 +61,12 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/${{ matrix.component }}
           tags: |
             type=raw,value=${{ inputs.tag_name }},enable=${{ inputs.tag_name != '' }}
-            type=ref,event=tag
+            type=ref,event=tag,enable=${{ github.event_name == 'push' }}
             type=raw,value=latest,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
             type=sha,format=short,prefix=,suffix=-{{date 'x'}},enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
             type=sha,format=long,prefix=,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-            type=ref,event=pr
+          labels: |
+            org.opencontainers.image.revision=${{ steps.checkout.outputs.commit }}
 
       - name: Define whether to save cache
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
