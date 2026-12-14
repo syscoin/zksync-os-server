@@ -81,14 +81,27 @@ object "PaliFrameAccount" {
                 activity(7, calldataload(4), 0)
                 stop()
             }
+            case 0xebaa94e4 { // decideRecovery(address,uint256,bytes32,uint96,bool)
+                onlyManagementFrame()
+                if iszero(eq(calldatasize(), 164)) { revert(0, 0) }
+                let proposal := calldataload(68)
+                let yes := calldataload(132)
+                checkDecision(calldataload(4), calldataload(36), proposal, calldataload(100), yes)
+                if yes {
+                    sstore(9, proposal)
+                    activity(7, proposal, 0)
+                    stop()
+                }
+                thaw(0)
+                activity(9, proposal, calldataload(36))
+                stop()
+            }
             case 0xb912f49d { // replaceFrozenGuardian(address,uint256,uint96)
                 onlyManagementFrame()
                 if iszero(eq(calldatasize(), 100)) { revert(0, 0) }
                 let module := calldataload(4)
                 checkReplacement(module, calldataload(36), calldataload(68))
-                installModule(module)
-                sstore(1, and(sload(1), sub(shl(160, 1), 1)))
-                sstore(6, and(sload(6), not(shl(240, 1))))
+                thaw(module)
                 activity(1, txParam(8), delay())
                 stop()
             }
@@ -173,6 +186,7 @@ object "PaliFrameAccount" {
             }
             default { revert(0, 0) }
 
+            function shrincsVerifier() -> target { target := 0x0102 }
             function verify() {
                 if iszero(eq(txParam(2), address())) { revert(0, 0) }
                 let index := txParam(10)
@@ -217,7 +231,7 @@ object "PaliFrameAccount" {
                 if or(iszero(eq(frameParam(2, app), 2)), frameParam(3, app)) { revert(0, 0) }
                 if iszero(or(eq(index, 1), eq(index, 2))) { revert(0, 0) }
                 for { let i := 0 } lt(i, index) { i := add(i, 1) } {
-                    if or(iszero(eq(frameParam(2, i), 3)), iszero(eq(frameParam(0, i), 0x0102))) { revert(0, 0) }
+                    if or(iszero(eq(frameParam(2, i), 3)), iszero(eq(frameParam(0, i), shrincsVerifier()))) { revert(0, 0) }
                 }
                 if selfAction(app, 0xb912f49d, 100) {
                     if or(iszero(eq(index, 2)), txParam(3)) { revert(0, 0) }
@@ -226,6 +240,16 @@ object "PaliFrameAccount" {
                     leave
                 }
                 if frozen() {
+                    if selfAction(app, 0xebaa94e4, 164) {
+                        let yes := frameWord(132, app)
+                        checkDecision(frameWord(4, app), frameWord(36, app), frameWord(68, app), frameWord(100, app), yes)
+                        if txParam(3) { revert(0, 0) }
+                        let roles := decisionRoles(yes, eq(shr(224, frameWord(0, rollIndex)), 0x8566f537))
+                        if iszero(eq(index, add(1, eq(roles, 3)))) { revert(0, 0) }
+                        if and(yes, iszero(iszero(sload(5)))) { requireSingleFee() }
+                        verifyKeys(roles, rollIndex, digest)
+                        leave
+                    }
                     if or(iszero(needsKey()), iszero(eq(index, 1))) { revert(0, 0) }
                     if iszero(selfAction(app, 0x484cc1d5, 36)) { revert(0, 0) }
                     let proposal := frameWord(4, app)
@@ -258,6 +282,25 @@ object "PaliFrameAccount" {
                     }
                 }
                 verifyKeys(3, rollIndex, digest)
+            }
+            function decisionRoles(yes, second) -> roles {
+                roles := 1
+                if sload(5) {
+                    roles := 3
+                    if yes { roles := add(1, second) }
+                }
+            }
+            function checkDecision(module, epoch, proposal, opensAt, yes) {
+                if or(needsKey(), iszero(frozen())) { revert(0, 0) }
+                if or(iszero(eq(module, sload(3))), iszero(eq(epoch, sload(4)))) { revert(0, 0) }
+                if or(shr(96, opensAt), gt(yes, 1)) { revert(0, 0) }
+                mstore(0, shl(224, 0x16c0c446)) // decisionAllowed(uint256,bytes32,uint96,bool)
+                mstore(4, epoch)
+                mstore(36, proposal)
+                mstore(68, opensAt)
+                mstore(100, yes)
+                if iszero(staticcall(gas(), module, 0, 132, 0, 32)) { revert(0, 0) }
+                if or(iszero(eq(returndatasize(), 32)), iszero(eq(mload(0), 1))) { revert(0, 0) }
             }
             function readyForConsent(proposal) -> ready {
                 mstore(0, shl(224, 0x8d34349c))
@@ -314,7 +357,7 @@ object "PaliFrameAccount" {
                 calldatacopy(104, offset, 80)
                 if iszero(eq(sha(0, 184), commitment)) { revert(0, 0) }
                 key := sha(136, 48)
-                if iszero(verbatim_3i_1o(hex"b4", 0x0102, key, digest)) { revert(0, 0) }
+                if iszero(verbatim_3i_1o(hex"b4", shrincsVerifier(), key, digest)) { revert(0, 0) }
             }
             function replacementAt() -> result { result := shr(160, sload(1)) }
             function checkReplacement(module, epoch, deadline) {
@@ -325,6 +368,11 @@ object "PaliFrameAccount" {
                 // The official module embeds account, threshold, delay and window
                 // in its runtime. The wallet also checks the new guardian's CREATE2 binding.
                 if iszero(eq(extcodehash(module), extcodehash(sload(3)))) { revert(0, 0) }
+            }
+            function thaw(module) {
+                installModule(module)
+                sstore(1, and(sload(1), sub(shl(160, 1), 1)))
+                sstore(6, and(sload(6), not(shl(240, 1))))
             }
             function installModule(module) {
                 if and(iszero(iszero(module)), or(iszero(extcodesize(module)), eq(module, address()))) {
@@ -388,7 +436,9 @@ object "PaliFrameAccount" {
                     // evidence of two valid signatures, not of a successful payment.
                     switch selfAction(add(txParam(10), 1), 0x8066b4f7, 36)
                     case 1 { activity(4, sload(7), 0) }
-                    default { activity(3, txParam(8), 0) }
+                    default {
+                        if iszero(selfAction(add(txParam(10), 1), 0xebaa94e4, 164)) { activity(3, txParam(8), 0) }
+                    }
                     clearQueue()
                 }
             }

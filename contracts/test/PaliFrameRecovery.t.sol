@@ -222,6 +222,13 @@ contract PaliFrameRecoveryTest {
         require(account.frozen() && account.guardianReplacementAt() == deadline);
         vm.expectRevert();
         account.replaceFrozenGuardian(address(recovery), 1, deadline);
+
+        // Replacement is now eligible, but the later vote still has a live execution window.
+        bytes32 id = recovery.proposalId(NEXT, INDEX, NEXT_APPROVAL, 4, 1, SALT);
+        require(recovery.readyForConsent(id));
+        vm.store(address(account), bytes32(uint256(9)), id);
+        recovery.execute(NEXT, INDEX, NEXT_APPROVAL, 4, 1, SALT);
+        require(account.recoveryEpoch() == 2 && !account.frozen() && account.guardianReplacementAt() == 0);
     }
 
     function testThresholdFreezeRespectsLongerSpendingDelay() public {

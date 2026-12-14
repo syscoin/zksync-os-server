@@ -15,7 +15,7 @@ hash=$(cast keccak "$(cat "$work/template.hex")")
 node "$scripts/eip8141-native-account-fixture.mjs" "$work/template.hex" "$hash" --proxy > "$work/frames.json"
 contracts/test/eels/run.sh "$work/frames.json" "$scripts/private-signer.wasm" "$work/native-node-fixture.json"
 
-for role in owner approver birth replace; do
+for role in owner approver birth replace retire-solo retire-dual early-solo early timeout-solo timeout-dual; do
   node "$scripts/eip8141-guardian-fixture.mjs" "$work/template.hex" "$role" reference > "$work/$role.json"
   EELS_CHAIN_ID=5757 contracts/test/eels/run.sh "$work/$role.json" "$scripts/private-signer.wasm"
 done
@@ -53,10 +53,19 @@ single-guardian identities in storage. The Foundry tests check the
 constructors. Qualify deployment addresses and wallet identity checks
 separately.
 
+The six timeout scenarios exercise retirement, early approval and recovery
+without a spending key on both single-key and protected accounts. The protected
+cases use a two-day spending delay. A failed call one second before fallback
+leaves the account frozen. Recovery succeeds at fallback and fails at expiry.
+A final payment checks which keys and delay remain in force.
+
 The test harness registers a checksum-pinned SHRINCS WASM verifier at
 `0x0102` in the Bogota reference VM and assigns it a fixed 250,000 gas.
 This price is local to the reference tests. On zkSYS 5757 the bootloader
 verifies SHRINCS in native Rust and meters the selected signature path.
-These synthetic tests cover reference execution and signing domains. Qualify native zkOS pricing, public admission, indexing and proof
-settlement separately. Run `contracts/test-frame-account.sh` for the recovery
-contract tests.
+The ten Guardian sequences cover 77 reference transactions. Run
+`contracts/test-frame-account.sh` for the timing, threshold, epoch and
+chain-only request readback tests.
+Foundry seeds proxy state where native Frames are unavailable. Qualify signed
+timeout approval and rejection, native fees, public admission, indexing and
+proof settlement on the matched zkOS stack separately.

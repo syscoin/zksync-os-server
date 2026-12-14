@@ -8,6 +8,11 @@ With the compiler and Foundry pinned by the Native frame account workflow, gener
 python3 contracts/frame-bootstrap.py --solc /path/to/solc-0.8.28 > frame-bootstrap.json
 ```
 
+Check the manifest SHA-256 against `.github/workflows/native-frame-account.yml`.
+The compact candidate derives implementation `0x4ef5f15fe8625cc3f852896ad4ab530aad491cb7`.
+The recovery creation prefix before constructor arguments has Keccak-256
+`0xdf669f8f94689ca76e589523573b6741cf5b6a1751c30af0c1ab1fcbc0682795`.
+
 | Artifact | Scope |
 | --- | --- |
 | CREATE2 factory at `0x4e59…956c` | Existing prerequisite. Verify its runtime hash independently against the launch chain / qualified genesis. Do not deploy another factory. |
@@ -18,12 +23,25 @@ python3 contracts/frame-bootstrap.py --solc /path/to/solc-0.8.28 > frame-bootstr
 
 There is no ERC-4337 EntryPoint, bundler, SimpleAccount or wallet paymaster deployment in this Server profile. In particular, protocol L1 transaction fields historically named `paymaster` are not a reason to deploy a wallet paymaster or to change protocol transaction encoding. Multicall3 is not a prerequisite for Frame auth or guardian recovery; an application may define it independently if it demonstrably needs it. The private `ordinary_private_fixture --prepare-release-genesis` example does not produce the 5757 release image.
 
+## Compatibility with Ethereum Frames
+
+The wallet can share the Frame encoder and Guardian policy with a future
+Ethereum account. This implementation requires zkSYS SHRINCS for both the
+PROOF target and the claim. The [EIP-8141 draft](https://eips.ethereum.org/EIPS/eip-8141#protocol-verifiers)
+uses a different key, witness and claim for leanSPHINCS at `0x81a3`.
+An Ethereum deployment needs its own authentication checks, gas calculations
+and verified deployment manifest. A verifier address supplied at registration
+would leave the other checks unchanged.
+
 ## Spending and recovery on the same account
 
 Set protection on the deployed proxy. Its address and balance stay in place.
-The wallet uses separate SHRINCS keys for the owner and approver. Both prove
-the same transaction digest through `0x0102`. The account checks the proofs
-and the mandatory rotation before the requested call. With zero delay it
+The wallet uses separate SHRINCS keys for the owner and approver. During setup
+Pali checks the approval key with a separate stateless challenge over
+the account and proposed policy. This wallet check cannot authorize a
+transaction. To spend, both keys prove the same digest through `0x0102`.
+The account checks both proofs and key rotations before executing the call.
+With zero delay it
 requires both signatures immediately. With a positive delay the owner can
 queue only an exact digest, with zero tip and a capped fee. The request
 cannot pay the recipient. Both keys authorize the matching call at or after
@@ -39,46 +57,58 @@ the batch timestamps and NEVM bounds them at commit. A late batch or
 late alert reduces the time available to respond. A 48-hour policy does
 not guarantee 48 hours of notice.
 
-A configured guardian can freeze spending and clear the pending request.
-A threshold vote also freezes the account. Recovery replaces commitments at
-the same address after the separate recovery delay. If spending-key consent
-is enabled, one surviving key must approve the exact proposal. A single-key
-account with that option cannot recover from losing its only key. A protected
-account can use either spending key. Without that option the guardian threshold
-can take control after the delay. A freeze persists through proposal expiry.
-A fresh proposal can be made with a new salt.
+### Recovery on the same proxy
 
-With both spending keys enrolled, the first freeze sets
-`guardianReplacementAt()` to the block timestamp plus the longer of the
-spending delay and the module's recovery delay plus execution window.
-Repeated freezes and later votes leave that time unchanged. A later proposal
-can therefore still be pending when replacement becomes available.
-Until a replacement succeeds, the current module can complete recovery
-under its existing rules. Recovery clears the deadline.
+One `PaliFrameRecovery` module supports both policies. Any guardian can
+freeze spending and clear the payment queue immediately. Reaching the vote
+threshold also freezes the account. Let `F` be the first freeze time, `T`
+the threshold time for the exact proposal, `S` the spending delay (zero
+without an approver), `R` the recovery delay and `W` the execution window.
+Expiry leaves spending frozen. Retry identical terms with a fresh salt.
 
-At or after the deadline, both spending keys can sign a zero-tip
-`replaceFrozenGuardian(address,uint256,uint96)` for a different deployed
-module, the current policy epoch and the exact deadline. It must be the
-only application call and the two keys rotate. The account requires
-identical module runtime code, which binds the account, threshold, recovery
-delay and window. The wallet must also verify the deployment and guardian
-identity held in storage. The single-guardian module exposes
-`singleGuardian()` for that check. Replacement preserves spending
-protection, clears the freeze and consent, and increments the policy epoch.
-An account without an approver has no dual-key replacement path.
+**Consent required** (`requiresSpendingKey() == true`). From threshold until
+expiry, the owner or approver can sign `approveRecovery(bytes32)`. Execution
+requires that consent and `T + R <= now < T + R + W`. Losing the sole
+spending key prevents recovery. With both keys, the holder can instead
+sign a single zero-tip `replaceFrozenGuardian(address,uint256,uint96)`
+at or after `guardianReplacementAt() = F + max(S, R + W)`. Bind a different
+module, current epoch and exact deadline. The account checks identical
+runtime code and rotates both keys. Verify the new CREATE2 deployment and
+stored guardian identity, including `singleGuardian()` for a one-member module.
+Replacement unfreezes the account and preserves spending protection.
 
-The recovery epoch is the policy version. Installing a policy or completing
-recovery invalidates votes on previous versions, even if the module address
-stays the same. The owner and approver each have a separate key rotation
-counter. These counters do not measure elapsed time.
+**Timeout** (`requiresSpendingKey() == false`). Only one threshold proposal
+can be live. The guardian threshold can take control without a spending key
+from `fallbackAt = T + S + R` until `expiresAt = fallbackAt + W` (exclusive).
+While frozen, sign one zero-tip `decideRecovery(module, epoch, proposal, opensAt, approve)`
+call. Recheck `decisionAllowed` before signing.
 
-Alerts give the holder time to act. They cannot guarantee delivery or detect
-offline reuse of signing state. Two keys under one recovery phrase share the
-same backup risk. Use a separately controlled account for independent custody.
-Restore signing without assuming that a missing local journal grants access
-to fresh compact slots. Existing immutable proxies created with different
-implementation bytes cannot acquire this policy. Verify the new bootstrap
-before deriving or funding addresses.
+- Approve with one spending key from `approveAt = T + S` until fallback
+  (exclusive). Bind `opensAt` to `approveAt`. The protected single-key fee
+  cap applies. This permits early execution of the exact proposal.
+- Decline from `retireAt = F + S` with **all** spending keys. Bind `opensAt`
+  to `retireAt` and name the current proposal even after expiry, or zero
+  for a freeze without a proposal. This removes the guardian and unfreezes
+  the account without a payment, preserving spending protection.
+
+Repeated freezes and new votes never reset the exit deadline. An earlier
+freeze never shortens proposal notice. Anyone can submit the separate
+`execute` call with the approved or eligible terms. Once execution is possible,
+ordering determines whether recovery or a competing exit succeeds. Recovery
+replaces the spending keys, keeping the module and policy on dual-key accounts
+and clearing the module on single-key accounts. Recovery, replacement and
+removal clear consent and advance the policy epoch independently of key rotations.
+
+Pali can restore the latest request directly from the chain. Read the account
+and installed module at one canonical block. Match the epoch and recompute
+`proposalId` from `currentRequest()` and `recoveryState()`. Check
+`recoveryConsent()` separately. In required mode an earlier consent may
+remain valid after another proposal reaches threshold. Keep the earlier
+review to reconstruct its terms and check `status(id)` before execution.
+Sysnode alerts are optional. They cannot detect offline signing-state reuse.
+A missing journal grants no fresh compact slots. Keys under one phrase share
+backup risk. Earlier immutable proxies cannot acquire this policy. Check
+the bootstrap before deriving or funding addresses.
 
 ## Guardian activity
 
@@ -94,9 +124,10 @@ can emit both an approval and the new policy.
 | 3 | Approve with both keys | Signing digest | 0 |
 | 4 | Cancel | Queued digest | 0 |
 | 5 | First explicit freeze | Last stored queue digest, or zero | 0 |
-| 6 | Reach recovery threshold | Proposal | Earliest recovery time |
+| 6 | Reach recovery threshold | Proposal | Required-mode ready time or timeout fallback time |
 | 7 | Consent to recovery | Proposal | 0 |
 | 8 | Recover | Proposal | 0 |
+| 9 | Decline and remove guardian | Current proposal or zero | Retired policy epoch |
 
 Kind 3 records approval in the rotation frame. It can survive a reverted
 application with receipt status zero. Show the approval separately from the
@@ -105,7 +136,8 @@ payment result. Confirm a transfer from the application outcome and transfer log
 Kind 5 can include an expired digest because expiry leaves it in storage
 until the freeze clears it. A repeated explicit freeze emits no second
 notice. Kind 6 also freezes spending. Successful guardian replacement emits
-kind 3 followed by kind 1.
+kind 3 followed by kind 1. A timeout decision emits only kind 7 or 9.
+Kind 7 records consent. Check kind 8 for completed recovery.
 
 ## Prepaid fees on 5757
 
@@ -177,7 +209,7 @@ proof settlement, qualifies a public send.
 
 The manifest is deliberately read-only. Before use in a launch procedure, verify the registered 5757 genesis and 57 settlement identities separately. Run the exact candidate through the ordinary listener, peer replay, receipt indexing and proof settlement. Confirm native signing, required commitment rotation despite a reverting app call, and guardian recovery. The public-domain reference run is not that qualification.
 
-The qualified template still has an optional ERC-1271 validator hook. That hook is not a native custom PROOF verifier: it neither checks a pinned verifier runtime nor preserves the native rollover rule. Do not expose it as the custom verifier setting for this release. A later template revision must specify and test claim/key encoding, canonical digest binding, pinned verifier runtime, the rollover invariant and a return to the native policy through guardian recovery; it requires fresh wallet, genesis and proof qualification before addresses are generated for release.
+The template has an optional ERC-1271 validator hook. That hook is not a native custom PROOF verifier: it neither checks a pinned verifier runtime nor preserves the native rollover rule. Do not expose it as the custom verifier setting for this release. A later template revision must specify and test claim/key encoding, canonical digest binding, pinned verifier runtime, the rollover invariant and a return to the native policy through guardian recovery; it requires fresh wallet, genesis and proof qualification before addresses are generated for release.
 
 ### Fee asset observation
 
