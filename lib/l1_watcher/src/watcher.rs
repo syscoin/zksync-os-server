@@ -236,12 +236,12 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         }
     }
 
-    async fn poll(
+    pub(super) async fn poll(
         &mut self,
-        cap: BlockNumber,
+        mut cap: BlockNumber,
         certified: Option<(u64, B256)>,
     ) -> Result<(), L1WatcherError> {
-        while self.next_block <= cap {
+        'windows: while self.next_block <= cap {
             let from_block = self.next_block;
             // Inspect up to `self.max_blocks_to_process` blocks at a time
             let to_block = cap.min(from_block + self.max_blocks_to_process - 1);
@@ -271,9 +271,25 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
             METRICS.most_recently_scanned_l1_block[&self.processor.name()].set(to_block);
 
             for event in events {
-                self.processor
+                match self
+                    .processor
                     .process_raw_event(&self.provider, event)
-                    .await?;
+                    .await
+                {
+                    Err(L1WatcherError::PriorityReorg(start)) => {
+                        let BlockBoundary::Confirmed { confirmations } = self.block_boundary else {
+                            return Err(L1WatcherError::PriorityReorg(start));
+                        };
+                        // The entire suffix and the optimistic logs cache belong to the old fork.
+                        self.next_block = start;
+                        self.provider = self.provider.clone().without_logs_cache();
+                        let latest = self.provider.get_block_number().await?;
+                        cap = cap.min(latest.saturating_sub(confirmations));
+                        tracing::warn!(start, cap, "rescanning priority requests after L1 reorg");
+                        continue 'windows;
+                    }
+                    result => result?,
+                }
             }
 
             self.next_block = to_block + 1;
@@ -328,6 +344,8 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum L1WatcherError {
+    #[error("priority chain changed; rescan from block {0}")]
+    PriorityReorg(BlockNumber),
     #[error("L1 does not have any blocks")]
     NoL1Blocks,
     #[error(transparent)]
