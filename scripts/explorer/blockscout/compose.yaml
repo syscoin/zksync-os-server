@@ -16,6 +16,7 @@ services:
       RPC: &rpc ${ZKSYS_INDEXER_RPC:?set the private zkOS endpoint}
     volumes:
       - ./check.py:/check.py:ro
+      - ./publish-token-metadata.py:/publish-token-metadata.py:ro
     command: python /check.py --serve
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2).close()"]
@@ -113,6 +114,9 @@ services:
       NEXT_PUBLIC_NETWORK_CURRENCY_NAME: ${ZKSYS_SYMBOL}
       NEXT_PUBLIC_NETWORK_CURRENCY_SYMBOL: ${ZKSYS_SYMBOL}
       NEXT_PUBLIC_NETWORK_CURRENCY_DECIMALS: "18"
+      # An explicit empty value disables wallet connections and contract writes.
+      NEXT_PUBLIC_WALLET_CONNECT_PROJECT_ID: "${ZKSYS_WALLET_CONNECT_PROJECT_ID-03691a49de741a99212e711a54053fb0}"
+      NEXT_PUBLIC_PROMOTE_BLOCKSCOUT_IN_TITLE: "false"
       NEXT_PUBLIC_NETWORK_LOGO: file:///branding/zksys-logo.svg
       NEXT_PUBLIC_NETWORK_LOGO_DARK: file:///branding/zksys-logo.svg
       NEXT_PUBLIC_NETWORK_ICON: file:///branding/zksys-icon.svg
@@ -124,6 +128,8 @@ services:
       NEXT_PUBLIC_AD_TEXT_PROVIDER: none
       NEXT_PUBLIC_FOOTER_LINKS: >-
         [{"title":"Syscoin","links":[{"text":"Website","url":"https://syscoin.org"},
+        {"text":"X","url":"https://x.com/syscoin"},
+        {"text":"Discord","url":"https://discord.gg/syscoin"},
         {"text":"Contribute","url":"https://github.com/syscoin"}]},
         {"title":"${ZKSYS_NAME} settlement","links":[{"text":"NEVM (${NEVM_CHAIN})","url":"${NEVM_EXPLORER}"},
         {"text":"UTXO","url":"${UTXO_EXPLORER}"}]}]

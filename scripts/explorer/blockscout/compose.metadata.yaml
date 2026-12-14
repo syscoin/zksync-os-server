@@ -1,0 +1,7 @@
+services:
+  backend:
+    secrets: [token_import]
+
+secrets:
+  token_import:
+    file: ${ZKSYS_IMPORT_KEY_FILE:?provide a private token import key file}

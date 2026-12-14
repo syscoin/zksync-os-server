@@ -26,6 +26,8 @@ docker build --build-arg GIT_TAG=v2.13.1 --build-arg GIT_COMMIT_SHA="$(git -C fr
 
 Keep the linked Blockscout attribution and notices visible. The branding assets load from the container filesystem before DNS or TLS cutover. The Solidity compiler list uses Linux amd64 binaries.
 
+Compose sets the zkSYS and zkTanenbaum titles, logo, icons, Syscoin community links and direct parent explorers. The frontend defaults to the public WalletConnect project ID used by the v32 explorer. Set `ZKSYS_WALLET_CONNECT_PROJECT_ID` to override it or set it to an empty string to disable wallet interaction. Confirm origin allowlisting for the selected host and test with a supported wallet before opening contract writes. Enabling the frontend controls alone does not qualify native Frame signing.
+
 ## Start one profile
 
 Set the following variables in a private environment file outside the repository for each deployment.
@@ -56,4 +58,6 @@ If the checker or RPC is unavailable, the backend exits before migrations and Do
 
 Verify the public RPC against the same identifiers before exposing the proxy through TLS. Check a pending and confirmed Frame in the account API and the receipt in `/api/eth-rpc`. A Frame with multiple external targets must have no invented contract creation address. Confirm the parent links, token metadata and contract addresses against the new deployment before advertising them.
 
-Run the offline regression tests from this directory with `python3 -B -m unittest test_check`.
+Follow [Token metadata](TOKEN-METADATA.md) after indexing to check or import approved ERC-20 icons. No token addresses or administrator credentials are supplied by the normal stack.
+
+Run the offline regression tests from this directory with `python3 -B -m unittest discover`. Docker Compose is required for profile checks.

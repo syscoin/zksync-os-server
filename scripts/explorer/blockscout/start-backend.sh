@@ -27,4 +27,12 @@ if [ "$status" != 204 ]; then
 fi
 
 bin/blockscout eval 'Elixir.Explorer.ReleaseTasks.create_and_migrate()'
+# The importer compares the supplied key to the environment verbatim, even if empty.
+unset API_SENSITIVE_ENDPOINTS_KEY
+if [ -f /run/secrets/token_import ]; then
+    API_SENSITIVE_ENDPOINTS_KEY=$(cat /run/secrets/token_import)
+    case $API_SENSITIVE_ENDPOINTS_KEY in *[!0-9a-fA-F]*) exit 1 ;; esac
+    [ "${#API_SENSITIVE_ENDPOINTS_KEY}" -eq 64 ] || exit 1
+    export API_SENSITIVE_ENDPOINTS_KEY
+fi
 exec bin/blockscout start
