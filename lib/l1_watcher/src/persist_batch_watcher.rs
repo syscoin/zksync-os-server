@@ -8,7 +8,9 @@ use alloy::sol_types::SolEvent;
 use anyhow::Context;
 use std::collections::HashMap;
 use zksync_os_batch_types::DiscoveredCommittedBatch;
-use zksync_os_contract_interface::IExecutor::{BlockExecution, ReportCommittedBatchRangeZKsyncOS};
+use zksync_os_contract_interface::IExecutor::{
+    BlockExecution, BlocksRevert, ReportCommittedBatchRangeZKsyncOS,
+};
 use zksync_os_contract_interface::ZkChain;
 use zksync_os_provider::NodeProvider;
 use zksync_os_storage_api::{PersistedBatch, WriteBatch};
@@ -225,6 +227,41 @@ impl<BatchStorage: WriteBatch> L1PersistBatchWatcher<BatchStorage> {
     }
 }
 
+// SYSCOIN: Upstream fix. A restart reads the entire commit block, including any
+// reports superseded by a revert before the final commitment in that block.
+fn surviving_reports(logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
+    if !logs
+        .iter()
+        .any(|log| log.topic0() == Some(&BlocksRevert::SIGNATURE_HASH))
+    {
+        return Ok(logs);
+    }
+
+    let mut result = Vec::with_capacity(logs.len());
+    let mut height = None;
+    let mut kept = u64::MAX;
+    for log in logs.into_iter().rev() {
+        if log.block_number != height {
+            height = log.block_number;
+            kept = u64::MAX;
+        }
+        if log.topic0() == Some(&BlocksRevert::SIGNATURE_HASH) {
+            let revert = BlocksRevert::decode_log(&log.inner)?;
+            kept = kept.min(revert.totalBatchesCommitted.saturating_to::<u64>());
+            continue;
+        }
+        if kept < u64::MAX
+            && log.topic0() == Some(&ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH)
+            && ReportCommittedBatchRangeZKsyncOS::decode_log(&log.inner)?.batchNumber > kept
+        {
+            continue;
+        }
+        result.push(log);
+    }
+    result.reverse();
+    Ok(result)
+}
+
 #[async_trait::async_trait]
 impl<BatchStorage: WriteBatch> ProcessRawEvents for L1PersistBatchWatcher<BatchStorage> {
     fn name(&self) -> &'static str {
@@ -235,6 +272,11 @@ impl<BatchStorage: WriteBatch> ProcessRawEvents for L1PersistBatchWatcher<BatchS
         Topic::default()
             .extend(ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH)
             .extend(BlockExecution::SIGNATURE_HASH)
+            .extend(BlocksRevert::SIGNATURE_HASH)
+    }
+
+    fn filter_events(&self, logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
+        surviving_reports(logs)
     }
 
     async fn process_raw_event(
@@ -318,5 +360,79 @@ impl<BatchStorage: WriteBatch> ProcessRawEvents for L1PersistBatchWatcher<BatchS
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::{Address, U256};
+
+    #[test]
+    fn restart_compares_only_the_surviving_same_block_commit() {
+        let log = |data, height, index| Log {
+            inner: alloy::primitives::Log {
+                address: Address::ZERO,
+                data,
+            },
+            block_number: Some(height),
+            log_index: Some(index),
+            ..Log::default()
+        };
+        let report = |batch, last, height, index| {
+            log(
+                ReportCommittedBatchRangeZKsyncOS {
+                    batchNumber: batch,
+                    firstBlockNumber: 1,
+                    lastBlockNumber: last,
+                }
+                .encode_log_data(),
+                height,
+                index,
+            )
+        };
+        let rollback = log(
+            BlocksRevert {
+                totalBatchesCommitted: U256::from(6),
+                totalBatchesVerified: U256::ZERO,
+                totalBatchesExecuted: U256::ZERO,
+            }
+            .encode_log_data(),
+            42,
+            2,
+        );
+        let execution = log(
+            BlockExecution {
+                batchNumber: U256::from(6),
+                batchHash: Default::default(),
+                commitment: Default::default(),
+            }
+            .encode_log_data(),
+            42,
+            4,
+        );
+        let across_blocks = surviving_reports(vec![
+            report(7, 69, 41, 0),
+            rollback.clone(),
+            execution.clone(),
+        ])
+        .unwrap();
+        assert_eq!(across_blocks, [report(7, 69, 41, 0), execution]);
+
+        let logs = vec![
+            report(6, 60, 42, 0),
+            report(7, 70, 42, 1),
+            rollback,
+            report(7, 75, 42, 3),
+        ];
+        let retained = surviving_reports(logs).unwrap();
+        let ranges = retained
+            .iter()
+            .map(|log| {
+                let report = ReportCommittedBatchRangeZKsyncOS::decode_log(&log.inner).unwrap();
+                (report.batchNumber, report.lastBlockNumber)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ranges, [(6, 60), (7, 75)]);
     }
 }
