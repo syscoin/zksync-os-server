@@ -15,7 +15,7 @@ hash=$(cast keccak "$(cat "$work/template.hex")")
 node "$scripts/eip8141-native-account-fixture.mjs" "$work/template.hex" "$hash" --proxy > "$work/frames.json"
 contracts/test/eels/run.sh "$work/frames.json" "$scripts/private-signer.wasm" "$work/native-node-fixture.json"
 
-for role in owner approver birth; do
+for role in owner approver birth replace; do
   node "$scripts/eip8141-guardian-fixture.mjs" "$work/template.hex" "$role" reference > "$work/$role.json"
   EELS_CHAIN_ID=5757 contracts/test/eels/run.sh "$work/$role.json" "$scripts/private-signer.wasm"
 done
@@ -41,6 +41,17 @@ each surviving key, including a frozen request and an attempted recovery
 without consent. Kind 3 records approval even if the application reverts
 and transfers nothing. The eight-transaction `birth` sequence enables protection
 during deployment, cancels a payment and transitions to recovery only.
+The same cancellation must fail if the queued digest changes at the same
+nonce. Replaying a first freeze at queue expiry must emit the last stored
+digest and leave the original branch unchanged.
+
+The six-transaction `replace` case rejects the signed replacement one second
+early, then accepts it at the first freeze's deadline. It checks the paired
+approval and policy events, epoch change and a new delayed payment.
+The VM starts with two copies of the same recovery runtime and distinct
+single-guardian identities in storage. The Foundry tests check the
+constructors. Qualify deployment addresses and wallet identity checks
+separately.
 
 The test harness registers a checksum-pinned SHRINCS WASM verifier at
 `0x0102` in the Bogota reference VM and assigns it a fixed 250,000 gas.

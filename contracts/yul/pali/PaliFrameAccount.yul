@@ -29,6 +29,7 @@ object "PaliFrameAccount" {
             case 0x031530c8 { answer(sload(7)) } // queuedHash()
             case 0xdb8ce8a4 { answer(sload(8)) } // readyAt()
             case 0x054f7d9c { answer(frozen()) }
+            case 0x401ede5b { answer(replacementAt()) } // guardianReplacementAt()
             case 0x2c849e31 { answer(sload(9)) } // recoveryConsent()
             case 0x2ec33363 { answer(needsKey()) } // requiresSpendingKey()
             case 0x7c81d622 { roll(1) } // rotateCommitment(bytes32)
@@ -67,10 +68,10 @@ object "PaliFrameAccount" {
                 activity(2, digest, sload(8))
                 stop()
             }
-            case 0xdab68bbf { // cancelProtected()
+            case 0x8066b4f7 { // cancelProtected(bytes32)
                 onlyManagementFrame()
-                if or(iszero(delay()), iszero(eq(calldatasize(), 4))) { revert(0, 0) }
-                clearQueue()
+                // VERIFY matched the queued digest before rotateBoth cleared it.
+                if or(iszero(delay()), iszero(eq(calldatasize(), 36))) { revert(0, 0) }
                 stop()
             }
             case 0x484cc1d5 { // approveRecovery(bytes32)
@@ -80,9 +81,31 @@ object "PaliFrameAccount" {
                 activity(7, calldataload(4), 0)
                 stop()
             }
-            case 0x7cc49a04 { // freeze(bytes32,uint96)
+            case 0xb912f49d { // replaceFrozenGuardian(address,uint256,uint96)
+                onlyManagementFrame()
+                if iszero(eq(calldatasize(), 100)) { revert(0, 0) }
+                let module := calldataload(4)
+                checkReplacement(module, calldataload(36), calldataload(68))
+                installModule(module)
+                sstore(1, and(sload(1), sub(shl(160, 1), 1)))
+                sstore(6, and(sload(6), not(shl(240, 1))))
+                activity(1, txParam(8), delay())
+                stop()
+            }
+            case 0x857f5111 { // freeze(bytes32,uint96,uint96)
                 onlyModule()
-                if iszero(eq(calldatasize(), 68)) { revert(0, 0) }
+                if iszero(eq(calldatasize(), 100)) { revert(0, 0) }
+                // Protect the first recovery window without calling back into a module.
+                // Repeated freezes and later votes cannot extend this deadline.
+                if iszero(frozen()) {
+                    if sload(5) {
+                        let period := calldataload(68)
+                        if and(gt(period, 1), iszero(shr(49, period))) {
+                            if lt(period, delay()) { period := delay() }
+                            sstore(1, or(sload(1), shl(160, add(timestamp(), period))))
+                        }
+                    }
+                }
                 switch calldataload(36)
                 case 0 { if iszero(frozen()) { activity(5, sload(7), 0) } }
                 default { activity(6, calldataload(4), calldataload(36)) }
@@ -196,6 +219,12 @@ object "PaliFrameAccount" {
                 for { let i := 0 } lt(i, index) { i := add(i, 1) } {
                     if or(iszero(eq(frameParam(2, i), 3)), iszero(eq(frameParam(0, i), 0x0102))) { revert(0, 0) }
                 }
+                if selfAction(app, 0xb912f49d, 100) {
+                    if or(iszero(eq(index, 2)), txParam(3)) { revert(0, 0) }
+                    checkReplacement(frameWord(4, app), frameWord(36, app), frameWord(68, app))
+                    verifyKeys(3, rollIndex, digest)
+                    leave
+                }
                 if frozen() {
                     if or(iszero(needsKey()), iszero(eq(index, 1))) { revert(0, 0) }
                     if iszero(selfAction(app, 0x484cc1d5, 36)) { revert(0, 0) }
@@ -215,9 +244,14 @@ object "PaliFrameAccount" {
                     verifyKeys(1, rollIndex, digest)
                     leave
                 }
-                if delay() {
+                let cancel := selfAction(app, 0x8066b4f7, 36)
+                if or(delay(), cancel) {
                     if iszero(pending()) { revert(0, 0) }
-                    if iszero(selfAction(app, 0xdab68bbf, 4)) {
+                    switch cancel
+                    case 1 {
+                        if iszero(eq(frameWord(4, app), sload(7))) { revert(0, 0) }
+                    }
+                    default {
                         // The canonical signing hash includes the chain, sender, nonce,
                         // both rotations, all calls and total fee cap. It excludes witnesses.
                         if or(lt(timestamp(), sload(8)), iszero(eq(sload(7), digest))) { revert(0, 0) }
@@ -282,6 +316,16 @@ object "PaliFrameAccount" {
                 key := sha(136, 48)
                 if iszero(verbatim_3i_1o(hex"b4", 0x0102, key, digest)) { revert(0, 0) }
             }
+            function replacementAt() -> result { result := shr(160, sload(1)) }
+            function checkReplacement(module, epoch, deadline) {
+                if or(iszero(frozen()), iszero(sload(5))) { revert(0, 0) }
+                if or(iszero(deadline), lt(timestamp(), deadline)) { revert(0, 0) }
+                if or(iszero(eq(deadline, replacementAt())), iszero(eq(epoch, sload(4)))) { revert(0, 0) }
+                if or(shr(160, module), or(iszero(module), eq(module, sload(3)))) { revert(0, 0) }
+                // The official module embeds account, threshold, delay and window
+                // in its runtime. The wallet also checks the new guardian's CREATE2 binding.
+                if iszero(eq(extcodehash(module), extcodehash(sload(3)))) { revert(0, 0) }
+            }
             function installModule(module) {
                 if and(iszero(iszero(module)), or(iszero(extcodesize(module)), eq(module, address()))) {
                     revert(0, 0)
@@ -335,11 +379,14 @@ object "PaliFrameAccount" {
                     sstore(5, second)
                     sstore(6, add(sload(6), 1))
                 }
-                sstore(1, or(shl(128, 1), or(shl(64, add(txParam(1), 1)), epoch)))
+                // Keep the deployment marker and frozen deadline through a consent
+                // rotation or a reverted management frame.
+                let upper := and(sload(1), not(sub(shl(128, 1), 1)))
+                sstore(1, or(upper, or(shl(64, add(txParam(1), 1)), epoch)))
                 if eq(roles, 3) {
                     // Authorization survives application failure. An approval log is
                     // evidence of two valid signatures, not of a successful payment.
-                    switch selfAction(add(txParam(10), 1), 0xdab68bbf, 4)
+                    switch selfAction(add(txParam(10), 1), 0x8066b4f7, 36)
                     case 1 { activity(4, sload(7), 0) }
                     default { activity(3, txParam(8), 0) }
                     clearQueue()

@@ -6,7 +6,7 @@ interface IFrameRecoveryAccount {
     function recoveryEpoch() external view returns (uint256);
     function approvalCommitment() external view returns (bytes32);
     function frozen() external view returns (bool);
-    function freeze(bytes32 proposal, uint96 readyAt) external;
+    function freeze(bytes32 proposal, uint96 readyAt, uint96 recoveryPeriod) external;
     function recover(
         bytes32 nextCommitment,
         uint64 newRotation,
@@ -24,7 +24,7 @@ contract PaliFrameRecovery {
     uint256 public immutable threshold;
     uint48 public immutable delay;
     uint48 public immutable window;
-    mapping(address => bool) public isGuardian;
+    mapping(address => bool) private members;
 
     struct Proposal {
         // Each distinct nonzero guardian address has at most one vote.
@@ -35,6 +35,9 @@ contract PaliFrameRecovery {
     }
 
     mapping(bytes32 => Proposal) private proposals;
+    // A restored wallet can rediscover its one-of-one guardian without an
+    // event archive. Keep the identity out of the shared runtime bytecode.
+    address public singleGuardian;
 
     event Voted(bytes32 indexed proposal, address indexed guardian, bytes32 indexed commitment, uint256 epoch);
     event Ready(bytes32 indexed proposal, uint256 readyAt);
@@ -56,18 +59,24 @@ contract PaliFrameRecovery {
         window = window_;
         for (uint256 i; i < guardians.length; ++i) {
             address guardian = guardians[i];
-            if (guardian == address(0) || guardian == account_ || isGuardian[guardian]) revert InvalidConfiguration();
-            isGuardian[guardian] = true;
+            if (guardian == address(0) || guardian == account_ || members[guardian]) revert InvalidConfiguration();
+            if (guardians.length == 1) singleGuardian = guardian;
+            else members[guardian] = true;
         }
     }
 
+    function isGuardian(address guardian) public view returns (bool) {
+        address sole = singleGuardian;
+        return sole == address(0) ? members[guardian] : guardian == sole;
+    }
+
     modifier onlyGuardian() {
-        if (!isGuardian[msg.sender]) revert NotGuardian();
+        if (!isGuardian(msg.sender)) revert NotGuardian();
         _;
     }
 
     function freeze() external onlyGuardian {
-        account.freeze(bytes32(0), 0);
+        account.freeze(bytes32(0), 0, uint96(delay) + window);
     }
 
     function proposalId(
@@ -130,7 +139,7 @@ contract PaliFrameRecovery {
             if (readyAt > type(uint96).max) revert OutsideRecoveryWindow();
             p.readyAt = uint96(readyAt);
             p.epoch = epoch;
-            account.freeze(id, p.readyAt);
+            account.freeze(id, p.readyAt, uint96(delay) + window);
             emit Ready(id, p.readyAt);
         }
     }

@@ -27,9 +27,11 @@ and the mandatory rotation before the requested call. With zero delay it
 requires both signatures immediately. With a positive delay the owner can
 queue only an exact digest, with zero tip and a capped fee. The request
 cannot pay the recipient. Both keys authorize the matching call at or after
-the deadline and before the seven-day window closes. Both can cancel a
-pending request immediately. Weakening the policy is subject to the active
-policy too. Review existing token allowances before enabling protection.
+the deadline and before the seven-day window closes. Both can sign
+`cancelProtected(bytes32)` for the queued digest before the window closes.
+A different queue at the same nonce requires fresh approval.
+The active policy also applies to requests to weaken it.
+Review existing token allowances before enabling protection.
 They can permit transfers outside the account.
 
 The delay uses the inclusion block's L2 timestamp. The zkOS proof binds
@@ -45,6 +47,25 @@ account with that option cannot recover from losing its only key. A protected
 account can use either spending key. Without that option the guardian threshold
 can take control after the delay. A freeze persists through proposal expiry.
 A fresh proposal can be made with a new salt.
+
+With both spending keys enrolled, the first freeze sets
+`guardianReplacementAt()` to the block timestamp plus the longer of the
+spending delay and the module's recovery delay plus execution window.
+Repeated freezes and later votes leave that time unchanged. A later proposal
+can therefore still be pending when replacement becomes available.
+Until a replacement succeeds, the current module can complete recovery
+under its existing rules. Recovery clears the deadline.
+
+At or after the deadline, both spending keys can sign a zero-tip
+`replaceFrozenGuardian(address,uint256,uint96)` for a different deployed
+module, the current policy epoch and the exact deadline. It must be the
+only application call and the two keys rotate. The account requires
+identical module runtime code, which binds the account, threshold, recovery
+delay and window. The wallet must also verify the deployment and guardian
+identity held in storage. The single-guardian module exposes
+`singleGuardian()` for that check. Replacement preserves spending
+protection, clears the freeze and consent, and increments the policy epoch.
+An account without an approver has no dual-key replacement path.
 
 The recovery epoch is the policy version. Installing a policy or completing
 recovery invalidates votes on previous versions, even if the module address
@@ -72,7 +93,7 @@ can emit both an approval and the new policy.
 | 2 | Queue protected action | Queued digest | Earliest execution time |
 | 3 | Approve with both keys | Signing digest | 0 |
 | 4 | Cancel | Queued digest | 0 |
-| 5 | Freeze | Pending digest, or zero | 0 |
+| 5 | First explicit freeze | Last stored queue digest, or zero | 0 |
 | 6 | Reach recovery threshold | Proposal | Earliest recovery time |
 | 7 | Consent to recovery | Proposal | 0 |
 | 8 | Recover | Proposal | 0 |
@@ -80,6 +101,11 @@ can emit both an approval and the new policy.
 Kind 3 records approval in the rotation frame. It can survive a reverted
 application with receipt status zero. Show the approval separately from the
 payment result. Confirm a transfer from the application outcome and transfer logs.
+
+Kind 5 can include an expired digest because expiry leaves it in storage
+until the freeze clears it. A repeated explicit freeze emits no second
+notice. Kind 6 also freezes spending. Successful guardian replacement emits
+kind 3 followed by kind 1.
 
 ## Prepaid fees on 5757
 

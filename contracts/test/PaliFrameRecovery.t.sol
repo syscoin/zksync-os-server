@@ -21,6 +21,8 @@ interface IFrameAccount is IFrameRecoveryAccount {
     function approvalRotation() external view returns (uint64);
     function requiresSpendingKey() external view returns (bool);
     function recoveryConsent() external view returns (bytes32);
+    function guardianReplacementAt() external view returns (uint96);
+    function replaceFrozenGuardian(address module, uint256 epoch, uint96 deadline) external;
 }
 
 contract PaliFrameRecoveryTest {
@@ -72,6 +74,33 @@ contract PaliFrameRecoveryTest {
         vote(ALICE);
         vote(BOB);
         (, readyAt) = recovery.status(recovery.proposalId(NEXT, INDEX, bytes32(0), 0, 1, SALT));
+    }
+
+    function testSoleGuardianIsDiscoverableWithoutChangingTheRuntime() public {
+        address[] memory guardians = new address[](1);
+        guardians[0] = ALICE;
+        PaliFrameRecovery first = new PaliFrameRecovery(address(account), guardians, 1, 1 days, 2 days);
+        guardians[0] = BOB;
+        PaliFrameRecovery second = new PaliFrameRecovery(address(account), guardians, 1, 1 days, 2 days);
+        require(address(first).codehash == address(second).codehash);
+        require(first.singleGuardian() == ALICE && second.singleGuardian() == BOB);
+        require(first.isGuardian(ALICE) && !first.isGuardian(BOB) && !first.isGuardian(address(0)));
+        require(!second.isGuardian(ALICE) && second.isGuardian(BOB));
+        // The reference VM seeds this constructor slot directly.
+        require(vm.load(address(first), bytes32(uint256(2))) == bytes32(uint256(uint160(ALICE))));
+        require(recovery.singleGuardian() == address(0));
+        guardians = new address[](2);
+        guardians[0] = ALICE;
+        guardians[1] = BOB;
+        PaliFrameRecovery either = new PaliFrameRecovery(address(account), guardians, 1, 1 days, 2 days);
+        require(either.singleGuardian() == address(0) && either.isGuardian(ALICE) && either.isGuardian(BOB));
+        vm.store(address(account), bytes32(uint256(3)), bytes32(uint256(uint160(address(first)))));
+        vm.expectRevert(PaliFrameRecovery.NotGuardian.selector);
+        vm.prank(BOB);
+        first.freeze();
+        vm.prank(ALICE);
+        first.freeze();
+        require(account.frozen());
     }
 
     function testDeploymentBindsRuntimeAndOwner() public {
@@ -151,7 +180,7 @@ contract PaliFrameRecoveryTest {
         vm.expectRevert(PaliFrameRecovery.NotGuardian.selector);
         recovery.freeze();
         vm.expectRevert();
-        account.freeze(bytes32(0), 0);
+        account.freeze(bytes32(0), 0, 3 days);
         vm.prank(ALICE);
         recovery.freeze();
         vm.prank(BOB);
@@ -161,6 +190,49 @@ contract PaliFrameRecoveryTest {
         require(!recovery.readyForConsent(proposal));
         passThreshold();
         require(recovery.readyForConsent(proposal));
+    }
+
+    function testFirstFreezeSetsOneBoundedWindowOnlyWithProtection() public {
+        vm.prank(ALICE);
+        recovery.freeze();
+        require(account.guardianReplacementAt() == 0);
+        passThreshold();
+        vm.warp(block.timestamp + 1 days);
+        recovery.execute(NEXT, INDEX, bytes32(0), 0, 1, SALT);
+        require(account.guardianReplacementAt() == 0);
+    }
+
+    function testReplacementClockSurvivesRepeatedFreezeAndLateVote() public {
+        protect();
+        uint96 deadline = uint96(block.timestamp + 3 days);
+        vm.prank(ALICE);
+        recovery.freeze();
+        require(account.guardianReplacementAt() == deadline);
+        vm.warp(block.timestamp + 1 days);
+        vm.prank(BOB);
+        recovery.freeze();
+        vm.prank(ALICE);
+        recovery.vote(NEXT, INDEX, NEXT_APPROVAL, 4, 1, SALT);
+        vm.prank(BOB);
+        recovery.vote(NEXT, INDEX, NEXT_APPROVAL, 4, 1, SALT);
+        require(account.guardianReplacementAt() == deadline);
+        vm.warp(deadline);
+        vm.prank(ALICE);
+        recovery.freeze();
+        require(account.frozen() && account.guardianReplacementAt() == deadline);
+        vm.expectRevert();
+        account.replaceFrozenGuardian(address(recovery), 1, deadline);
+    }
+
+    function testThresholdFreezeRespectsLongerSpendingDelay() public {
+        protect();
+        vm.store(address(account), bytes32(uint256(6)), bytes32((POLICY | 3) + (uint256(3 days) << 64)));
+        vm.prank(ALICE);
+        recovery.vote(NEXT, INDEX, NEXT_APPROVAL, 4, 1, SALT);
+        require(account.guardianReplacementAt() == 0);
+        vm.prank(BOB);
+        recovery.vote(NEXT, INDEX, NEXT_APPROVAL, 4, 1, SALT);
+        require(account.guardianReplacementAt() == block.timestamp + 5 days);
     }
 
     function testExecutionRequiresAccountStillFrozen() public {
@@ -212,6 +284,7 @@ contract PaliFrameRecoveryTest {
         require(vm.load(proxy, bytes32(uint256(6))) == bytes32(POLICY | 4));
         require(account.requiresSpendingKey() && !account.frozen() && account.recoveryConsent() == bytes32(0));
         require(account.recoveryModule() == address(recovery) && account.recoveryEpoch() == 2);
+        require(account.guardianReplacementAt() == 0);
         require(!recovery.readyForConsent(id));
         vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
         recovery.execute(NEXT, INDEX, NEXT_APPROVAL, 4, 1, SALT);
