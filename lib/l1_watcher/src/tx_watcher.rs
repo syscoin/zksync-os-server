@@ -292,7 +292,7 @@ impl L1TxWatcher {
                 .checked_window(provider, stop.0, expected, ready)
                 .await?
             {
-                let logs = response?;
+                let mut logs = response?;
                 let still_present = trigger_present(&logs, trigger)?;
                 if logs.iter().any(|log| {
                     log.block_number == trigger.block_number && log.block_hash != Some(expected)
@@ -301,7 +301,18 @@ impl L1TxWatcher {
                         "inconsistent priority block in repair"
                     )));
                 }
-                for log in &logs {
+                // Partial replies can omit either side of the trigger. Retain only
+                // positions on its checked block and require a fresh trigger above.
+                let first = logs.partition_point(|log| log.block_number < trigger.block_number);
+                SuffixRefresh::merge(
+                    &mut same_block,
+                    logs.drain(first..).filter(|log| {
+                        log.block_number == trigger.block_number
+                            && log.log_index != trigger.log_index
+                    }),
+                );
+                same_block = Self::order_events(same_block)?;
+                for log in logs.iter().chain(&same_block) {
                     let pos = position(log)?;
                     if pos >= stop {
                         break;
@@ -319,16 +330,8 @@ impl L1TxWatcher {
                     }
                     self.enqueue(provider, tx, log).await?;
                 }
-                // An earlier incomplete reply can be the only one reporting a
-                // later request on this same, still canonical block.
-                SuffixRefresh::merge(
-                    &mut same_block,
-                    logs.into_iter().filter(|log| {
-                        log.block_number == trigger.block_number
-                            && log.log_index > trigger.log_index
-                    }),
-                );
                 if still_present && self.next_l1_priority_id == target {
+                    same_block.retain(|log| log.log_index > trigger.log_index);
                     refresh.same_block = same_block;
                     return Ok(refresh);
                 }
@@ -537,7 +540,7 @@ mod tests {
             block
         };
         for logs in [
-            vec![priority(3), priority(4)],
+            vec![priority(4)],
             vec![priority(4), priority(2)],
             vec![priority(4), priority(1), priority(3), priority(2)],
         ] {
@@ -615,26 +618,29 @@ mod tests {
         scan.poll(11, None).await.unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [5]);
 
-        // Only the first repair has 8 and only the initial poll has 9. Block 13 lost a
-        // confirmation while 12 stayed canonical. Wait for a fresh confirmed poll.
+        // Only the first repair has 7 and 9 on either side of 8. Only the initial
+        // poll has 10. Block 13 lost a confirmation while 12 stayed canonical.
         let at = |id, height| Log {
             block_number: Some(height),
             block_hash: Some(B256::repeat_byte(height as u8)),
             ..priority(id)
         };
-        mock.push_success(&[at(7, 12), at(9, 12), at(10, 13)]);
-        mock.push_success(&count(11));
-        for repair in [[at(7, 12), at(8, 12)], [at(6, 12), at(7, 12)]] {
+        mock.push_success(&[at(8, 12), at(10, 12), at(11, 13)]);
+        mock.push_success(&count(12));
+        for repair in [
+            vec![at(7, 12), at(8, 12), at(9, 12)],
+            vec![at(6, 12), at(8, 12)],
+        ] {
             mock.push_success(&repair);
             mock.push_success(&alloy::primitives::U64::from(14));
             mock.push_success(&block(12, B256::repeat_byte(12)));
             mock.push_success(&block(11, B256::repeat_byte(12)));
         }
         scan.poll(13, None).await.unwrap();
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [6, 7, 8, 9]);
-        mock.push_success(&[at(10, 13)]);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [6, 7, 8, 9, 10]);
+        mock.push_success(&[at(11, 13)]);
         scan.poll(13, None).await.unwrap();
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [10]);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [11]);
         assert!(mock.read_q().is_empty());
     }
 }
