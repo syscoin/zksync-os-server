@@ -1,10 +1,13 @@
 import io
+from http.server import HTTPServer
 import json
 import os
 from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -30,13 +33,16 @@ class IdentityTests(unittest.TestCase):
             ("eth_getBlockByNumber", "0xc", False): {"number": "0xc", "hash": CHECKPOINT},
         }
 
-    def check(self):
-        def response(request, timeout):
-            body = json.loads(request.data)
-            result = self.replies[(body["method"], *body["params"])]
-            return io.BytesIO(json.dumps({"id": 1, "jsonrpc": "2.0", "result": result}).encode())
+    def response(self, request, timeout):
+        self.assertEqual(request.full_url, self.env["RPC"])
+        body = json.loads(request.data)
+        result = self.replies[(body["method"], *body["params"])]
+        if isinstance(result, Exception):
+            raise result
+        return io.BytesIO(json.dumps({"id": 1, "jsonrpc": "2.0", "result": result}).encode())
 
-        with patch.dict(os.environ, self.env, clear=True), patch("urllib.request.urlopen", response):
+    def check(self):
+        with patch.dict(os.environ, self.env, clear=True), patch("urllib.request.urlopen", self.response):
             runpy.run_path(str(HERE / "check.py"), run_name="__main__")
 
     def test_matching_history(self):
@@ -78,6 +84,58 @@ class IdentityTests(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, name):
                         self.check()
 
+    def test_direct_backend_rechecks_each_start_before_migration(self):
+        with (patch.dict(os.environ, self.env), patch("urllib.request.urlopen", self.response),
+              tempfile.TemporaryDirectory() as tmp):
+            handler = runpy.run_path(str(HERE / "check.py"))["HistoryCheck"]
+            server = self.enterContext(HTTPServer(("127.0.0.1", 0), handler))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
+            fake = Path(tmp) / "bin/blockscout"
+            fake.parent.mkdir()
+            fake.write_text('#!/bin/sh\necho "$*"\n')
+            fake.chmod(0o755)
+
+            def start(**changes):
+                env = dict(os.environ, ETHEREUM_JSONRPC_HTTP_URL=self.env["RPC"],
+                           ETHEREUM_JSONRPC_TRACE_URL=self.env["RPC"])
+                env.update(changes)
+                # Map only the Docker service address to the in-process verifier.
+                return subprocess.run([
+                    "sh", "-c",
+                    f'curl() {{ command curl --disable --connect-to check:8080:127.0.0.1:{server.server_port} "$@"; }}; . "$1"',
+                    "test", str(HERE / "start-backend.sh"),
+                ], cwd=tmp, env=env, capture_output=True, text=True, timeout=5)
+
+            def rejected(**changes):
+                result = start(**changes)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+
+            expected = "eval Elixir.Explorer.ReleaseTasks.create_and_migrate()\nstart\n"
+            first = start()
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(first.stdout, expected)
+            rejected(CHECKPOINT_HASH=OTHER)
+            rejected(ETHEREUM_JSONRPC_TRACE_URL="http://other.invalid")
+            rejected(ETHEREUM_JSONRPC_HTTP_URL="http://other.invalid",
+                     ETHEREUM_JSONRPC_TRACE_URL="http://other.invalid")
+            checkpoint = ("eth_getBlockByNumber", "0xc", False)
+            self.replies[checkpoint]["hash"] = OTHER
+            rejected()
+            self.replies[checkpoint] = ConnectionError("RPC offline")
+            rejected()
+            self.replies[checkpoint] = {"number": "0xc", "hash": CHECKPOINT}
+            self.assertEqual(start().stdout, expected)
+            self.env.update(CHECKPOINT_HEIGHT="", CHECKPOINT_HASH="")
+            os.environ.update(self.env)
+            self.replies[("eth_getBlockByNumber", "finalized", False)] = {"number": "0x0"}
+            self.assertEqual(start().stdout, expected)
+            self.replies[("eth_getBlockByNumber", "finalized", False)] = {"number": "0x1"}
+            rejected()
+
     @unittest.skipUnless(shutil.which("docker"), "needs Docker Compose")
     def test_compose_isolates_both_volumes(self):
         if subprocess.run(["docker", "compose", "version"], capture_output=True).returncode:
@@ -99,6 +157,19 @@ class IdentityTests(unittest.TestCase):
                 env=env, cwd=HERE,
             ))
             check = config["services"]["check"]["environment"]
+            backend = config["services"]["backend"]
+            revision = next(line.split("=", 1)[1] for line in (HERE / "build-backend.sh").read_text().splitlines()
+                            if line.startswith("revision="))
+            self.assertRegex(revision, r"^[0-9a-f]{40}$")
+            self.assertEqual(backend["image"], f"local/zksys-blockscout:12.1.0-v33-{revision[:12]}")
+            self.assertEqual(backend["pull_policy"], "never")
+            self.assertEqual(backend["entrypoint"], ["/bin/sh", "/start-backend.sh"])
+            self.assertEqual(backend["restart"], "unless-stopped")
+            self.assertNotIn("ports", config["services"]["check"])
+            for key, value in check.items():
+                self.assertEqual(backend["environment"][key], value)
+            for key in ("ETHEREUM_JSONRPC_HTTP_URL", "ETHEREUM_JSONRPC_TRACE_URL"):
+                self.assertEqual(backend["environment"][key], check["RPC"])
             self.assertEqual(check["GENESIS_ROOT"], root)
             self.assertEqual(check["CHECKPOINT_HASH"], checkpoint)
             self.assertEqual(check["CHECKPOINT_HEIGHT"], env["ZKSYS_CHECKPOINT_HEIGHT"])

@@ -1,7 +1,10 @@
 """Verify the approved zkSYS history before indexing."""
+import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 import re
+import sys
 from urllib.request import Request, urlopen
 
 
@@ -46,5 +49,44 @@ def main():
     verify_hash("CHECKPOINT_HASH", checkpoint.get("hash"))
 
 
+def history_digest():
+    # A surviving checker may belong to a different Compose configuration.
+    names = ("CHAIN_ID", "GENESIS_HASH", "GENESIS_ROOT", "CHECKPOINT_HEIGHT", "CHECKPOINT_HASH", "RPC")
+    return hashlib.sha256(b"".join(os.environ.get(name, "").encode() + b"\0" for name in names)).hexdigest()
+
+
+def verify_history():
+    try:
+        main()
+    except SystemExit as error:
+        print(error, file=sys.stderr)
+        return 409
+    except Exception as error:
+        # RPC exception text can contain credentials from the URL.
+        print(f"History check failed: {type(error).__name__}", file=sys.stderr)
+        return 503
+    return 204
+
+
+class HistoryCheck(BaseHTTPRequestHandler):
+    timeout = 5
+
+    def do_POST(self):
+        # Never accept an RPC URL or pins from the caller. Every start needs a fresh read.
+        if self.path != "/verify" or self.headers.get("X-History-SHA256") != history_digest():
+            status = 409
+        else:
+            status = verify_history()
+        self.send_response(status)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--serve"]:
+        if verify_history() != 204:
+            raise SystemExit(1)
+        with HTTPServer(("0.0.0.0", 8080), HistoryCheck) as server:
+            server.serve_forever()
+    else:
+        main()

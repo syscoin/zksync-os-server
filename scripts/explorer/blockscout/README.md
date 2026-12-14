@@ -13,8 +13,9 @@ Use a fresh database per v33 genesis. Both profiles use Ethereum JSON-RPC and th
 
 Build locally for the target architecture. Compose uses these local tags with pulling disabled.
 
-- `local/zksys-blockscout:12.1.0-v33-default` requires the internal Frame-aware backend based on [Blockscout v12.1.0](https://github.com/blockscout/blockscout/tree/066e39b5a3ddeb33a7db102c40e329c0a2990c8e), built with `CHAIN_TYPE=default` and API v1 reads enabled. An unmodified image does not implement the type 6 history projection.
-- Build [the unmodified frontend](https://github.com/blockscout/frontend/tree/f06ca43cbb8fd68618e19e8cde710e61ffb0efbc) from its checkout.
+Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/459a82ca944ccf28c4f7974e6dcce0cb4ff96b7c). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-459a82ca944c` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
+
+Build [the unmodified frontend](https://github.com/blockscout/frontend/tree/f06ca43cbb8fd68618e19e8cde710e61ffb0efbc) from its checkout.
 
 ```sh
 git clone --branch v2.13.1 --depth 1 https://github.com/blockscout/frontend.git
@@ -49,6 +50,10 @@ docker compose --env-file mainnet.env --env-file "$ZKSYS_ENV" config --quiet
 docker compose --env-file mainnet.env --env-file "$ZKSYS_ENV" up -d
 ```
 
-The initial check compares the private endpoint's chain ID, block zero hash, genesis commitment and finalized checkpoint before the indexer starts. Verify the public RPC against the same identifiers before exposing the proxy through TLS. Check a pending and confirmed Frame in the account API and the receipt in `/api/eth-rpc`. A Frame with multiple external targets must have no invented contract creation address. Confirm the parent links, token metadata and contract addresses against the new deployment before advertising them.
+The checker verifies the private endpoint's chain ID, block zero hash, genesis commitment and finalized checkpoint before becoming ready. Keep it running. The backend asks for a fresh verification on every container start, including automatic restarts after a Docker daemon reboot. The checker only contacts its configured RPC. Its port stays on the dedicated Docker network shared with the backend. The backend image needs `sh`, `curl` and `sha256sum`.
+
+If the checker or RPC is unavailable, the backend exits before migrations and Docker retries under `unless-stopped`. If the two containers have different pins or RPC URLs, recreate both with the same environment using the Compose command above. Check the approved history before changing any pin. After editing either startup script, recreate both containers with `up -d --force-recreate check backend`.
+
+Verify the public RPC against the same identifiers before exposing the proxy through TLS. Check a pending and confirmed Frame in the account API and the receipt in `/api/eth-rpc`. A Frame with multiple external targets must have no invented contract creation address. Confirm the parent links, token metadata and contract addresses against the new deployment before advertising them.
 
 Run the offline regression tests from this directory with `python3 -B -m unittest test_check`.
