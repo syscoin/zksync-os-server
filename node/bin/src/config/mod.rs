@@ -1296,10 +1296,11 @@ pub struct L1SenderConfig {
     #[config(default_t = 1 * TimeUnit::Seconds)]
     pub poll_interval: Duration,
 
-    /// Maximum time to wait for an L1 transaction to be included.
-    ///
-    /// Normally 15-30 seconds is sufficient for normal-priority transactions; 60-120s covers most
-    /// lower-gas-price cases. 600 seconds is a conservative default that handles heavy congestion.
+    // SYSCOIN: The pipelined sender cannot resubmit a nonce retired at first inclusion.
+    /// Warning interval while waiting for L1 inclusion or confirmation.
+    /// In pipelined mode, restart is required if all candidates for a previously
+    /// mined transaction disappear from the chain and pool for this long.
+    /// A pending transaction can still wait indefinitely. Zero disables both checks.
     #[config(default_t = 600 * TimeUnit::Seconds)]
     pub transaction_timeout: Duration,
 
