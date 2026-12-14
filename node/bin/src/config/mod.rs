@@ -1991,7 +1991,7 @@ pub struct BaseTokenPriceUpdaterConfig {
     pub base_token_decimals_override: Option<u8>,
     /// Signer to update base token price on L1.
     /// Must be consistent with the key set on the chain admin contract.
-    /// Not used for chains with ETH as base token; expected to be set for all other chains.
+    /// Leave unset when the base token is the settlement currency, including SYS on NEVM.
     /// Accepts either a hex private key string or a GCP KMS resource object.
     #[config(secret, alias = "token_multiplier_setter_pk", with = SignerConfigDeserializer)]
     pub token_multiplier_setter_sk: Option<SignerConfig>,
