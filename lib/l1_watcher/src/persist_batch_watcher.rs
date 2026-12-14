@@ -229,36 +229,12 @@ impl<BatchStorage: WriteBatch> L1PersistBatchWatcher<BatchStorage> {
 
 // SYSCOIN: Upstream fix. A restart reads the entire commit block, including any
 // reports superseded by a revert before the final commitment in that block.
-fn surviving_reports(mut logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
-    // SYSCOIN: Only certified scans have already checked the RPC ordering.
-    // A log index is unique within a block, not across the entire poll window.
-    let position = |log: &Log| log.block_number.zip(log.log_index);
-    let mut previous = None;
-    let mut ordered = true;
-    let mut has_revert = false;
-    for log in &logs {
-        let current = position(log);
-        if log.removed || current.is_none() {
-            return Err(L1WatcherError::Other(anyhow::anyhow!(
-                "expected a mined settlement log with a block number and log index"
-            )));
-        }
-        ordered &= previous < current;
-        previous = current;
-        has_revert |= log.topic0() == Some(&BlocksRevert::SIGNATURE_HASH);
-    }
-    if !ordered {
-        logs.sort_unstable_by_key(position);
-        if logs
-            .windows(2)
-            .any(|pair| position(&pair[0]) == position(&pair[1]))
-        {
-            return Err(L1WatcherError::Other(anyhow::anyhow!(
-                "duplicate settlement log position"
-            )));
-        }
-    }
-    if !has_revert {
+fn surviving_reports(logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
+    let logs = crate::traits::ordered_mined_logs(logs)?;
+    if !logs
+        .iter()
+        .any(|log| log.topic0() == Some(&BlocksRevert::SIGNATURE_HASH))
+    {
         return Ok(logs);
     }
 

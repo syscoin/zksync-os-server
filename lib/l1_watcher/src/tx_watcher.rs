@@ -79,6 +79,17 @@ async fn find_l1_block_by_priority_id(
     .await
 }
 
+// SYSCOIN: A restart scan includes the block containing the previous priority ID.
+// Replaying that prefix is expected, but jumping over a new ID breaks FIFO execution.
+fn is_next_priority(next: u64, id: u64) -> Result<bool, L1WatcherError> {
+    if id > next {
+        return Err(L1WatcherError::Other(anyhow::anyhow!(
+            "missing priority transaction {next}, received {id}"
+        )));
+    }
+    Ok(id == next)
+}
+
 #[async_trait::async_trait]
 impl ProcessL1Event for L1TxWatcher {
     const NAME: &'static str = "priority_tx";
@@ -86,13 +97,17 @@ impl ProcessL1Event for L1TxWatcher {
     type SolEvent = NewPriorityRequest;
     type WatchedEvent = L1PriorityEnvelope;
 
+    fn order_events(logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
+        crate::traits::ordered_mined_logs(logs)
+    }
+
     async fn process_event(
         &mut self,
         _provider: &NodeProvider,
         tx: L1PriorityEnvelope,
         _log: Log,
     ) -> Result<(), L1WatcherError> {
-        if tx.priority_id() < self.next_l1_priority_id {
+        if !is_next_priority(self.next_l1_priority_id, tx.priority_id())? {
             tracing::debug!(
                 priority_id = tx.priority_id(),
                 hash = ?tx.hash(),
@@ -131,5 +146,31 @@ impl ProcessL1Event for L1TxWatcher {
             self.sink.push(Arc::new(tx)).await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn priority_scan_uses_mined_order_across_and_within_blocks() {
+        let log = |block, index| Log {
+            block_number: Some(block),
+            log_index: Some(index),
+            ..Log::default()
+        };
+        let ordered = vec![log(10, 2), log(10, 5), log(11, 2)];
+        let shuffled = ordered.iter().rev().cloned().collect();
+        assert_eq!(L1TxWatcher::order_events(shuffled).unwrap(), ordered);
+        assert!(L1TxWatcher::order_events(vec![log(10, 2), log(10, 2)]).is_err());
+        assert!(L1TxWatcher::order_events(vec![Log::default()]).is_err());
+    }
+
+    #[test]
+    fn priority_scan_accepts_restart_overlap_but_never_skips_a_gap() {
+        assert!(!is_next_priority(2, 1).unwrap());
+        assert!(is_next_priority(2, 2).unwrap());
+        assert!(is_next_priority(2, 3).is_err());
     }
 }

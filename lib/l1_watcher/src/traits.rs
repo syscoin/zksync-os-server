@@ -47,6 +47,36 @@ pub trait ProcessRawEvents: Send + Sync + 'static {
     ) -> Result<(), L1WatcherError>;
 }
 
+// SYSCOIN: A shuffled RPC result must not advance a watcher past an earlier event.
+pub(crate) fn ordered_mined_logs(mut logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
+    // A log index is unique within a block, not across the entire poll window.
+    let position = |log: &Log| log.block_number.zip(log.log_index);
+    let mut previous = None;
+    let mut ordered = true;
+    for log in &logs {
+        let current = position(log);
+        if log.removed || current.is_none() {
+            return Err(L1WatcherError::Other(anyhow::anyhow!(
+                "expected a mined settlement log with a block number and log index"
+            )));
+        }
+        ordered &= previous < current;
+        previous = current;
+    }
+    if !ordered {
+        logs.sort_unstable_by_key(position);
+        if logs
+            .windows(2)
+            .any(|pair| position(&pair[0]) == position(&pair[1]))
+        {
+            return Err(L1WatcherError::Other(anyhow::anyhow!(
+                "duplicate settlement log position"
+            )));
+        }
+    }
+    Ok(logs)
+}
+
 /// Blanket implementation of `ProcessRawEvents` for any type implementing `ProcessL1Event`.
 #[async_trait::async_trait]
 impl<T> ProcessRawEvents for T
@@ -60,6 +90,10 @@ where
     fn event_signatures(&self) -> Topic {
         // A single event per processor.
         T::SolEvent::SIGNATURE_HASH.into()
+    }
+
+    fn filter_events(&self, logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
+        T::order_events(logs)
     }
 
     fn topic1_filter(&self) -> Option<B256> {
@@ -90,6 +124,10 @@ pub trait ProcessL1Event {
     type SolEvent: SolEvent + Send + Sync + 'static;
     /// What do we want to process; must be convertible from `SolEvent`.
     type WatchedEvent: ErasedTryFrom<Self::SolEvent> + Send + Sync + 'static;
+
+    fn order_events(logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
+        Ok(logs)
+    }
 
     /// Optional filter on topic1 (the first indexed event parameter). When `Some`, only logs
     /// where topic1 equals the given value are forwarded to [`Self::process_event`].
