@@ -771,7 +771,7 @@ where
     /// startup state: which transactions to track as already-submitted, which nonce to
     /// continue from, and whether a stale suffix must be replaced with bumped fees.
     ///
-    /// Pairing: for each pending nonce the on-chain transaction's calldata is compared
+    /// Pairing: for each pending nonce the on-chain transaction's call is compared
     /// against the next queued command (pinned to the same L1 block at which the inbound
     /// queue was constructed — see `l1_block_number`). A match is tracked as
     /// already-submitted; a mismatch or dropped transaction produces a [`ReplacementPlan`] so
@@ -898,7 +898,11 @@ where
                     let L1SenderCommand::SendToL1(cmd) = raw_cmd else {
                         return false;
                     };
-                    cmd.solidity_call(&operator_address) == *tx.input()
+                    crate::matches_l1_call(
+                        &tx,
+                        self.to_address,
+                        &cmd.solidity_call(&operator_address),
+                    )
                 })
                 .await;
 
@@ -908,7 +912,7 @@ where
                     tracing::warn!(
                         command_name,
                         nonce,
-                        "In-flight transaction calldata does not match the next queued command; \
+                        "In-flight transaction does not match the next queued command; \
                          replacing in-flight transactions from nonce {nonce} with queued \
                          commands at bumped fees",
                     );

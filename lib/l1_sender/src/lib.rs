@@ -243,6 +243,12 @@ fn build_l1_simulation_request(
     req
 }
 
+// These commands always send zero value. A replacement may change fees, but an
+// identical selector and payload at another contract cannot settle this batch.
+fn matches_l1_call(tx: &impl ConsensusTransaction, to: Address, calldata: &Bytes) -> bool {
+    tx.to() == Some(to) && tx.value().is_zero() && tx.input() == calldata
+}
+
 /// Process responsible for sending transactions to L1.
 /// Handles one type of l1 command (e.g. Commit or Prove).
 /// Keeps up to `command_limit` transactions in flight, forwarding each command to the output
@@ -780,7 +786,7 @@ where
         }
     }
 
-    /// Checks whether a transaction with this request's calldata already sits at its nonce —
+    /// Checks whether a transaction matching this call already sits at its nonce —
     /// on chain or in the pool — and returns a pending-transaction handle for it if so. Used
     /// to disambiguate nonce/already-known send rejections. Returns `None` (never an error)
     /// when the provider cannot answer; the caller falls back to its retry policy.
@@ -790,12 +796,13 @@ where
     ) -> Option<alloy::providers::PendingTransactionBuilder<alloy::network::Ethereum>> {
         let from = tx_request.from?;
         let nonce = tx_request.nonce?;
+        let calldata = tx_request.input.input()?;
         match self
             .provider
             .get_transaction_by_sender_nonce(from, nonce)
             .await
         {
-            Ok(Some(tx)) if Some(ConsensusTransaction::input(&tx)) == tx_request.input.input() => {
+            Ok(Some(tx)) if matches_l1_call(&tx, self.to_address, calldata) => {
                 Some(alloy::providers::PendingTransactionBuilder::new(
                     self.provider.root().clone(),
                     tx.tx_hash(),
@@ -1049,7 +1056,11 @@ where
                     let L1SenderCommand::SendToL1(cmd) = raw_cmd else {
                         return false;
                     };
-                    cmd.solidity_call(&operator_address) == *tx.input()
+                    crate::matches_l1_call(
+                        &tx,
+                        self.to_address,
+                        &cmd.solidity_call(&operator_address),
+                    )
                 })
                 .await;
 
@@ -1059,7 +1070,7 @@ where
                     tracing::warn!(
                         command_name,
                         nonce,
-                        "In-flight transaction calldata does not match the next queued command. \
+                        "In-flight transaction does not match the next queued command. \
                      Stopping recovery at nonce {nonce}.",
                     );
                     break;
@@ -1612,6 +1623,24 @@ mod tests {
     use zksync_os_operator_signer::HostSigningKey;
     use zksync_os_operator_signer::SignerConfig;
     use zksync_os_provider::NodeProvider;
+
+    #[test]
+    fn recovery_matches_the_call_even_when_fees_change() {
+        let to = Address::with_last_byte(1);
+        let data = Bytes::from_static(b"proof");
+        let mut tx = alloy::consensus::TxLegacy {
+            to: to.into(),
+            input: data.clone(),
+            ..Default::default()
+        };
+        assert!(matches_l1_call(&tx, to, &data));
+        tx.gas_price = 2;
+        assert!(matches_l1_call(&tx, to, &data));
+        assert!(!matches_l1_call(&tx, Address::with_last_byte(2), &data));
+        assert!(!matches_l1_call(&tx, to, &Bytes::new()));
+        tx.value = U256::from(1);
+        assert!(!matches_l1_call(&tx, to, &data));
+    }
 
     fn mocked_header() -> Header {
         let block: Block = Block::default();
