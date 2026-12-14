@@ -5,6 +5,7 @@ on:
     branches: [codex/v33-linux-recovery-checks]
   pull_request:
     paths:
+      - .github/scripts/install-native-deps.sh
       - 'Cargo.lock'
       - 'loadbase/Cargo.lock'
       - '.github/workflows/direct-nevm-recovery.yml'
@@ -16,6 +17,7 @@ on:
       - 'node/bin/src/local_finality/**'
       - 'node/bin/src/lib.rs'
       - 'lib/batch_verification/**'
+      - 'lib/l1_sender/**'
       - 'lib/l1_watcher/**'
       - 'lib/network/src/protocol/en.rs'
       - 'lib/rpc/src/rpc_storage.rs'
@@ -39,8 +41,7 @@ jobs:
           persist-credentials: false
       - name: Install native build dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y libclang-dev protobuf-compiler
+          bash .github/scripts/install-native-deps.sh
           rustc -Vv
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
@@ -65,6 +66,8 @@ jobs:
             cargo test --locked -p "$1" --lib "$2" -- "${@:3}" | tee "$RUNNER_TEMP/test-result"
             grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/test-result"
           }
+          check zksync_os_l1_sender tests::
+          check zksync_os_l1_watcher tests::
           check zksync_os_network simultaneous_peers_advance_one_shared_replay_cursor_once
           check zksync_os_batch_verification v33_ --ignored
           check zksync_os_server local_finality

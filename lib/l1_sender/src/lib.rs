@@ -355,16 +355,9 @@ where
         } else {
             let confirmed_nonce =
                 confirmed_nonce.expect("stop-and-wait recovery must capture the nonce baseline");
-            match self
-                .recover_in_flight_txs(&mut inbound, &state_reporter, confirmed_nonce)
-                .await
-            {
-                Ok(paired) => paired,
-                Err(err) => {
-                    tracing::warn!("Error during in-flight transaction recovery: {err}");
-                    vec![]
-                }
-            }
+            // A later lookup can fail after earlier commands have already been dequeued.
+            self.recover_in_flight_txs(&mut inbound, &state_reporter, confirmed_nonce)
+                .await?
         };
 
         // Wait for any recovered in-flight transactions to be mined before accepting
@@ -1007,23 +1000,6 @@ where
             "Detected in-flight L1 transactions on startup, attempting recovery",
         );
 
-        // Probe whether the provider supports `eth_getTransactionBySenderAndNonce` before
-        // iterating over all pending nonces.
-        if let Err(TransportError::ErrorResp(ref e)) = self
-            .provider
-            .get_transaction_by_sender_nonce(operator_address, latest_nonce)
-            .await
-        {
-            if e.code == METHOD_NOT_FOUND_CODE {
-                tracing::warn!(
-                    command_name,
-                    "eth_getTransactionBySenderAndNonce is not supported by current provider.",
-                );
-                return Ok(vec![]);
-            }
-            anyhow::bail!("Error while probing eth_getTransactionBySenderAndNonce support: {e}");
-        }
-
         // For each pending nonce, fetch the in-flight tx then peek at the next queued command.
         // If the command's calldata matches what is on-chain, consume and pair it. On the first
         // mismatch, stop — the unmatched command stays in `inbound` and will be re-sent by the
@@ -1035,6 +1011,16 @@ where
                 .get_transaction_by_sender_nonce(operator_address, nonce)
                 .await
             {
+                // Only the first lookup can safely fall back without losing a paired command.
+                Err(TransportError::ErrorResp(e))
+                    if nonce == latest_nonce && e.code == METHOD_NOT_FOUND_CODE =>
+                {
+                    tracing::warn!(
+                        command_name,
+                        "eth_getTransactionBySenderAndNonce is not supported by current provider.",
+                    );
+                    return Ok(vec![]);
+                }
                 Err(err) => {
                     anyhow::bail!("Failed to fetch in-flight transaction at nonce {nonce}: {err}");
                 }
@@ -1782,18 +1768,143 @@ mod tests {
     }
 
     fn pending_transaction() -> Transaction {
-        use alloy::consensus::{
-            SignableTransaction, TxEip1559, TxEnvelope, transaction::Recovered,
-        };
+        pending_eip1559(Default::default(), Address::ZERO)
+    }
+
+    fn pending_eip1559(tx: alloy::consensus::TxEip1559, from: Address) -> Transaction {
+        use alloy::consensus::{SignableTransaction, TxEnvelope, transaction::Recovered};
         use alloy::primitives::Signature;
 
         Transaction::from_transaction(
             Recovered::new_unchecked(
-                TxEnvelope::Eip1559(TxEip1559::default().into_signed(Signature::test_signature())),
-                Address::ZERO,
+                TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+                from,
             ),
             Default::default(),
         )
+    }
+
+    fn commit_command(number: u64) -> CommitCommand {
+        use zksync_os_batch_types::PendingBatchInfo;
+        use zksync_os_batch_types::batcher_model::{BatchEnvelope, BatchMetadata};
+        use zksync_os_contract_interface::l1_discovery::BatchVerificationSL;
+        use zksync_os_contract_interface::models::{CommitBatchInfo, DACommitmentScheme};
+        use zksync_os_types::{ProtocolSemanticVersion, PubdataMode};
+
+        let info = |batch_number| PendingBatchInfo {
+            commit_info: CommitBatchInfo {
+                batch_number,
+                new_state_commitment: B256::ZERO,
+                number_of_layer1_txs: 0,
+                number_of_layer2_txs: 0,
+                priority_operations_hash: B256::ZERO,
+                dependency_roots_rolling_hash: B256::ZERO,
+                l2_to_l1_logs_root_hash: B256::ZERO,
+                l2_da_commitment_scheme: DACommitmentScheme::SyscoinPoDA,
+                da_commitment: B256::ZERO,
+                first_block_timestamp: 0,
+                first_block_number: Some(batch_number),
+                last_block_timestamp: 0,
+                last_block_number: Some(batch_number),
+                chain_id: 5757,
+                operator_da_input: Vec::new(),
+                sl_chain_id: 57,
+            },
+            protocol_version: ProtocolSemanticVersion::new(0, 33, 2),
+            upgrade_tx_hash: None,
+        };
+        let batch = BatchMetadata {
+            previous_stored_batch_info: info(number - 1).into_stored(),
+            batch_info: info(number),
+            chain_address: Address::ZERO,
+            blob_sidecar: None,
+            first_block_number: number,
+            last_block_number: number,
+            last_block_hash: None,
+            pubdata_mode: PubdataMode::Calldata,
+            tx_count: 0,
+            computational_native_used: None,
+            logs: vec![],
+            messages: vec![],
+            multichain_root: B256::ZERO,
+            set_sl_chain_id_migration_number: None,
+        };
+        let input = BatchEnvelope::new(batch, FriProof::Fake).with_signatures(Default::default());
+        CommitCommand::try_new(&BatchVerificationSL::Disabled, input).unwrap()
+    }
+
+    #[tokio::test]
+    async fn serial_recovery_falls_back_if_the_first_lookup_is_unsupported() {
+        let a = Asserter::new();
+        let sender = mocked_sender(mocked_node_provider(&a).await);
+        a.push_success(&U64::from(1));
+        a.push_failure(ErrorPayload {
+            code: METHOD_NOT_FOUND_CODE,
+            message: "unsupported".into(),
+            data: None,
+        });
+        let (input, rx) = mpsc::channel(1);
+        input
+            .try_send(L1SenderCommand::SendToL1(commit_command(1)))
+            .unwrap();
+        drop(input);
+        let mut inbound = PeekableReceiver::new(rx);
+        let (reporter, _) = ComponentStateReporter::new("serial_fallback_test");
+        let paired = sender
+            .recover_in_flight_txs(&mut inbound, &reporter, 0)
+            .await
+            .unwrap();
+        assert!(paired.is_empty());
+        assert!(inbound.recv().await.is_some());
+        assert!(a.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn serial_recovery_stops_after_a_matched_command_and_failed_lookup() {
+        let a = Asserter::new();
+        let mut sender = mocked_sender(mocked_node_provider(&a).await);
+        sender.config.pipelining_enabled = false;
+        let operator = sender.operator_address().await.unwrap();
+        let first = commit_command(1);
+        let tx = pending_eip1559(
+            alloy::consensus::TxEip1559 {
+                to: sender.to_address.into(),
+                input: first.solidity_call(&operator),
+                ..Default::default()
+            },
+            operator,
+        );
+        a.push_success(&U64::ZERO);
+        a.push_success(&U64::from(2));
+        a.push_success(&tx);
+        a.push_failure(ErrorPayload {
+            code: -32000,
+            message: "second lookup failed".into(),
+            data: None,
+        });
+
+        let (input, rx) = mpsc::channel(2);
+        for cmd in [first, commit_command(2)] {
+            input.try_send(L1SenderCommand::SendToL1(cmd)).unwrap();
+        }
+        drop(input);
+        let (output, mut forwarded) = mpsc::channel(2);
+        let (reporter, state) = ComponentStateReporter::new("serial_recovery_test");
+        let error = sender
+            .run_l1_sender(PeekableReceiver::new(rx), output, reporter)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("in-flight transaction at nonce 1")
+        );
+        assert_eq!(
+            state.borrow().picked.as_ref().unwrap().batch_number,
+            Some(1)
+        );
+        assert!(forwarded.recv().await.is_none());
+        assert!(a.read_q().is_empty());
     }
 
     #[tokio::test]

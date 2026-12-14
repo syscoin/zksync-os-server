@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - .github/scripts/install-native-deps.sh
       - .github/workflows/v33-frame-fee-rehearsal.yml
       - scripts/check-v33-frame-fee-overlay.py
       - scripts/test-v33-frame-fee-overlay.py
@@ -35,8 +36,7 @@ jobs:
           git diff --exit-code -- Cargo.toml Cargo.lock lib/multivm/Cargo.toml lib/rpc/Cargo.toml
       - name: Install the matched host toolchain and native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes libclang-dev libssl-dev pkg-config protobuf-compiler
+          bash .github/scripts/install-native-deps.sh libssl-dev pkg-config
           rustup component add rust-src
       - name: Compile and exercise the exact V33 fee candidate
         env:
