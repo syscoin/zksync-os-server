@@ -26,7 +26,9 @@ docker build --build-arg GIT_TAG=v2.13.1 --build-arg GIT_COMMIT_SHA="$(git -C fr
 
 Keep the linked Blockscout attribution and notices visible. The branding assets load from the container filesystem before DNS or TLS cutover. The Solidity compiler list uses Linux amd64 binaries.
 
-Compose sets the zkSYS and zkTanenbaum titles, logo, icons, Syscoin community links and direct parent explorers. The frontend defaults to the public WalletConnect project ID used by the v32 explorer. Set `ZKSYS_WALLET_CONNECT_PROJECT_ID` to override it or set it to an empty string to disable wallet interaction. Confirm origin allowlisting for the selected host and test with a supported wallet before opening contract writes. Enabling the frontend controls alone does not qualify native Frame signing.
+Compose sets the zkSYS and zkTanenbaum titles, logo, icons, Syscoin community links and direct parent explorers. When wallet interaction is enabled, Pali Wallet is the featured choice. Other wallets remain available; being listed does not establish Frame signing support.
+
+Leave `ZKSYS_WALLET_CONNECT_PROJECT_ID` unset for read-only deployment. Enable it separately for each public explorer only after checking the origin allowlist and confirming that Pali is offered on the target chain. Qualify the normal contract-write flow with Pali extension and mobile WalletConnect: approve the same sender, target and action shown by the explorer, submit a type-6 Frame, and verify the receipt on the matched chain. Check the WalletConnect listing's chain coverage as part of that gate; the existing Pali listing does not yet advertise 5757 or 57057. No ordinary ECDSA fallback is supported.
 
 ## Start one profile
 

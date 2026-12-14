@@ -114,8 +114,10 @@ services:
       NEXT_PUBLIC_NETWORK_CURRENCY_NAME: ${ZKSYS_SYMBOL}
       NEXT_PUBLIC_NETWORK_CURRENCY_SYMBOL: ${ZKSYS_SYMBOL}
       NEXT_PUBLIC_NETWORK_CURRENCY_DECIMALS: "18"
-      # An explicit empty value disables wallet connections and contract writes.
-      NEXT_PUBLIC_WALLET_CONNECT_PROJECT_ID: "${ZKSYS_WALLET_CONNECT_PROJECT_ID-03691a49de741a99212e711a54053fb0}"
+      # Keep writes off until this deployment has qualified Pali Frame signing.
+      NEXT_PUBLIC_WALLET_CONNECT_PROJECT_ID: "${ZKSYS_WALLET_CONNECT_PROJECT_ID:-}"
+      # Feature the verified Pali Wallet listing; do not exclude other wallets.
+      NEXT_PUBLIC_WALLET_CONNECT_FEATURED_WALLET_IDS: '["981ee0b205893921cdb52c94070acedd39283e911de238c478652dedf0e1d76d"]'
       NEXT_PUBLIC_PROMOTE_BLOCKSCOUT_IN_TITLE: "false"
       NEXT_PUBLIC_NETWORK_LOGO: file:///branding/zksys-logo.svg
       NEXT_PUBLIC_NETWORK_LOGO_DARK: file:///branding/zksys-logo.svg

@@ -7,6 +7,7 @@ import unittest
 
 
 HERE = Path(__file__).resolve().parent
+PALI_WALLET_ID = "981ee0b205893921cdb52c94070acedd39283e911de238c478652dedf0e1d76d"
 PROFILES = {
     "mainnet.env": ("5757", "zkSYS", "SYS", "syscoin.org", "57", "explorer-blockbook.syscoin.org"),
     "testnet.env": ("57057", "zkTanenbaum", "TSYS", "tanenbaum.io", "5700", "explorer-blockbook-dev.syscoin.org"),
@@ -60,13 +61,16 @@ class FrontendTests(unittest.TestCase):
                     "UTXO": f"https://{utxo}",
                 })
 
-    def test_walletconnect_default_override_and_opt_out(self):
+    def test_pali_is_featured_and_walletconnect_is_opt_in(self):
         for profile in PROFILES:
             for project_id in (None, "ab" * 16, ""):
                 with self.subTest(profile=profile, project_id=project_id):
                     env = frontend(profile, project_id)["environment"]
-                    expected = "03691a49de741a99212e711a54053fb0" if project_id is None else project_id
-                    self.assertEqual(env["NEXT_PUBLIC_WALLET_CONNECT_PROJECT_ID"], expected)
+                    self.assertEqual(env["NEXT_PUBLIC_WALLET_CONNECT_PROJECT_ID"], project_id or "")
+                    self.assertEqual(
+                        json.loads(env["NEXT_PUBLIC_WALLET_CONNECT_FEATURED_WALLET_IDS"]), [PALI_WALLET_ID]
+                    )
+                    self.assertNotIn("NEXT_PUBLIC_WALLET_CONNECT_INCLUDE_WALLET_IDS", env)
 
 
 if __name__ == "__main__":
