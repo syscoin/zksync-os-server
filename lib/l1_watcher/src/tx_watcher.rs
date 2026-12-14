@@ -146,11 +146,13 @@ impl L1TxWatcher {
         let Some(hash) = canonical_hash(provider, height).await? else {
             return Ok(false);
         };
-        if hash == expected {
-            return Ok(true);
-        }
+        // A new trigger may already be on the replacement chain when we first see it.
         if let Some(delivered) = self.delivered_block_hash {
-            let Some(anchor) = canonical_hash(provider, self.next_position.0).await? else {
+            let anchor = if height == self.next_position.0 {
+                hash
+            } else if let Some(anchor) = canonical_hash(provider, self.next_position.0).await? {
+                anchor
+            } else {
                 return Ok(false);
             };
             if anchor != delivered {
@@ -159,7 +161,11 @@ impl L1TxWatcher {
                     self.next_position.0
                 )));
             }
-        } else {
+        }
+        if hash == expected {
+            return Ok(true);
+        }
+        if self.delivered_block_hash.is_none() {
             let start = find_l1_block_by_priority_id(&self.zk_chain, self.next_l1_priority_id)
                 .await
                 .map_err(L1WatcherError::Other)?;
@@ -169,12 +175,32 @@ impl L1TxWatcher {
         Err(L1WatcherError::PriorityReorg(self.next_position.0))
     }
 
+    async fn visible(&mut self, id: u64) -> Result<bool, L1WatcherError> {
+        if self
+            .cached_total_priority_ops_resp
+            .is_some_and(|total| total > id)
+        {
+            return Ok(true);
+        }
+        let total = self
+            .zk_chain
+            .get_total_priority_txs_at_block(BlockId::Number(BlockNumberOrTag::Latest))
+            .await?;
+        self.cached_total_priority_ops_resp = Some(total);
+        Ok(total > id)
+    }
+
     async fn read_gap(
-        &self,
+        &mut self,
         provider: &NodeProvider,
         stop: BlockNumber,
         target: u64,
     ) -> Result<Vec<Log>, L1WatcherError> {
+        // Cover the entire gap before checking its headers. Otherwise a count wait
+        // while enqueueing a missing ID can outlive the trigger on a later block.
+        if !self.visible(target).await? {
+            return Ok(Vec::new());
+        }
         let missing = self.next_l1_priority_id;
         let mut from = self.next_position.0;
         if missing == target {
@@ -280,18 +306,7 @@ impl L1TxWatcher {
                 "out-of-order priority transaction {id} at {pos:?}"
             )));
         }
-        while self
-            .cached_total_priority_ops_resp
-            .is_none_or(|total| total <= id)
-        {
-            let total = self
-                .zk_chain
-                .get_total_priority_txs_at_block(BlockId::Number(BlockNumberOrTag::Latest))
-                .await?;
-            if total > id {
-                self.cached_total_priority_ops_resp = Some(total);
-                break;
-            }
+        while !self.visible(id).await? {
             tracing::debug!(priority_id = id, hash = ?tx.hash(), "waiting for tx to be visible at the latest L1 block");
             // The count may never catch up to an orphaned event.
             loop {
@@ -459,12 +474,23 @@ mod tests {
             mock.push_success(&logs);
             mock.push_success(&block(10, B256::repeat_byte(10)));
         }
+        // Only the last repair has already forwarded a prefix (ID 2 at block 9).
+        mock.push_success(&block(9, B256::repeat_byte(9)));
         watcher
             .process_raw_event(&provider, priority(4))
             .await
             .unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [2, 3, 4]);
         assert_eq!(watcher.next_l1_priority_id, 5);
+        // A matching trigger does not authorize replay of an orphaned delivery.
+        mock.push_success(&block(11, B256::repeat_byte(11)));
+        mock.push_success(&block(10, B256::repeat_byte(99)));
+        let err = watcher
+            .check_priority_anchor(&provider, 11, B256::repeat_byte(11))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("reconcile before restart"));
+
         // An L1 reorg replaces the next trigger. Keep the delivered prefix but
         // abandon this poll, including the old suffix and its cached count.
         let mut trigger = priority(6);
@@ -477,15 +503,21 @@ mod tests {
         let mut stale = trigger.clone();
         stale.inner = priority(7).inner;
         stale.log_index = Some(7);
+        let count = |total: u64| {
+            alloy::primitives::Bytes::from(U256::from(total).to_be_bytes::<32>().to_vec())
+        };
         mock.push_success(&[trigger, stale]);
+        // The trigger is replaced while waiting for the count to include the missing ID.
+        mock.push_success(&count(5));
+        mock.push_success(&block(11, B256::repeat_byte(11)));
+        mock.push_success(&block(10, B256::repeat_byte(10)));
+        mock.push_success(&count(7));
         mock.push_success(&[replacement.clone()]);
         mock.push_success(&block(11, B256::repeat_byte(12)));
         mock.push_success(&block(10, B256::repeat_byte(10)));
         mock.push_success(&alloy::primitives::U64::from(13));
         mock.push_success(&[priority(4), replacement]);
-        mock.push_success(&alloy::primitives::Bytes::from(
-            U256::from(6).to_be_bytes::<32>().to_vec(),
-        ));
+        mock.push_success(&count(6));
         let mut scan = crate::L1Watcher::new_confirmed(
             L1WatcherConfig {
                 max_blocks_to_process: 5,
