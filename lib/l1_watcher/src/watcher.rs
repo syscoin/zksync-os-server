@@ -5,6 +5,7 @@ use alloy::providers::Provider;
 use alloy::rpc::types::{Filter, Log, ValueOrArray};
 use alloy::sol_types::SolEvent;
 use futures::future::BoxFuture;
+use std::time::Duration;
 use zksync_os_provider::NodeProvider;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +243,8 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         certified: Option<(u64, B256)>,
     ) -> Result<(), L1WatcherError> {
         let mut uncached = self.block_boundary == BlockBoundary::RequiredFinalized;
+        const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+        let mut delay = INITIAL_BACKOFF;
         'windows: while self.next_block <= cap {
             let from_block = self.next_block;
             // Inspect up to `self.max_blocks_to_process` blocks at a time
@@ -269,7 +272,6 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
             let events = self.processor.filter_events(events)?;
 
             METRICS.events_loaded[&self.processor.name()].inc_by(events.len() as u64);
-            METRICS.most_recently_scanned_l1_block[&self.processor.name()].set(to_block);
 
             let mut through = to_block;
             let mut events = events.into_iter();
@@ -309,6 +311,19 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
                 }
             }
 
+            if let Some((start, confirmed)) = self
+                .processor
+                .retry_window(from_block..=through, delay)
+                .await?
+            {
+                uncached = true;
+                self.next_block = start;
+                cap = cap.min(confirmed);
+                delay = (delay * 2).min(Duration::from_secs(30));
+                continue;
+            }
+            delay = INITIAL_BACKOFF;
+            METRICS.most_recently_scanned_l1_block[&self.processor.name()].set(through);
             self.next_block = through + 1;
         }
 

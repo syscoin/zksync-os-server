@@ -53,6 +53,16 @@ pub trait ProcessRawEvents: Send + Sync + 'static {
         None
     }
 
+    /// Return the rescan start and updated confirmation limit if the window is incomplete.
+    /// This also runs for an empty log response.
+    async fn retry_window(
+        &mut self,
+        _range: std::ops::RangeInclusive<u64>,
+        _delay: std::time::Duration,
+    ) -> Result<Option<(u64, u64)>, L1WatcherError> {
+        Ok(None)
+    }
+
     /// After a slow recovery, keep the checked block but refetch later blocks.
     fn take_suffix_refresh(&mut self) -> Option<SuffixRefresh> {
         None
@@ -124,6 +134,14 @@ where
         ProcessL1Event::topic1_filter(self)
     }
 
+    async fn retry_window(
+        &mut self,
+        range: std::ops::RangeInclusive<u64>,
+        delay: std::time::Duration,
+    ) -> Result<Option<(u64, u64)>, L1WatcherError> {
+        ProcessL1Event::retry_window(self, range, delay).await
+    }
+
     fn take_suffix_refresh(&mut self) -> Option<SuffixRefresh> {
         ProcessL1Event::take_suffix_refresh(self)
     }
@@ -161,6 +179,16 @@ pub trait ProcessL1Event {
     /// where topic1 equals the given value are forwarded to [`Self::process_event`].
     fn topic1_filter(&self) -> Option<B256> {
         None
+    }
+
+    /// Return the rescan start and updated confirmation limit if the window is incomplete.
+    /// This also runs for an empty log response.
+    async fn retry_window(
+        &mut self,
+        _range: std::ops::RangeInclusive<u64>,
+        _delay: std::time::Duration,
+    ) -> Result<Option<(u64, u64)>, L1WatcherError> {
+        Ok(None)
     }
 
     /// After a slow recovery, keep the checked block but refetch later blocks.

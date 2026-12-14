@@ -10,7 +10,7 @@ use alloy::transports::TransportError;
 use std::sync::Arc;
 use std::time::Duration;
 use zksync_os_contract_interface::IMailbox::NewPriorityRequest;
-use zksync_os_contract_interface::ZkChain;
+use zksync_os_contract_interface::{Error as ContractError, ZkChain};
 use zksync_os_provider::NodeProvider;
 use zksync_os_types::L1PriorityEnvelope;
 
@@ -180,6 +180,17 @@ impl L1TxWatcher {
         Err(L1WatcherError::PriorityReorg(self.next_position.0))
     }
 
+    async fn confirmed_height(
+        &self,
+        provider: &NodeProvider,
+    ) -> Result<Option<BlockNumber>, L1WatcherError> {
+        match provider.get_block_number().await {
+            Ok(tip) => Ok(Some(tip.saturating_sub(self.confirmations))),
+            Err(err) if retryable(&err) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     async fn checked_window(
         &mut self,
         provider: &NodeProvider,
@@ -190,11 +201,10 @@ impl L1TxWatcher {
         // A shorter head can leave both checked hashes unchanged. Sample the
         // confirmation boundary before the headers, never after them.
         let confirmed_through = if ready {
-            match provider.get_block_number().await {
-                Ok(tip) => tip.saturating_sub(self.confirmations),
-                Err(err) if retryable(&err) => return Ok(None),
-                Err(err) => return Err(err.into()),
-            }
+            let Some(height) = self.confirmed_height(provider).await? else {
+                return Ok(None);
+            };
+            height
         } else {
             BlockNumber::MAX
         };
@@ -229,6 +239,25 @@ impl L1TxWatcher {
         Ok(total > id)
     }
 
+    // After a long idle period, bound the rescan by the first increment of
+    // the cumulative count. Both callers have observed an outstanding request.
+    async fn first_missing_block(&self, stop: BlockNumber) -> Result<BlockNumber, L1WatcherError> {
+        let from = self.next_position.0;
+        if stop.saturating_sub(from) < self.max_blocks {
+            return Ok(from);
+        }
+        let missing = self.next_l1_priority_id;
+        util::find_first_true_block(from, stop, |block| async move {
+            Ok(self
+                .zk_chain
+                .get_total_priority_txs_at_block(block.into())
+                .await?
+                > missing)
+        })
+        .await
+        .map_err(L1WatcherError::Other)
+    }
+
     async fn read_gap(
         &mut self,
         provider: &NodeProvider,
@@ -240,19 +269,11 @@ impl L1TxWatcher {
         if !self.visible(target).await? {
             return Ok(Vec::new());
         }
-        let missing = self.next_l1_priority_id;
-        let mut from = self.next_position.0;
-        if missing == target {
-            from = stop;
-        } else if stop.saturating_sub(from) >= self.max_blocks {
-            // Bound historical lookups after long idle periods by the observed trigger.
-            let chain = &self.zk_chain;
-            from = util::find_first_true_block(from, stop, |block| async move {
-                Ok(chain.get_total_priority_txs_at_block(block.into()).await? > missing)
-            })
-            .await
-            .map_err(L1WatcherError::Other)?;
-        }
+        let from = if self.next_l1_priority_id == target {
+            stop
+        } else {
+            self.first_missing_block(stop).await?
+        };
         let to = stop.min(from.saturating_add(self.max_blocks - 1));
         let filter = Filter::new()
             .address(*self.zk_chain.address())
@@ -399,6 +420,58 @@ impl ProcessL1Event for L1TxWatcher {
 
     fn order_events(logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
         crate::traits::ordered_mined_logs(logs)
+    }
+
+    async fn retry_window(
+        &mut self,
+        range: std::ops::RangeInclusive<BlockNumber>,
+        mut delay: Duration,
+    ) -> Result<Option<(BlockNumber, BlockNumber)>, L1WatcherError> {
+        // A quiet queue has no next log to expose an omission. The latest count
+        // can also include unconfirmed requests outside this window.
+        let (from, through) = range.into_inner();
+        let from = from.max(self.next_position.0);
+        let count = self
+            .zk_chain
+            .get_total_priority_txs_at_block(through.into())
+            .await;
+        if matches!(count, Ok(n) if n == self.next_l1_priority_id) {
+            return Ok(None);
+        }
+        tracing::warn!(
+            through,
+            ?count,
+            expected = self.next_l1_priority_id,
+            ?delay,
+            "incomplete priority window"
+        );
+        self.cached_total_priority_ops_resp = None;
+        let provider = self.zk_chain.provider().clone();
+        loop {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(30));
+            let Some(confirmed) = self.confirmed_height(&provider).await? else {
+                continue;
+            };
+            if let Some(hash) = self.delivered_block_hash
+                && !self
+                    .check_priority_anchor(&provider, self.next_position.0, hash)
+                    .await?
+            {
+                continue;
+            }
+            // The original block can disappear during the count call.
+            let start = match count {
+                _ if confirmed < through => from,
+                Ok(n) if n > self.next_l1_priority_id => self.first_missing_block(through).await?,
+                Ok(_) => from,
+                Err(ContractError::CallAtBlock(err, ..)) if matches!(&*err, alloy::contract::Error::TransportError(e) if retryable(e)) => {
+                    from
+                }
+                Err(err) => return Err(err.into()),
+            };
+            return Ok(Some((start, confirmed)));
+        }
     }
 
     fn take_suffix_refresh(&mut self) -> Option<SuffixRefresh> {
@@ -615,6 +688,7 @@ mod tests {
             None,
             watcher,
         );
+        mock.push_success(&count(6));
         scan.poll(11, None).await.unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [5]);
 
@@ -636,11 +710,25 @@ mod tests {
             mock.push_success(&block(12, B256::repeat_byte(12)));
             mock.push_success(&block(11, B256::repeat_byte(12)));
         }
+        mock.push_success(&count(11));
         scan.poll(13, None).await.unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [6, 7, 8, 9, 10]);
         mock.push_success(&[at(11, 13)]);
+        mock.push_success(&count(12));
         scan.poll(13, None).await.unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [11]);
+        assert!(mock.read_q().is_empty());
+
+        // A later log never arrives to expose the omitted final request.
+        mock.push_success(&Vec::<Log>::new());
+        mock.push_success(&count(13));
+        mock.push_success(&alloy::primitives::U64::from(16));
+        mock.push_success(&block(13, B256::repeat_byte(13)));
+        mock.push_success(&[at(11, 13), at(12, 14)]);
+        mock.push_success(&count(13));
+        mock.push_success(&count(13));
+        scan.poll(14, None).await.unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [12]);
         assert!(mock.read_q().is_empty());
     }
 }
