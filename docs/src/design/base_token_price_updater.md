@@ -11,13 +11,25 @@ Source is configured in `ExternalPriceApiClientConfig`. For example, CoinGecko c
 
 ```yaml
 external_price_api_client:
-  source: "Coingecko"
+  source: "CoinGecko"
   coingecko_api_key: "<key>"
 ```
 
-For forced config it's essential to provide prices for all required tokens:
-- chain base token
-- ETH
+## zkSYS on NEVM 57
+
+The native asset on chain 57 is SYS. A native zkSYS chain uses one SYS quote for
+both execution and settlement. CoinGecko uses `syscoin` and CoinMarketCap uses
+`541`. Leave the base token overrides unset. Without a multiplier signer the
+updater only reads prices and does not require an admin setter contract.
+
+For forced and fallback prices, use the native address ending in `01` (or the
+zero address) and a positive USD price per whole SYS. Do not copy an ETH price
+or the fluctuating local development values into a SYS deployment. For fixed
+rehearsals set both forced fluctuation percentages to zero.
+
+## Ethereum examples
+
+Forced prices must cover the chain base token and the settlement currency.
 
 So for the chain that uses USDC as base token forced configuration can look like this:
 ```yaml
@@ -38,10 +50,10 @@ external_price_api_client:
 
 ## Token multiplier setter
 
-For chains with base token different from ETH it's recommended to configure a token multiplier setter signer,
-then the component will also periodically update "ETH:token" price ratio on L1. Component and node will
-still work without it but there will be a warning in logs and ratio on L1 won't change meaning that price
-for L1->L2 txs can eventually get outdated.
+If the base token differs from the settlement currency, configure a signer to
+update their price ratio on L1. The signer must match the admin contract's
+multiplier setter. Without a signer the node logs a warning and the L1 ratio
+can become stale.
 
 You can use a local private key, a GCP KMS key, or an Azure Key Vault key via the `token_multiplier_setter_sk` field:
 
@@ -72,7 +84,7 @@ and correspond to an up-to-date token price; and provide an API key to avoid get
 It sets predefined fallback prices for tokens in case external API fetching fails on startup.
 If it's missing and the price fetching fails on startup, then **block sequencing will be blocked**.
 
-Configuration is similar to `forced_prices`. And should contain prices for all required tokens.
+Provide fallback prices for all required tokens. This example applies to Ethereum.
 ```yaml
 base_token_price_updater:
   fallback_prices:
