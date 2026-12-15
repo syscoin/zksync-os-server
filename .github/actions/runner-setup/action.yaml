@@ -1,26 +1,27 @@
 name: 'Setup runner'
 
-description: 'Setup self-hosted runner for zksync workflows execution.'
+description: 'Set up a ZKsync workflow runner.'
 
 inputs:
+  # SYSCOIN: Keep the existing setup for shared and accelerator runners.
+  hosted_cpu:
+    description: 'Prepare an ephemeral GitHub-hosted Ubuntu CPU runner.'
+    required: false
+    default: 'false'
   foundry_version:
-    type: string
     description: 'Version of foundry to use.'
     required: false
     # Pinned to a specific stable version to avoid breaking changes.
     default: 'v1.5.1'
   enable_cache:
-    type: string
     description: 'Whether to enable cache.'
     required: false
     default: 'false'
   save_cache:
-    type: string
     description: 'Whether to save cache.'
     required: false
     default: 'false'
   cache_shared_key:
-    type: string
     description: 'Shared key for cache.'
     required: false
     default: 'dev'
@@ -40,8 +41,15 @@ runs:
       shell: 'bash -ex {0}'
       env:
         DEBIAN_FRONTEND: noninteractive
+        HOSTED_CPU: ${{ inputs.hosted_cpu == 'true' && runner.environment == 'github-hosted' }}
       if: ${{ runner.os == 'Linux' }}
       run: |
+        # SYSCOIN: Reclaim unused SDK space only on disposable VMs and avoid unrelated apt feeds.
+        if [[ "$HOSTED_CPU" == true ]]; then
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h "$GITHUB_WORKSPACE"
+          exec bash "$GITHUB_ACTION_PATH/../../scripts/install-native-deps.sh" wget jq libssl-dev pkg-config
+        fi
         if command -v sudo >/dev/null 2>&1; then
           SUDO=sudo
         fi
