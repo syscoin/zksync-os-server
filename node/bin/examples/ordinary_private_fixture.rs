@@ -625,7 +625,6 @@ async fn main() -> Result<()> {
             "expected the complete sealed priced history"
         );
     }
-    let mut state = state;
     for height in 1..=replay.latest_record() {
         let r = replay
             .get_replay_record_by_key(height, None)
