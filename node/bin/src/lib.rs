@@ -1676,6 +1676,7 @@ async fn run_main_node_pipeline(
             disabled: !config.prover_input_generator_config.enable_input_generation,
         })
         .pipe(Batcher {
+            runtime: runtime.clone(),
             direct_queue,
             last_proved_batch: node_state_on_startup.l1_state.last_proved_batch,
             startup_config: BatcherStartupConfig {

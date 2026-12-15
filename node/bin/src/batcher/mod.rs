@@ -2,6 +2,7 @@ use crate::batcher::batch_deadline_policy::{BatchDeadline, deadline_instant};
 use crate::batcher::seal_criteria::BatchInfoAccumulator;
 use crate::config::BatcherConfig;
 use crate::prover_block::ProverBlock;
+use crate::tree_manager::TreeManager;
 use alloy::consensus::BlobTransactionSidecar;
 use alloy::primitives::Address;
 use anyhow::Context as _;
@@ -53,6 +54,7 @@ pub struct BatcherStartupConfig {
 
 /// Batcher component - handles batching logic, receives blocks and prepares batch data
 pub struct Batcher<ReadState> {
+    pub(crate) runtime: reth_tasks::Runtime,
     pub startup_config: BatcherStartupConfig,
     pub chain_id: u64,
     pub sl_chain_id: u64,
@@ -455,7 +457,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
         let tree = self.merkle_tree.clone();
         let worker = deployment.gkr_worker.clone();
         let core_genesis = deployment.core_genesis_hash;
-        let (mut envelope, publication, job) = tokio::task::spawn_blocking(move || {
+        let seal = TreeManager::spawn_tree_task(&self.runtime, move || {
             let (batch, publication, statement, words) = direct_poda::seal(
                 &blocks,
                 &previous,
@@ -517,8 +519,9 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                 ProverInput::DirectGkr(None),
             )?;
             anyhow::Ok((envelope, publication, job))
-        })
-        .await??;
+        });
+        let (mut envelope, publication, job) =
+            seal.await.context("direct batch seal task stopped")??;
         if let Some(job) = job {
             if batch_number > self.last_proved_batch {
                 let queue = self.direct_queue.as_ref().context("missing direct queue")?;
@@ -557,7 +560,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
         let sl_chain_id = self.sl_chain_id;
         let read_state = self.read_state.clone();
         let merkle_tree = self.merkle_tree.clone();
-        tokio::task::spawn_blocking(move || {
+        TreeManager::spawn_tree_task(&self.runtime, move || {
             batch_builder::seal_batch(
                 &blocks,
                 prev_batch_info,
@@ -570,7 +573,8 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
                 &merkle_tree,
             )
         })
-        .await?
+        .await
+        .context("batch seal task stopped")?
     }
 
     async fn recreate_existing_batch(

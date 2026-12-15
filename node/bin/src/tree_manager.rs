@@ -68,7 +68,7 @@ impl PipelineComponent for TreeManager {
             let first_block_number = blocks[0].block_number();
             if first_block_number <= last_processed_block {
                 let mut tree_clone = self.tree.clone();
-                self.spawn_tree_task(move || {
+                Self::spawn_tree_task(&self.runtime, move || {
                     tree_clone.truncate_recent_versions(first_block_number)
                 })
                 .await
@@ -82,25 +82,24 @@ impl PipelineComponent for TreeManager {
             );
 
             let db_clone = self.tree.db().clone();
-            let tree_blocks = self
-                .spawn_tree_task(move || {
-                    let patched = Patched::new(db_clone);
-                    let mut patched_tree = MerkleTree::new(patched)?;
-                    let tree_blocks = blocks
-                        .into_iter()
-                        .map(|block| Self::update_tree(&mut patched_tree, block))
-                        .collect::<anyhow::Result<Vec<_>>>()?;
+            let tree_blocks = Self::spawn_tree_task(&self.runtime, move || {
+                let patched = Patched::new(db_clone);
+                let mut patched_tree = MerkleTree::new(patched)?;
+                let tree_blocks = blocks
+                    .into_iter()
+                    .map(|block| Self::update_tree(&mut patched_tree, block))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
 
-                    // Single RocksDB write for all blocks.
-                    let flush_time = TREE_METRICS.flush_time.start();
-                    patched_tree.flush()?;
-                    let flush_time = flush_time.observe();
-                    tracing::debug!(?flush_time, "flushed Merkle tree updates to disk");
+                // Single RocksDB write for all blocks.
+                let flush_time = TREE_METRICS.flush_time.start();
+                patched_tree.flush()?;
+                let flush_time = flush_time.observe();
+                tracing::debug!(?flush_time, "flushed Merkle tree updates to disk");
 
-                    anyhow::Ok(tree_blocks)
-                })
-                .await
-                .context("tree update task dropped its result sender")??;
+                anyhow::Ok(tree_blocks)
+            })
+            .await
+            .context("tree update task dropped its result sender")??;
 
             let range_time = range_time.observe();
             tracing::debug!(
@@ -145,27 +144,26 @@ impl PipelineComponent for TreeManager {
 }
 
 impl TreeManager {
-    /// Runs a tree RocksDB operation on the blocking pool, tracked as a graceful task.
-    /// Pipeline shutdown drops the segment's `run` future mid-await, but blocking tasks
-    /// cannot be cancelled; holding the shutdown guard until the task finishes guarantees
-    /// the tree RocksDB is not written to after [graceful_shutdown_with_timeout] returns.
-    fn spawn_tree_task<T, F>(&self, f: F) -> oneshot::Receiver<anyhow::Result<T>>
+    // SYSCOIN: Stopping a pipeline can drop the receiver while a seal still holds
+    // the tree lock. Wait for blocking reads as well as writes before reopening it.
+    pub(crate) fn spawn_tree_task<T, F>(
+        runtime: &Runtime,
+        f: F,
+    ) -> oneshot::Receiver<anyhow::Result<T>>
     where
         F: FnOnce() -> anyhow::Result<T> + Send + 'static,
         T: Send + 'static,
     {
         let (result_tx, result_rx) = oneshot::channel();
         let mut handle = tokio::task::spawn_blocking(f);
-        self.runtime.spawn_critical_with_graceful_shutdown_signal(
-            "tree update",
+        runtime.spawn_critical_with_graceful_shutdown_signal(
+            "tree operation",
             |shutdown| async move {
                 tokio::select! {
                     result = &mut handle => {
                         let _ = result_tx.send(result.map_err(anyhow::Error::from).and_then(|r| r));
                     }
                     _guard = shutdown => {
-                        // Wait for the blocking task while holding the shutdown guard. This blocks
-                        // shutdown until the tree update finishes and frees up the tree DB.
                         let _ = handle.await;
                     }
                 }
@@ -356,3 +354,38 @@ pub struct TreeMetrics {
 
 #[vise::register]
 pub(crate) static TREE_METRICS: vise::Global<TreeMetrics> = vise::Global::new();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_waits_for_tree_reader_after_pipeline_cancellation() {
+        let runtime = Runtime::test();
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDB::<MerkleTreeColumnFamily>::new(dir.path()).unwrap();
+        let reader = db.clone();
+        let (started, ready) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let pending = TreeManager::spawn_tree_task(&runtime, move || {
+            started.send(()).unwrap();
+            wait.blocking_recv()?;
+            drop(reader);
+            Ok(())
+        });
+        ready.await.unwrap();
+        drop(pending);
+        drop(db);
+
+        // SYSCOIN: No sleeps. The worker owns the last handle until explicitly released.
+        assert!(!runtime.graceful_shutdown_with_timeout(Duration::ZERO));
+        release.send(()).unwrap();
+        let stopped = tokio::task::spawn_blocking(move || {
+            runtime.graceful_shutdown_with_timeout(Duration::from_secs(10))
+        })
+        .await
+        .unwrap();
+        assert!(stopped);
+        RocksDB::<MerkleTreeColumnFamily>::new(dir.path()).unwrap();
+    }
+}
