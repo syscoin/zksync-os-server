@@ -21,6 +21,7 @@ on:
       - 'lib/l1_watcher/**'
       - 'lib/network/src/protocol/en.rs'
       - 'lib/rpc/src/rpc_storage.rs'
+      - 'lib/replay_archive/**'
       - 'lib/storage_api/**'
 
 permissions:
@@ -69,6 +70,7 @@ jobs:
           check zksync_os_l1_sender tests::
           check zksync_os_l1_watcher tests::
           check zksync_os_network simultaneous_peers_advance_one_shared_replay_cursor_once
+          check zksync_os_replay_archive tests::
           check zksync_os_batch_verification v33_ --ignored
           check zksync_os_server local_finality
           check zksync_os_server batcher::direct_poda::tests
