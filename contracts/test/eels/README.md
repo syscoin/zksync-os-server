@@ -15,7 +15,7 @@ hash=$(cast keccak "$(cat "$work/template.hex")")
 node "$scripts/eip8141-native-account-fixture.mjs" "$work/template.hex" "$hash" --proxy > "$work/frames.json"
 contracts/test/eels/run.sh "$work/frames.json" "$scripts/private-signer.wasm" "$work/native-node-fixture.json"
 
-for role in owner approver birth replace retire-solo retire-dual early-solo early timeout-solo timeout-dual; do
+for role in owner approver birth replace retire-solo retire-dual required-solo freeze-only timeout-solo timeout-dual; do
   node "$scripts/eip8141-guardian-fixture.mjs" "$work/template.hex" "$role" reference > "$work/$role.json"
   EELS_CHAIN_ID=5757 contracts/test/eels/run.sh "$work/$role.json" "$scripts/private-signer.wasm"
 done
@@ -35,37 +35,31 @@ two direct payments, a revert and a forwarded payment.
 | `--proxy-priced-value` | 31337 | `native-frame-priced-value-fixture` |
 | `--proxy-priced-value-5757` | 5757 | `native-frame-5757-fixture` |
 
-The Guardian cases check proxy events and account state directly in the VM.
-The 16-transaction `owner` and `approver` sequences exercise consent using
-each surviving key, including a frozen request and an attempted recovery
-without consent. Kind 3 records approval even if the application reverts
-and transfers nothing. The eight-transaction `birth` sequence enables protection
-during deployment, cancels a payment and transitions to recovery only.
-The same cancellation must fail if the queued digest changes at the same
-nonce. Replaying a first freeze at queue expiry must emit the last stored
-digest and leave the original branch unchanged.
+The ten Guardian scenarios check 86 signed transactions against the proxy and
+a preinstalled one-of-one recovery module. The fixture uses a 60-second
+recovery delay, a 3,600-second recovery window and a two-day spending delay
+when enabled. The threshold vote starts both delays in sequence. A vote alone
+leaves payments and the existing queue intact.
 
-The six-transaction `replace` case rejects the signed replacement one second
-early, then accepts it at the first freeze's deadline. It checks the paired
-approval and policy events, epoch change and a new delayed payment.
-The VM starts with two copies of the same recovery runtime and distinct
-single-guardian identities in storage. The Foundry tests check the
-constructors. Qualify deployment addresses and wallet identity checks
-separately.
+| Scenario | What the reference VM checks |
+| --- | --- |
+| `owner`, `approver` | Each surviving key separately completes required recovery. The proxy emits approval and recovery in the same receipt and installs the proposed keys. The guardian alone cannot finish. |
+| `required-solo` | The regular account pays during notice. Its owner completes recovery and the module detaches. |
+| `timeout-solo`, `timeout-dual` | Guardian-only completion fails one second early, succeeds at readiness and fails at expiry. Recovery clears an outstanding payment. |
+| `retire-solo`, `retire-dual` | All spending keys together can immediately decline a named request. Declining removes recovery and preserves any spending protection. |
+| `freeze-only` | A separate emergency freeze expires after seven days. Neither spending nor expiry rearms it. Both keys reinstall the policy, then decline a new freeze without a proposal. |
+| `replace` | Both keys can replace the guardian while frozen. The same signed replacement is rejected at the deadline. |
+| `birth` | Enable protection during deployment, cancel a payment, switch to recovery only and pay with the new owner. |
 
-The six timeout scenarios exercise retirement, early approval and recovery
-without a spending key on both single-key and protected accounts. The protected
-cases use a two-day spending delay. A failed call one second before fallback
-leaves the account frozen. Recovery succeeds at fallback and fails at expiry.
-A final payment checks which keys and delay remain in force.
+Additional branches replay the same signed approval at readiness, one second
+early and at exclusive expiry. They also check queue expiry, changed payment
+digests and the original digest in a late freeze event. The VM checks that a
+reverted application still consumes the signing key and transfers no funds.
 
-The test harness registers a checksum-pinned SHRINCS WASM verifier at
-`0x0102` in the Bogota reference VM and assigns it a fixed 250,000 gas.
-This price is local to the reference tests. On zkSYS 5757 the bootloader
-verifies SHRINCS in native Rust and meters the selected signature path.
-The ten Guardian sequences cover 77 reference transactions. Run
-`contracts/test-frame-account.sh` for the timing, threshold, epoch and
-chain-only request readback tests.
-Foundry seeds proxy state where native Frames are unavailable. Qualify signed
-timeout approval and rejection, native fees, public admission, indexing and
-proof settlement on the matched zkOS stack separately.
+The harness registers a checksum-pinned SHRINCS WASM verifier at `0x0102`
+in Bogota at a fixed reference price of 250,000 gas. The native zkSYS 5757
+bootloader meters each signature path separately. Generate native inputs by
+replacing `reference` with `native` in the Guardian generator command. Run
+`contracts/test-frame-account.sh` for constructor, threshold, epoch and
+chain-only request readback tests. Qualify public admission, deployment
+identity and proof settlement separately.

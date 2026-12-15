@@ -21,7 +21,7 @@ object "PaliFrameAccount" {
             case 0x0ee9bf14 { answer(sload(3)) } // recoveryModule()
             case 0xd4e4518a { answer(sload(4)) } // recoveryEpoch()
             // The approval key is a second native commitment on this same proxy.
-            // Slot 6 packs its rotation, delay, single-key fee ceiling and freeze/consent flags.
+            // Slot 6 packs its rotation, delay, single-key fee ceiling and consent requirement.
             case 0x306d77a9 { answer(sload(5)) } // approvalCommitment()
             case 0x9de0c164 { answer(approvalRotation()) }
             case 0xcde67a71 { answer(delay()) }
@@ -29,8 +29,7 @@ object "PaliFrameAccount" {
             case 0x031530c8 { answer(sload(7)) } // queuedHash()
             case 0xdb8ce8a4 { answer(sload(8)) } // readyAt()
             case 0x054f7d9c { answer(frozen()) }
-            case 0x401ede5b { answer(replacementAt()) } // guardianReplacementAt()
-            case 0x2c849e31 { answer(sload(9)) } // recoveryConsent()
+            case 0x7432a553 { answer(freezeUntil()) }
             case 0x2ec33363 { answer(needsKey()) } // requiresSpendingKey()
             case 0x7c81d622 { roll(1) } // rotateCommitment(bytes32)
             case 0x8566f537 { roll(2) } // rotateApproval(bytes32)
@@ -74,25 +73,26 @@ object "PaliFrameAccount" {
                 if or(iszero(delay()), iszero(eq(calldatasize(), 36))) { revert(0, 0) }
                 stop()
             }
-            case 0x484cc1d5 { // approveRecovery(bytes32)
-                onlyManagementFrame()
-                if or(iszero(frozen()), iszero(eq(calldatasize(), 36))) { revert(0, 0) }
-                sstore(9, calldataload(4))
-                activity(7, calldataload(4), 0)
-                stop()
-            }
             case 0xebaa94e4 { // decideRecovery(address,uint256,bytes32,uint96,bool)
                 onlyManagementFrame()
-                if iszero(eq(calldatasize(), 164)) { revert(0, 0) }
+                if or(iszero(eq(calldatasize(), 164)), txParam(3)) { revert(0, 0) }
+                if iszero(eq(add(txParam(10), 1), txParam(9))) { revert(0, 0) }
                 let proposal := calldataload(68)
                 let yes := calldataload(132)
                 checkDecision(calldataload(4), calldataload(36), proposal, calldataload(100), yes)
                 if yes {
-                    sstore(9, proposal)
+                    // Consent lives only through the module's synchronous callback.
+                    // A failed replacement must not leave an approval for another transaction.
+                    tstore(0, proposal)
                     activity(7, proposal, 0)
+                    mstore(0, shl(224, 0xe751f271)) // execute(bytes32)
+                    mstore(4, proposal)
+                    if iszero(call(gas(), sload(3), 0, 0, 36, 0, 0)) { revert(0, 0) }
+                    if tload(0) { revert(0, 0) }
                     stop()
                 }
-                thaw(0)
+                installModule(0)
+                sstore(6, and(sload(6), sub(shl(240, 1), 1)))
                 activity(9, proposal, calldataload(36))
                 stop()
             }
@@ -101,29 +101,24 @@ object "PaliFrameAccount" {
                 if iszero(eq(calldatasize(), 100)) { revert(0, 0) }
                 let module := calldataload(4)
                 checkReplacement(module, calldataload(36), calldataload(68))
-                thaw(module)
+                installModule(module)
                 activity(1, txParam(8), delay())
                 stop()
             }
-            case 0x857f5111 { // freeze(bytes32,uint96,uint96)
+            case 0xdb9645aa { // noticeRecovery(bytes32,uint96)
                 onlyModule()
-                if iszero(eq(calldatasize(), 100)) { revert(0, 0) }
-                // Protect the first recovery window without calling back into a module.
-                // Repeated freezes and later votes cannot extend this deadline.
-                if iszero(frozen()) {
-                    if sload(5) {
-                        let period := calldataload(68)
-                        if and(gt(period, 1), iszero(shr(49, period))) {
-                            if lt(period, delay()) { period := delay() }
-                            sstore(1, or(sload(1), shl(160, add(timestamp(), period))))
-                        }
-                    }
-                }
-                switch calldataload(36)
-                case 0 { if iszero(frozen()) { activity(5, sload(7), 0) } }
-                default { activity(6, calldataload(4), calldataload(36)) }
+                if iszero(eq(calldatasize(), 68)) { revert(0, 0) }
+                activity(6, calldataload(4), calldataload(36))
+                stop()
+            }
+            case 0x62a5af3b { // freeze()
+                onlyModule()
+                // The expired timestamp remains the one-shot marker until full policy approval.
+                if or(iszero(sload(5)), freezeUntil()) { revert(0, 0) }
+                let until := add(timestamp(), 604800)
+                sstore(1, or(sload(1), shl(160, until)))
+                activity(5, sload(7), until)
                 clearQueue()
-                sstore(6, or(sload(6), shl(240, 1)))
                 stop()
             }
             case 0xda6d9c3a { // setValidator(address,bytes32)
@@ -153,15 +148,18 @@ object "PaliFrameAccount" {
             }
             case 0xf94db39b { // recover(bytes32,uint64,bytes32,uint64,uint256,bytes32)
                 onlyModule()
-                if or(iszero(frozen()), iszero(eq(calldatasize(), 196))) { revert(0, 0) }
+                if iszero(eq(calldatasize(), 196)) { revert(0, 0) }
                 if iszero(eq(calldataload(132), sload(4))) { revert(0, 0) }
                 if needsKey() {
-                    if or(iszero(sload(9)), iszero(eq(calldataload(164), sload(9)))) { revert(0, 0) }
+                    if or(iszero(tload(0)), iszero(eq(calldataload(164), tload(0)))) { revert(0, 0) }
+                    tstore(0, 0)
                 }
                 let owner := calldataload(4)
                 let epoch := calldataload(36)
                 let approval := calldataload(68)
                 let second := calldataload(100)
+                let spent := freezeUntil()
+                if gt(spent, timestamp()) { spent := timestamp() }
                 if or(iszero(lt(epoch, 0xffffffffffffffff)), iszero(lt(second, 0xffffffffffffffff))) { revert(0, 0) }
                 requireFresh(owner)
                 switch sload(5)
@@ -175,12 +173,12 @@ object "PaliFrameAccount" {
                     requireFresh(approval)
                     if eq(approval, owner) { revert(0, 0) }
                     sstore(5, approval)
-                    sstore(6, or(and(sload(6), not(or(shl(240, 1), 0xffffffffffffffff))), second))
+                    sstore(6, or(and(sload(6), not(0xffffffffffffffff)), second))
                 }
                 sstore(0, owner)
-                sstore(1, or(shl(128, 1), epoch))
+                sstore(1, or(shl(160, spent), or(shl(128, 1), epoch)))
                 sstore(4, add(sload(4), 1))
-                sstore(9, 0)
+                clearQueue()
                 activity(8, calldataload(164), 0)
                 stop()
             }
@@ -213,7 +211,14 @@ object "PaliFrameAccount" {
                 verbatim_3i_0o(hex"aa", 0, 0, scope)
             }
             function verifyNative(index, scope, digest) {
-                if iszero(or(sload(5), frozen())) {
+                let app := add(index, 2)
+                let managed := sload(5)
+                if iszero(managed) {
+                    if sload(3) {
+                        if lt(app, txParam(9)) { managed := selfAction(app, 0xebaa94e4, 164) }
+                    }
+                }
+                if iszero(managed) {
                     let rollIndex := add(index, 1)
                     if eq(scope, 2) {
                         if iszero(and(eq(frameParam(2, rollIndex), 1), eq(frameParam(3, rollIndex), 1))) { revert(0, 0) }
@@ -226,7 +231,6 @@ object "PaliFrameAccount" {
                 // A single-key exception authorizes exactly one management call.
                 // No preceding application or additional payment can share its approval.
                 let rollIndex := add(index, 1)
-                let app := add(index, 2)
                 if or(iszero(eq(scope, 3)), iszero(eq(txParam(9), add(app, 1)))) { revert(0, 0) }
                 if or(iszero(eq(frameParam(2, app), 2)), frameParam(3, app)) { revert(0, 0) }
                 if iszero(or(eq(index, 1), eq(index, 2))) { revert(0, 0) }
@@ -239,27 +243,17 @@ object "PaliFrameAccount" {
                     verifyKeys(3, rollIndex, digest)
                     leave
                 }
-                if frozen() {
-                    if selfAction(app, 0xebaa94e4, 164) {
-                        let yes := frameWord(132, app)
-                        checkDecision(frameWord(4, app), frameWord(36, app), frameWord(68, app), frameWord(100, app), yes)
-                        if txParam(3) { revert(0, 0) }
-                        let roles := decisionRoles(yes, eq(shr(224, frameWord(0, rollIndex)), 0x8566f537))
-                        if iszero(eq(index, add(1, eq(roles, 3)))) { revert(0, 0) }
-                        if and(yes, iszero(iszero(sload(5)))) { requireSingleFee() }
-                        verifyKeys(roles, rollIndex, digest)
-                        leave
-                    }
-                    if or(iszero(needsKey()), iszero(eq(index, 1))) { revert(0, 0) }
-                    if iszero(selfAction(app, 0x484cc1d5, 36)) { revert(0, 0) }
-                    let proposal := frameWord(4, app)
-                    if or(iszero(proposal), iszero(readyForConsent(proposal))) { revert(0, 0) }
-                    if sload(9) { if readyForConsent(sload(9)) { revert(0, 0) } }
-                    if sload(5) { requireSingleFee() }
-                    let second := eq(shr(224, frameWord(0, rollIndex)), 0x8566f537)
-                    verifyKeys(add(1, second), rollIndex, digest)
+                if selfAction(app, 0xebaa94e4, 164) {
+                    let yes := frameWord(132, app)
+                    checkDecision(frameWord(4, app), frameWord(36, app), frameWord(68, app), frameWord(100, app), yes)
+                    if txParam(3) { revert(0, 0) }
+                    let roles := decisionRoles(yes, eq(shr(224, frameWord(0, rollIndex)), 0x8566f537))
+                    if iszero(eq(index, add(1, eq(roles, 3)))) { revert(0, 0) }
+                    if and(yes, iszero(iszero(sload(5)))) { requireSingleFee() }
+                    verifyKeys(roles, rollIndex, digest)
                     leave
                 }
+                if frozen() { revert(0, 0) }
                 if eq(index, 1) {
                     if or(iszero(delay()), pending()) { revert(0, 0) }
                     if iszero(selfAction(app, 0xd3f721ea, 36)) { revert(0, 0) }
@@ -291,7 +285,7 @@ object "PaliFrameAccount" {
                 }
             }
             function checkDecision(module, epoch, proposal, opensAt, yes) {
-                if or(needsKey(), iszero(frozen())) { revert(0, 0) }
+                if and(yes, or(iszero(needsKey()), iszero(proposal))) { revert(0, 0) }
                 if or(iszero(eq(module, sload(3))), iszero(eq(epoch, sload(4)))) { revert(0, 0) }
                 if or(shr(96, opensAt), gt(yes, 1)) { revert(0, 0) }
                 mstore(0, shl(224, 0x16c0c446)) // decisionAllowed(uint256,bytes32,uint96,bool)
@@ -301,13 +295,6 @@ object "PaliFrameAccount" {
                 mstore(100, yes)
                 if iszero(staticcall(gas(), module, 0, 132, 0, 32)) { revert(0, 0) }
                 if or(iszero(eq(returndatasize(), 32)), iszero(eq(mload(0), 1))) { revert(0, 0) }
-            }
-            function readyForConsent(proposal) -> ready {
-                mstore(0, shl(224, 0x8d34349c))
-                mstore(4, proposal)
-                if iszero(staticcall(gas(), sload(3), 0, 36, 0, 32)) { revert(0, 0) }
-                if iszero(eq(returndatasize(), 32)) { revert(0, 0) }
-                ready := eq(mload(0), 1)
             }
             function requireSingleFee() {
                 if or(txParam(3), gt(txParam(4), and(shr(112, sload(6)), sub(shl(128, 1), 1)))) { revert(0, 0) }
@@ -359,20 +346,14 @@ object "PaliFrameAccount" {
                 key := sha(136, 48)
                 if iszero(verbatim_3i_1o(hex"b4", shrincsVerifier(), key, digest)) { revert(0, 0) }
             }
-            function replacementAt() -> result { result := shr(160, sload(1)) }
+            function freezeUntil() -> result { result := shr(160, sload(1)) }
             function checkReplacement(module, epoch, deadline) {
                 if or(iszero(frozen()), iszero(sload(5))) { revert(0, 0) }
-                if or(iszero(deadline), lt(timestamp(), deadline)) { revert(0, 0) }
-                if or(iszero(eq(deadline, replacementAt())), iszero(eq(epoch, sload(4)))) { revert(0, 0) }
+                if or(iszero(eq(deadline, freezeUntil())), iszero(eq(epoch, sload(4)))) { revert(0, 0) }
                 if or(shr(160, module), or(iszero(module), eq(module, sload(3)))) { revert(0, 0) }
                 // The official module embeds account, threshold, delay and window
                 // in its runtime. The wallet also checks the new guardian's CREATE2 binding.
                 if iszero(eq(extcodehash(module), extcodehash(sload(3)))) { revert(0, 0) }
-            }
-            function thaw(module) {
-                installModule(module)
-                sstore(1, and(sload(1), sub(shl(160, 1), 1)))
-                sstore(6, and(sload(6), not(shl(240, 1))))
             }
             function installModule(module) {
                 if and(iszero(iszero(module)), or(iszero(extcodesize(module)), eq(module, address()))) {
@@ -381,15 +362,15 @@ object "PaliFrameAccount" {
                 // Reinstalling the same module also invalidates outstanding proposals.
                 sstore(3, module)
                 sstore(4, add(sload(4), 1))
+                sstore(1, and(sload(1), sub(shl(160, 1), 1)))
                 clearQueue()
-                sstore(9, 0)
             }
             function onlyModule() {
                 if or(iszero(sload(3)), iszero(eq(caller(), sload(3)))) { revert(0, 0) }
             }
             function approvalRotation() -> result { result := and(sload(6), 0xffffffffffffffff) }
             function delay() -> result { result := and(shr(64, sload(6)), 0xffffffffffff) }
-            function frozen() -> result { result := and(shr(240, sload(6)), 1) }
+            function frozen() -> result { result := lt(timestamp(), freezeUntil()) }
             function needsKey() -> result { result := and(shr(241, sload(6)), 1) }
             function pending() -> result {
                 result := and(iszero(iszero(sload(7))), lt(timestamp(), add(sload(8), 604800)))
@@ -427,8 +408,7 @@ object "PaliFrameAccount" {
                     sstore(5, second)
                     sstore(6, add(sload(6), 1))
                 }
-                // Keep the deployment marker and frozen deadline through a consent
-                // rotation or a reverted management frame.
+                // An ordinary rotation cannot rearm an expired freeze.
                 let upper := and(sload(1), not(sub(shl(128, 1), 1)))
                 sstore(1, or(upper, or(shl(64, add(txParam(1), 1)), epoch)))
                 if eq(roles, 3) {

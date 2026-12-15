@@ -1,381 +1,115 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
-import {Vm, IFrameAccount} from "./PaliFrameRecovery.t.sol";
+
+import {RecoveryFixture} from "./PaliFrameRecovery.t.sol";
 import {PaliFrameRecovery} from "../src/pali/PaliFrameRecovery.sol";
 
-interface ITimedProxy is IFrameAccount {
-    function protectionDelay() external view returns (uint48);
-    function queuedHash() external view returns (bytes32);
-    function maxSingleFee() external view returns (uint128);
-    function decideRecovery(address module, uint256 epoch, bytes32 proposal, uint96 opensAt, bool approve) external;
-}
-
-abstract contract TimeoutFixture {
-    Vm internal constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-    uint96 internal constant T = 100;
-    uint48 internal constant S = 20;
-    uint48 internal constant R = 10;
-    uint48 internal constant W = 5;
-    address internal constant G = address(0x711);
-    bytes32 internal constant NEXT = keccak256("new owner");
-    bytes32 internal constant SECOND = keccak256("new approver");
-    bytes32 internal constant SALT = keccak256("salt");
-    bytes32 internal second;
-    PaliFrameRecovery internal policy;
-    ITimedProxy internal account;
-
-    function deploy(bytes memory init) private returns (address result) {
-        assembly ("memory-safe") { result := create(0, add(init, 32), mload(init)) }
-        require(result.code.length > 0);
-    }
-
-    function put(uint256 slot, bytes32 value) internal {
-        vm.store(address(account), bytes32(slot), value);
-    }
-
-    function install(uint256 count, uint48 recovery, uint48 expiry) internal {
-        address[] memory guardians = new address[](count);
-        guardians[0] = G;
-        if (count == 2) guardians[1] = address(0x712);
-        policy = new PaliFrameRecovery(address(account), guardians, count, recovery, expiry);
-        put(3, bytes32(uint256(uint160(address(policy)))));
-    }
-
-    function start(bool dual, uint48 spend) internal {
-        vm.warp(T);
-        address impl = deploy(vm.envBytes("FRAME_IMPLEMENTATION_INIT"));
-        account = ITimedProxy(
-            deploy(bytes.concat(vm.envBytes("FRAME_PROXY_INIT"), abi.encode(impl, impl.codehash, keccak256("owner"))))
-        );
-        // Foundry lacks native Frames. Seed enrollment and a queued call on the proxy.
-        install(1, R, W);
-        put(4, bytes32(uint256(1)));
-        if (dual) {
-            put(5, keccak256("approval"));
-            put(6, bytes32((uint256(spend) << 64) | (uint256(1 ether) << 112)));
-            second = SECOND;
-        }
-        put(7, SALT);
-        put(8, bytes32(uint256(T + 3)));
-        vm.deal(address(account), 7 ether);
-    }
-
-    function freeze() internal {
-        vm.prank(G);
-        policy.freeze();
-    }
-
-    function vote() internal returns (bytes32) {
-        vm.prank(G);
-        policy.vote(NEXT, 7, second, second == 0 ? 0 : 5, 1, SALT);
-        return policy.proposalId(NEXT, 7, second, second == 0 ? 0 : 5, 1, SALT);
-    }
-
-    function execute() internal {
-        policy.execute(NEXT, 7, second, second == 0 ? 0 : 5, 1, SALT);
-    }
-
-    function checkDual() internal view {
-        require(account.recoveryEpoch() == 2 && !account.frozen() && account.recoveryConsent() == 0);
-        require(account.protectionDelay() == S && account.maxSingleFee() == 1 ether);
-        require(account.queuedHash() == 0 && address(account).balance == 7 ether);
-        require(account.guardianReplacementAt() == 0);
-        require(account.recoveryModule() == address(policy));
-        require(account.ownerCommitment() == NEXT && account.approvalCommitment() == SECOND);
-        require(account.ownerRotation() == 7 && account.approvalRotation() == 5);
-    }
-}
-
-contract PaliFrameRecoveryTestTimeout is TimeoutFixture {
-    function testSoleGuardianAndExactClockReadout() public {
-        start(true, S);
-        require(policy.singleGuardian() == G && policy.threshold() == 1);
-        vm.expectRevert(PaliFrameRecovery.NotGuardian.selector);
-        policy.freeze();
-        vm.expectRevert(PaliFrameRecovery.NotGuardian.selector);
-        policy.vote(NEXT, 7, SECOND, 5, 1, SALT);
-        bytes32 id = vote();
-        (uint256 e, bytes32 name, uint96 retire, uint96 approve, uint96 ready, uint96 expiry) = policy.recoveryState();
-        require(e == 1 && name == id && retire == T + S && approve == T + S && ready == T + S + R);
-        require(expiry == T + S + R + W && account.frozen() && account.queuedHash() == 0);
-        (, uint256 storedReady) = policy.status(id);
-        require(storedReady == ready && account.guardianReplacementAt() == 0);
-        vm.expectRevert();
-        account.decideRecovery(address(policy), e, name, approve, true);
-    }
-
-    function testSingleLostOwnerFallback() public {
-        start(false, 0);
-        bytes32 id = vote();
-        require(policy.decisionAllowed(1, id, T, true) && policy.decisionAllowed(1, id, T, false));
-        vm.warp(T + R - 1);
+contract PaliFrameRecoveryTestTimeout is RecoveryFixture {
+    function complete(bool dual) private {
+        start(dual, false, 1);
+        if (dual) queue();
+        vm.deal(address(this), 2 ether);
+        (bool funded,) = address(account).call{value: 2 ether}("");
+        require(funded);
+        bytes32 id = vote(ALICE, SALT);
+        uint96 ready = T + (dual ? S : 0) + R;
+        require(policy.decisionAllowed(1, id, ready, false));
+        vm.warp(ready - 1);
         vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
-        execute();
-        vm.warp(T + R);
-        require(!policy.decisionAllowed(1, id, T, true));
-        execute();
-        require(account.ownerCommitment() == NEXT && account.recoveryModule() == address(0));
-        require(account.recoveryEpoch() == 2 && !account.frozen() && address(account).balance == 7 ether);
-        require(!policy.decisionAllowed(1, id, T, false));
-    }
-
-    function testBothKeysLostAndNextEpoch() public {
-        start(true, S);
-        bytes32 id = vote();
-        vm.warp(T + S - 1);
-        require(!policy.readyForConsent(id));
-        require(!policy.decisionAllowed(1, id, T + S, true) && !policy.decisionAllowed(1, id, T + S, false));
-        freeze();
-        vm.warp(T + S);
-        require(policy.readyForConsent(id) && policy.decisionAllowed(1, id, T + S, true));
-        require(!policy.decisionAllowed(1, id, T, true) && !policy.decisionAllowed(2, id, T + S, true));
-        vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
-        vm.prank(G);
-        policy.vote(NEXT, 7, SECOND, 5, 1, 0);
-        vm.warp(T + S + R - 1);
-        vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
-        execute();
-        vm.warp(T + S + R);
-        require(!policy.readyForConsent(id));
-        require(!policy.decisionAllowed(1, id, T + S, true) && policy.decisionAllowed(1, id, T + S, false));
-        vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
-        policy.execute(NEXT, 7, SECOND, 5, 1, 0);
-        execute();
-        checkDual();
-        require(!policy.decisionAllowed(1, id, T + S, false));
-        vm.prank(G);
-        policy.vote(keccak256("next"), 9, keccak256("other"), 8, 2, SALT);
-        (uint256 epoch, bytes32 name, uint96 retire,, uint96 ready,) = policy.recoveryState();
-        require(epoch == 2 && name != id && retire == T + S + R + S && ready == retire + R);
-        vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
-        execute();
+        policy.execute(id);
         vm.warp(ready);
-        policy.execute(keccak256("next"), 9, keccak256("other"), 8, 2, SALT);
-        require(account.recoveryEpoch() == 3 && account.recoveryModule() == address(policy));
+        require(!policy.decisionAllowed(1, id, ready, true));
+        checkState(1, id, ready);
+        expectActivity(8, id, 0);
+        policy.execute(id);
+        require(account.ownerCommitment() == NEXT && account.ownerRotation() == 7);
+        require(account.approvalCommitment() == nextApproval && account.approvalRotation() == nextIndex);
+        require(account.recoveryEpoch() == 2 && account.validator() == address(0));
+        require(account.queuedHash() == 0 && account.readyAt() == 0 && address(account).balance == 2 ether);
+        require(account.recoveryModule() == (dual ? address(policy) : address(0)));
+        require(!account.frozen() && account.freezeUntil() == 0);
+        if (dual) require(account.protectionDelay() == S && account.maxSingleFee() == 1 ether);
+        checkState(dual ? 2 : 0, 0, 0);
+        require(!policy.decisionAllowed(1, id, ready, false));
+        vm.expectRevert(
+            dual ? PaliFrameRecovery.OutsideRecoveryWindow.selector : PaliFrameRecovery.InactivePolicy.selector
+        );
+        policy.execute(id);
     }
 
-    function testEmergencyThenMuchLaterProposal() public {
-        start(true, S);
-        freeze();
-        vm.warp(T + S);
-        freeze();
-        require(policy.decisionAllowed(1, 0, T + S, false) && !policy.decisionAllowed(1, 0, T + S, true));
-        vm.warp(T + 100);
-        bytes32 id = vote();
-        (,, uint96 retire, uint96 approve, uint96 ready,) = policy.recoveryState();
-        require(retire == T + S && approve == T + 100 + S && ready == approve + R);
-        require(!policy.decisionAllowed(1, 0, retire, false) && policy.decisionAllowed(1, id, retire, false));
-        require(!policy.decisionAllowed(1, id, approve, true));
-        vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
-        execute();
-        vm.warp(ready + W - 1);
-        execute();
-        checkDual();
+    function testOptionalRegularRecoversAtReadyAndRemovesModule() public {
+        complete(false);
     }
 
-    function testExpiredFrozenAndReplacementMustUseNewSalt() public {
-        start(true, S);
-        bytes32 id = vote();
-        vm.warp(T + S + R + W);
-        vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
-        execute();
-        require(account.frozen() && policy.decisionAllowed(1, id, T + S, false));
-        vm.expectRevert(PaliFrameRecovery.AlreadyVoted.selector);
-        vote();
-        vm.prank(G);
-        policy.vote(NEXT, 7, SECOND, 5, 1, 0);
-        (, bytes32 current, uint96 retire, uint96 approve,,) = policy.recoveryState();
-        require(current != id && retire == T + S && approve == T + S + R + W + S);
-        require(!policy.decisionAllowed(1, id, T + S, false) && policy.decisionAllowed(1, current, T + S, false));
-    }
-}
-
-contract PaliFrameRecoveryTestReadback is TimeoutFixture {
-    function current(uint256 epoch) private view returns (bytes32) {
-        (bytes32 o, uint64 i, bytes32 a, uint64 j, bytes32 salt) = policy.currentRequest();
-        if (o == 0) {
-            require(i == 0 && a == 0 && j == 0 && salt == 0);
-            return 0;
-        }
-        return policy.proposalId(o, i, a, j, epoch, salt);
+    function testOptionalProtectedRecoversAtReadyAndKeepsPolicy() public {
+        complete(true);
     }
 
-    function checkIdle(uint256 e) private view {
-        (uint256 epoch, bytes32 id, uint96 retire, uint96 approve, uint96 ready, uint96 expiry) = policy.recoveryState();
-        require(epoch == e && id == 0 && retire == 0 && approve == 0 && ready == 0 && expiry == 0);
-        require(current(e) == 0);
-    }
-
-    // Reconstruction uses only the account and its module, with no captured
-    // event, vote arguments, or earlier wallet state.
-    function restoreAndExecute(ITimedProxy a) private {
-        PaliFrameRecovery m = PaliFrameRecovery(a.recoveryModule());
-        require(address(m.account()) == address(a) && a.frozen());
-        (uint256 epoch, bytes32 id,,,,) = m.recoveryState();
-        require(epoch == a.recoveryEpoch());
-        (bytes32 owner, uint64 i, bytes32 approval, uint64 j, bytes32 salt) = m.currentRequest();
-        require(m.proposalId(owner, i, approval, j, epoch, salt) == id && id != 0);
-        m.execute(owner, i, approval, j, epoch, salt);
-    }
-
-    function testRestoreFromFreshChainReadsAndClearAfterNextEpoch() public {
-        start(true, S);
-        checkIdle(1);
-        freeze();
-        require(current(1) == 0);
-        vm.warp(T + 3);
-        bytes32 id = vote();
-        require(current(1) == id);
-        vm.warp(T + 3 + S + R);
-        restoreAndExecute(account);
-        checkDual();
-        checkIdle(2);
-        freeze();
-        require(current(2) == 0);
-        (uint256 epoch, bytes32 name, uint96 retire, uint96 approve, uint96 ready, uint96 expiry) =
-            policy.recoveryState();
-        require(epoch == 2 && name == 0 && retire == block.timestamp + S && approve == 0 && ready == 0 && expiry == 0);
-        require(!policy.decisionAllowed(1, id, T + S, false));
-    }
-
-    function testRetiredSingleModuleReturnsNoStaleRequest() public {
-        start(false, 0);
-        vote();
-        vm.warp(T + R);
-        restoreAndExecute(account);
-        require(account.recoveryModule() == address(0) && account.recoveryEpoch() == 2);
-        checkIdle(0);
-    }
-
-    function testRequiredLatestReadDoesNotRevokeEarlierExactConsent() public {
-        start(true, S);
-        put(6, bytes32((uint256(S) << 64) | (uint256(1 ether) << 112) | (uint256(1) << 241)));
-        bytes32 id = vote();
-        require(account.requiresSpendingKey() && policy.readyForConsent(id));
-        put(9, id);
-        vm.prank(G);
-        policy.vote(NEXT, 7, SECOND, 5, 1, 0);
-        (uint256 e, bytes32 latest, uint96 retire, uint96 approve, uint96 fallbackAt, uint96 expiry) =
-            policy.recoveryState();
-        require(e == 1 && latest != id && latest == current(e));
-        require(retire == 0 && approve == 0 && fallbackAt == 0 && expiry == T + R + W);
-        require(!policy.decisionAllowed(1, latest, 0, false) && !policy.decisionAllowed(1, latest, 0, true));
-        require(account.guardianReplacementAt() == T + S);
-        vm.warp(T + R - 1);
-        vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
-        execute();
-        vm.warp(T + R);
-        vm.expectRevert();
-        policy.execute(NEXT, 7, SECOND, 5, 1, 0);
-        execute();
-        checkDual();
-        require(account.requiresSpendingKey());
-    }
-
-    function testTimeoutThresholdStartsAtFinalVoteAndNeverOverwritesLiveRequest() public {
-        start(true, S);
-        install(2, R, W);
-        bytes32 id = vote();
-        require(!account.frozen());
-        checkIdle(1);
-        vm.warp(T + 7);
-        vm.prank(address(0x712));
-        policy.vote(NEXT, 7, SECOND, 5, 1, SALT);
-        require(account.frozen() && current(1) == id);
-        (,, uint96 retire, uint96 approve, uint96 ready, uint96 expiry) = policy.recoveryState();
-        require(retire == T + 7 + S && approve == retire && ready == approve + R && expiry == ready + W);
-        vm.prank(G);
-        policy.vote(NEXT, 7, SECOND, 5, 1, 0);
-        vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
-        vm.prank(address(0x712));
-        policy.vote(NEXT, 7, SECOND, 5, 1, 0);
-        require(current(1) == id);
-        vm.warp(expiry);
-        vm.prank(address(0x712));
-        policy.vote(NEXT, 7, SECOND, 5, 1, 0);
-        (, bytes32 next, uint96 same, uint96 later,,) = policy.recoveryState();
-        require(current(1) == next && next != id && same == retire && later == expiry + S);
-    }
-}
-
-contract PaliFrameRecoveryTestEdge is TimeoutFixture {
-    function setMode(uint256 epoch, bool required) private {
-        // Model reinstalling the same module after a completed retirement.
-        put(4, bytes32(epoch));
-        put(6, bytes32((uint256(S) << 64) | (uint256(1 ether) << 112) | (required ? uint256(1) << 241 : 0)));
-        put(9, 0);
-    }
-
-    function testTimeoutToRequiredCannotUsePreviousVote() public {
-        start(true, S);
-        bytes32 old = vote();
-        vm.warp(T + S);
-        require(policy.readyForConsent(old));
-        setMode(3, true);
-        freeze();
-        require(!policy.readyForConsent(old) && !policy.decisionAllowed(1, old, T + S, true));
-        vm.prank(G);
-        policy.vote(NEXT, 7, SECOND, 5, 3, SALT);
-        bytes32 nowId = policy.proposalId(NEXT, 7, SECOND, 5, 3, SALT);
-        require(policy.readyForConsent(nowId) && !policy.readyForConsent(old));
-        put(9, old);
+    function testEveryRecoveryInputBindsExecution() public {
+        start(true, false, 1);
+        vote(ALICE, SALT);
         vm.warp(T + S + R);
-        vm.expectRevert();
-        policy.execute(NEXT, 7, SECOND, 5, 3, SALT);
-        put(9, nowId);
-        policy.execute(NEXT, 7, SECOND, 5, 3, SALT);
-        require(account.recoveryEpoch() == 4 && account.requiresSpendingKey());
+        rejectId(policy.proposalId(INITIAL, 7, SECOND, 5, 1, SALT));
+        rejectId(policy.proposalId(NEXT, 8, SECOND, 5, 1, SALT));
+        rejectId(policy.proposalId(NEXT, 7, APPROVAL, 5, 1, SALT));
+        rejectId(policy.proposalId(NEXT, 7, SECOND, 6, 1, SALT));
+        rejectId(policy.proposalId(NEXT, 7, SECOND, 5, 2, SALT));
+        rejectId(policy.proposalId(NEXT, 7, SECOND, 5, 1, 0));
     }
 
-    function testRequiredToTimeoutCannotReopenStaleConsent() public {
-        start(true, S);
-        setMode(1, true);
-        bytes32 old = vote();
-        require(policy.readyForConsent(old));
-        setMode(3, false);
-        freeze();
-        require(!policy.readyForConsent(old));
-        vm.prank(G);
-        policy.vote(NEXT, 7, SECOND, 5, 3, SALT);
-        (uint256 epoch, bytes32 nowId,, uint96 approve,,) = policy.recoveryState();
-        require(epoch == 3 && nowId != old && approve == T + S);
-        vm.warp(approve);
-        require(policy.readyForConsent(nowId) && !policy.readyForConsent(old));
-        require(!policy.decisionAllowed(3, old, approve, true));
+    function rejectId(bytes32 id) private {
+        vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
+        policy.execute(id);
+    }
+
+    function requiredConsent(bool dual) private {
+        start(dual, true, 1);
+        if (dual) queue();
+        bytes32 id = vote(ALICE, SALT);
+        uint96 ready = T + (dual ? S : 0) + R;
+        checkState(1, id, ready);
+        require(!account.frozen() && policy.decisionAllowed(1, id, ready, false));
+        vm.warp(ready - 1);
+        require(!policy.decisionAllowed(1, id, ready, true));
+        vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
+        vm.prank(address(account));
+        policy.execute(id);
+
+        vm.warp(ready);
+        require(policy.decisionAllowed(1, id, ready, true));
+        require(!policy.decisionAllowed(2, id, ready, true) && !policy.decisionAllowed(1, SALT, ready, true));
+        require(!policy.decisionAllowed(1, id, ready - 1, true) && !policy.decisionAllowed(1, id, ready + 1, false));
         vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
-        execute();
+        policy.execute(id);
+        vm.expectRevert();
+        account.decideRecovery(address(policy), 1, id, ready, true);
+
+        // The module reaches the exact callback, but the account requires a live SENDER
+        // decision in the same call. EELS covers the successful authenticated transaction.
+        vm.expectCall(address(account), abi.encodeCall(account.recover, (NEXT, 7, nextApproval, nextIndex, 1, id)));
+        vm.expectRevert();
+        vm.prank(address(account));
+        policy.execute(id);
+        require(account.ownerCommitment() == INITIAL && account.recoveryEpoch() == 1);
+        if (dual) require(account.approvalCommitment() == APPROVAL && account.queuedHash() == PAYMENT);
+
+        vm.warp(ready + W - 1);
+        require(policy.decisionAllowed(1, id, ready, true));
+        vm.warp(ready + W);
+        require(!policy.decisionAllowed(1, id, ready, true) && policy.decisionAllowed(1, id, ready, false));
         vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
-        policy.execute(NEXT, 7, SECOND, 5, 3, SALT);
-        vm.warp(T + S + R);
-        policy.execute(NEXT, 7, SECOND, 5, 3, SALT);
-        require(account.recoveryEpoch() == 4 && !account.requiresSpendingKey());
+        vm.prank(address(account));
+        policy.execute(id);
+        vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
+        policy.execute(id);
     }
 
-    function testSingleGuardianRepeatCannotChangeThresholdStatus() public {
-        start(true, S);
-        bytes32 id = vote();
-        vm.expectRevert(PaliFrameRecovery.AlreadyVoted.selector);
-        vote();
-        (uint256 count, uint256 at) = policy.status(id);
-        require(count == 1 && at == T + S + R);
-        vm.warp(T + S + R + W);
-        vm.expectRevert(PaliFrameRecovery.AlreadyVoted.selector);
-        vote();
-        require(policy.decisionAllowed(1, id, T + S, false));
+    function testRequiredRegularConsentOnlyDuringExecutionWindow() public {
+        requiredConsent(false);
     }
 
-    function testPartialMultiGuardianCannotReuseMember() public {
-        start(true, S);
-        install(2, R, W);
-        bytes32 id = vote();
-        vm.expectRevert(PaliFrameRecovery.AlreadyVoted.selector);
-        vote();
-        (uint256 beforeCount, uint256 zero) = policy.status(id);
-        require(!account.frozen() && beforeCount == 1 && zero == 0);
-        vm.prank(address(0x712));
-        policy.vote(NEXT, 7, SECOND, 5, 1, SALT);
-        (uint256 finalCount, uint256 ready) = policy.status(id);
-        require(account.frozen() && finalCount == 2 && ready == T + S + R);
+    function testRequiredProtectedConsentOnlyDuringExecutionWindow() public {
+        requiredConsent(true);
     }
 
     function testFuzzDecisionBoundaries(uint48 spend, uint48 recovery, uint48 lifetime, uint48 prior, bool atExpiry)
@@ -383,36 +117,247 @@ contract PaliFrameRecoveryTestEdge is TimeoutFixture {
     {
         if (recovery == 0) recovery = 1;
         if (lifetime == 0) lifetime = 1;
-        start(true, spend);
-        install(1, recovery, lifetime);
-        freeze();
+        install(true, false, 1, spend, recovery, lifetime);
+        freeze(ALICE, 1);
         vm.warp(T + prior);
-        bytes32 id = vote();
-        (,, uint96 retire, uint96 approve, uint96 ready, uint96 end) = policy.recoveryState();
-        require(
-            retire == T + spend && approve == retire + prior && ready == approve + recovery && end == ready + lifetime
-        );
-        if (spend != 0) {
-            vm.warp(approve - 1);
-            require(!policy.readyForConsent(id));
-        }
-        vm.warp(approve);
-        require(policy.readyForConsent(id) && policy.decisionAllowed(1, id, retire, false));
-        freeze();
+        bytes32 id = vote(ALICE, SALT);
+        uint96 ready = T + prior + spend + recovery;
+        checkState(1, id, ready);
+        require(policy.decisionAllowed(1, id, ready, false));
         vm.warp(ready - 1);
-        vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
-        execute();
+        rejectId(id);
         vm.warp(ready);
-        require(!policy.readyForConsent(id));
+        require(!policy.decisionAllowed(1, id, ready, true));
         if (atExpiry) {
-            vm.warp(end);
-            vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
-            execute();
-            require(account.frozen() && policy.decisionAllowed(1, id, retire, false));
+            vm.warp(ready + lifetime);
+            rejectId(id);
+            require(policy.decisionAllowed(1, id, ready, false));
         } else {
-            vm.warp(end - 1);
-            execute();
+            uint96 last = ready + lifetime - 1;
+            vm.warp(last);
+            policy.execute(id);
             require(account.recoveryEpoch() == 2 && !account.frozen());
+            require(account.freezeUntil() == (last < T + 7 days ? last : T + 7 days));
         }
+    }
+}
+
+contract PaliFrameRecoveryTestEmergency is RecoveryFixture {
+    function testRegularCannotFreezeWithOrWithoutRequiredKey() public {
+        start(false, false, 1);
+        vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
+        freeze(ALICE, 1);
+        put(6, bytes32(uint256(1) << 241));
+        vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
+        freeze(ALICE, 1);
+        require(!account.frozen() && account.freezeUntil() == 0);
+    }
+
+    function testIndependentFreezeQuorumClearsOnlyAtThreshold() public {
+        start(true, false, 2);
+        queue();
+        freeze(ALICE, 1);
+        vm.expectRevert(PaliFrameRecovery.AlreadyVoted.selector);
+        freeze(ALICE, 1);
+        require(account.freezeUntil() == 0 && account.queuedHash() == PAYMENT);
+        vm.warp(T + 9);
+        uint96 until = T + 9 + 7 days;
+        expectActivity(5, PAYMENT, until);
+        freeze(BOB, 1);
+        require(account.frozen() && account.freezeUntil() == until);
+        require(account.queuedHash() == 0 && account.readyAt() == 0);
+        checkState(1, 0, 0);
+        require(!policy.decisionAllowed(1, 0, until, true) && policy.decisionAllowed(1, 0, until, false));
+        require(!policy.decisionAllowed(1, 0, until - 1, false));
+        vm.warp(until - 1);
+        require(account.frozen() && policy.decisionAllowed(1, 0, until, false));
+        vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
+        freeze(ALICE, 1);
+        vm.warp(until);
+        require(!account.frozen() && account.freezeUntil() == until);
+        require(!policy.decisionAllowed(1, 0, until, false));
+        vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
+        freeze(ALICE, 1);
+    }
+
+    function testFreezePreservesProposalAndIndependentDeadline() public {
+        start(true, true, 1);
+        bytes32 id = vote(ALICE, SALT);
+        uint96 ready = T + S + R;
+        vm.warp(ready - 1);
+        freeze(ALICE, 1);
+        checkState(1, id, ready);
+        require(!policy.decisionAllowed(1, 0, account.freezeUntil(), false));
+        require(policy.decisionAllowed(1, id, ready, false));
+        vm.warp(ready);
+        require(policy.decisionAllowed(1, id, ready, true));
+        vm.warp(ready + W);
+        require(account.frozen() && !policy.decisionAllowed(1, id, ready, true));
+        require(policy.decisionAllowed(1, id, ready, false));
+        require(!policy.decisionAllowed(1, 0, account.freezeUntil(), false));
+    }
+
+    function testFreezeEndsDuringRequiredReplacementWindow() public {
+        install(true, true, 1, 1 days, 1 days, 2 days);
+        freeze(ALICE, 1);
+        vote(ALICE, SALT);
+        vm.warp(T + 4 days);
+        bytes32 id = vote(ALICE, 0);
+        uint96 ready = T + 6 days;
+        vm.warp(T + 7 days - 1);
+        require(account.frozen() && policy.decisionAllowed(1, id, ready, true));
+        vm.warp(T + 7 days);
+        require(!account.frozen() && account.freezeUntil() == T + 7 days);
+        checkState(1, id, ready);
+        require(account.requiresSpendingKey() && policy.decisionAllowed(1, id, ready, true));
+        vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
+        freeze(ALICE, 1);
+        vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
+        policy.execute(id);
+    }
+
+    function testThawDoesNotOpenGuardianOnlyExecutionEarly() public {
+        install(true, false, 1, 5 days, 3 days, 2 days);
+        freeze(ALICE, 1);
+        bytes32 id = vote(ALICE, SALT);
+        vm.warp(T + 7 days);
+        require(!account.frozen() && account.freezeUntil() == T + 7 days);
+        checkState(1, id, T + 8 days);
+        vm.warp(T + 8 days - 1);
+        vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
+        policy.execute(id);
+        vm.warp(T + 8 days);
+        policy.execute(id);
+        require(account.ownerCommitment() == NEXT && account.approvalCommitment() == SECOND);
+    }
+
+    function testSuccessfulRecoveryEndsFreezeWithoutRearmingIt() public {
+        start(true, false, 1);
+        freeze(ALICE, 1);
+        vm.warp(T + 100);
+        bytes32 id = vote(ALICE, SALT);
+        checkState(1, id, T + 100 + S + R);
+        require(account.freezeUntil() == T + 7 days);
+        vm.warp(T + 100 + S + R);
+        policy.execute(id);
+        require(account.freezeUntil() == T + 100 + S + R && !account.frozen());
+        checkState(2, 0, 0);
+        vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
+        freeze(ALICE, 2);
+    }
+
+    function testExpiredFreezeRequiresExplicitReinstall() public {
+        start(true, true, 1);
+        freeze(ALICE, 1);
+        uint96 until = account.freezeUntil();
+        vm.expectRevert();
+        account.replaceFrozenGuardian(address(policy), 1, until);
+        vm.warp(until);
+        require(!account.frozen() && account.freezeUntil() != 0);
+        vm.expectRevert();
+        account.setGuardianPolicy(address(policy), true, APPROVAL, 3, S, 1 ether);
+        bytes32 old = vote(ALICE, SALT);
+        require(account.freezeUntil() == until && !account.frozen());
+        vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
+        freeze(ALICE, 1);
+
+        // Seed the result of an explicit dual-signed policy reinstall. Frame
+        // authentication and queue ordering are exercised in the native suite.
+        put(1, bytes32(uint256(vm.load(address(account), bytes32(uint256(1)))) & type(uint160).max));
+        put(4, bytes32(uint256(2)));
+        checkState(2, 0, 0);
+        require(!policy.decisionAllowed(1, old, until + S + R, false));
+        vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
+        freeze(ALICE, 1);
+        freeze(ALICE, 2);
+        require(account.frozen() && account.freezeUntil() == until + 7 days);
+    }
+}
+
+contract PaliFrameRecoveryTestReadback is RecoveryFixture {
+    function switchMode(bool fromRequired) private {
+        start(true, fromRequired, 1);
+        bytes32 prior = vote(ALICE, SALT);
+        vm.warp(T + S + R);
+        // Installing the same module again in the other mode advances the account epoch.
+        put(4, bytes32(uint256(2)));
+        put(6, vm.load(address(account), bytes32(uint256(6))) ^ bytes32(uint256(1) << 241));
+        checkState(2, 0, 0);
+        require(!policy.decisionAllowed(1, prior, T + S + R, fromRequired));
+        require(!policy.decisionAllowed(2, prior, T + S + R, false));
+        vm.expectRevert(PaliFrameRecovery.OutsideRecoveryWindow.selector);
+        vm.prank(address(account));
+        policy.execute(prior);
+
+        vm.prank(ALICE);
+        policy.vote(NEXT, 7, SECOND, 5, 2, SALT);
+        bytes32 current = policy.proposalId(NEXT, 7, SECOND, 5, 2, SALT);
+        uint96 ready = T + 2 * (S + R);
+        checkState(2, current, ready);
+        vm.warp(ready);
+        require(policy.decisionAllowed(2, current, ready, true) == !fromRequired);
+        if (fromRequired) {
+            policy.execute(current);
+            require(account.recoveryEpoch() == 3 && !account.requiresSpendingKey());
+        } else {
+            vm.expectRevert(PaliFrameRecovery.InactivePolicy.selector);
+            policy.execute(current);
+        }
+    }
+
+    function testRequiredToOptionalStartsFresh() public {
+        switchMode(true);
+    }
+
+    function testOptionalToRequiredStartsFresh() public {
+        switchMode(false);
+    }
+
+    function testTwoRecoveriesDoNotCarryPartialFreezeVotes() public {
+        start(true, false, 2);
+        freeze(ALICE, 1);
+        vote(ALICE, SALT);
+        bytes32 first = vote(BOB, SALT);
+        vm.warp(T + S + R);
+        policy.execute(first);
+        freeze(BOB, 2);
+        require(account.freezeUntil() == 0);
+        bytes32 owner = keccak256("third owner");
+        bytes32 approver = keccak256("third approver");
+        vm.prank(ALICE);
+        policy.vote(owner, 9, approver, 8, 2, SALT);
+        vm.prank(BOB);
+        policy.vote(owner, 9, approver, 8, 2, SALT);
+        (uint256 epoch, bytes32 current, uint96 ready,) = policy.recoveryState();
+        require(epoch == 2 && ready == T + 2 * (S + R));
+        checkState(epoch, current, ready);
+        vm.warp(ready);
+        policy.execute(current);
+        require(account.ownerCommitment() == owner && account.approvalCommitment() == approver);
+        require(account.ownerRotation() == 9 && account.approvalRotation() == 8);
+        checkState(3, 0, 0);
+    }
+
+    function testProtectedZeroSpendDelayStillWaitsForRecovery() public {
+        install(true, true, 1, 0, R, W);
+        bytes32 id = vote(ALICE, SALT);
+        checkState(1, id, T + R);
+        require(!policy.decisionAllowed(1, id, T + R, true));
+        vm.warp(T + R);
+        require(policy.decisionAllowed(1, id, T + R, true));
+    }
+
+    function testZeroProposalOnlyAppliesToLiveFreeze() public {
+        start(true, true, 1);
+        require(!policy.decisionAllowed(1, 0, 0, false));
+        freeze(ALICE, 1);
+        uint96 until = account.freezeUntil();
+        require(policy.decisionAllowed(1, 0, until, false));
+        require(!policy.decisionAllowed(1, 0, until, true));
+        vm.warp(until);
+        require(!policy.decisionAllowed(1, 0, until, false));
+        bytes32 id = vote(ALICE, SALT);
+        checkState(1, id, until + S + R);
+        require(account.freezeUntil() == until && !account.frozen());
     }
 }

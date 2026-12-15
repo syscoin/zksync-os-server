@@ -6,7 +6,9 @@ interface IFrameRecoveryAccount {
     function recoveryEpoch() external view returns (uint256);
     function approvalCommitment() external view returns (bytes32);
     function frozen() external view returns (bool);
-    function freeze(bytes32 proposal, uint96 readyAt, uint96 recoveryPeriod) external;
+    function freezeUntil() external view returns (uint96);
+    function freeze() external;
+    function noticeRecovery(bytes32 proposal, uint96 readyAt) external;
     function recover(
         bytes32 nextCommitment,
         uint64 newRotation,
@@ -20,7 +22,6 @@ interface IFrameRecoveryAccount {
 interface IFrameRecoveryPolicy is IFrameRecoveryAccount {
     function requiresSpendingKey() external view returns (bool);
     function protectionDelay() external view returns (uint48);
-    function recoveryConsent() external view returns (bytes32);
 }
 
 /// @notice A guardian votes with an ordinary transaction from its own account.
@@ -36,7 +37,6 @@ contract PaliFrameRecovery {
         // Each distinct nonzero guardian address has at most one vote.
         uint160 votes;
         uint96 readyAt;
-        uint256 epoch;
         mapping(address => bool) approved;
     }
 
@@ -53,9 +53,9 @@ contract PaliFrameRecovery {
         bytes32 salt;
         uint64 ownerRotation;
         uint64 approvalRotation;
-        uint96 retireAt;
     }
     Request private current;
+    mapping(uint256 => Proposal) private freezes;
 
     event Voted(bytes32 indexed proposal, address indexed guardian, bytes32 indexed commitment, uint256 epoch);
     event Ready(bytes32 indexed proposal, uint256 readyAt);
@@ -93,14 +93,20 @@ contract PaliFrameRecovery {
         _;
     }
 
-    function freeze() external onlyGuardian {
-        if (_recoveryModule() != address(this)) revert InactivePolicy();
-        bool required = _requiresSpendingKey();
-        if (!_frozen()) {
-            if (current.owner != 0) delete current;
-            current.retireAt = required ? 0 : decisionTime();
+    function freeze(uint256 epoch) external onlyGuardian {
+        if (!installed(epoch) || _approvalCommitment() == 0 || _freezeUntil() != 0) revert InactivePolicy();
+        if (addVote(freezes[epoch])) account.freeze();
+    }
+
+    function addVote(Proposal storage p) private returns (bool) {
+        uint256 quorum = threshold;
+        if (p.votes >= quorum) revert AlreadyVoted();
+        // A sole guardian is already identified by the vote count.
+        if (singleGuardian == address(0)) {
+            if (p.approved[msg.sender]) revert AlreadyVoted();
+            p.approved[msg.sender] = true;
         }
-        _freeze(0, 0, required);
+        return ++p.votes == quorum;
     }
 
     function proposalId(
@@ -134,61 +140,35 @@ contract PaliFrameRecovery {
     function currentRequest() external view returns (
         bytes32 nextCommitment, uint64 newRotation, bytes32 nextApproval, uint64 approvalRotation, bytes32 salt
     ) {
-        if (_recoveryModule() != address(this) || !_frozen()) return (0, 0, 0, 0, 0);
+        (, bytes32 id,,) = recoveryState();
+        if (id == 0) return (0, 0, 0, 0, 0);
         Request storage r = current;
         return (r.owner, r.ownerRotation, r.approver, r.approvalRotation, r.salt);
     }
 
-    function currentId(uint256 epoch) private view returns (bytes32) {
+    // Recomputing the ID in the active epoch hides stale terms without a second epoch slot.
+    function pending(uint256 epoch) private view returns (bytes32 id, uint96 readyAt, uint96 expiresAt) {
         Request storage r = current;
-        if (r.owner == 0) return 0;
-        return proposalId(r.owner, r.ownerRotation, r.approver, r.approvalRotation, epoch, r.salt);
+        if (r.owner == 0) return (0, 0, 0);
+        id = proposalId(r.owner, r.ownerRotation, r.approver, r.approvalRotation, epoch, r.salt);
+        readyAt = proposals[id].readyAt;
+        if (readyAt == 0) return (0, 0, 0);
+        expiresAt = readyAt + _window();
     }
 
-    /// @notice Required consent has no fallback. The latest threshold request
-    /// is discoverable here without invalidating earlier required-mode votes.
-    function recoveryState() external view returns (
-        uint256 epoch, bytes32 proposal, uint96 retireAt, uint96 approveAt, uint96 fallbackAt, uint96 expiresAt
-    ) {
-        if (_recoveryModule() != address(this)) return (0, 0, 0, 0, 0, 0);
+    function recoveryState() public view returns (uint256 epoch, bytes32 proposal, uint96 readyAt, uint96 expiresAt) {
+        if (_recoveryModule() != address(this)) return (0, 0, 0, 0);
         epoch = _recoveryEpoch();
-        if (!_frozen()) return (epoch, 0, 0, 0, 0, 0);
-        proposal = currentId(epoch);
-        retireAt = current.retireAt;
-        if (proposal != 0) {
-            uint96 ready = proposals[proposal].readyAt;
-            expiresAt = ready + _window();
-            if (!_requiresSpendingKey()) {
-                fallbackAt = ready;
-                approveAt = ready - _delay();
-            }
-        }
+        (proposal, readyAt, expiresAt) = pending(epoch);
     }
 
-    function decisionAllowed(uint256 epoch, bytes32 id, uint96 opensAt, bool approve) public view returns (bool) {
-        if (
-            !installed(epoch) || !_frozen() || _requiresSpendingKey()
-                || block.timestamp < opensAt || id != currentId(epoch)
-        ) return false;
-        if (!approve) return opensAt == current.retireAt;
-        uint96 ready = proposals[id].readyAt;
-        return id != 0 && opensAt == ready - _delay() && block.timestamp < ready && _recoveryConsent() != id;
-    }
-
-    function decisionTime() private view returns (uint96) {
-        uint256 decision = block.timestamp + account.protectionDelay();
-        if (decision > type(uint96).max) revert OutsideRecoveryWindow();
-        return uint96(decision);
-    }
-
-    /// @notice Mandatory consent may be recorded during the recovery delay.
-    /// Early timeout approval first observes the normal spending delay.
-    function readyForConsent(bytes32 proposal) external view returns (bool) {
-        Proposal storage p = proposals[proposal];
-        uint96 readyAt = p.readyAt;
-        if (readyAt == 0 || block.timestamp >= readyAt + _window()) return false;
-        if (_requiresSpendingKey()) return installed(p.epoch);
-        return decisionAllowed(_recoveryEpoch(), proposal, readyAt - _delay(), true);
+    function decisionAllowed(uint256 epoch, bytes32 id, uint96 opensAt, bool approve) external view returns (bool) {
+        if (!installed(epoch)) return false;
+        (bytes32 proposal, uint96 readyAt, uint96 expiresAt) = pending(epoch);
+        if (id != proposal) return false;
+        if (id == 0) return !approve && block.timestamp < opensAt && opensAt == _freezeUntil();
+        if (opensAt != readyAt) return false;
+        return !approve || (_requiresSpendingKey() && block.timestamp >= readyAt && block.timestamp < expiresAt);
     }
 
     function vote(
@@ -203,71 +183,37 @@ contract PaliFrameRecovery {
         if (
             nextCommitment == bytes32(0) || newRotation == type(uint64).max || nextCommitment == nextApproval
                 || approvalRotation == type(uint64).max || (nextApproval == bytes32(0) && approvalRotation != 0)
-                || (nextApproval == bytes32(0)) != (account.approvalCommitment() == bytes32(0))
+                || (nextApproval == bytes32(0)) != (_approvalCommitment() == bytes32(0))
         ) revert InvalidConfiguration();
         bytes32 id = proposalId(nextCommitment, newRotation, nextApproval, approvalRotation, epoch, salt);
         Proposal storage p = proposals[id];
-        // A sole guardian is already identified by the vote count.
-        if (singleGuardian == address(0)) {
-            if (p.approved[msg.sender]) revert AlreadyVoted();
-            p.approved[msg.sender] = true;
-        } else if (p.votes != 0) revert AlreadyVoted();
-        ++p.votes;
+        bool reached = addVote(p);
         emit Voted(id, msg.sender, nextCommitment, epoch);
-        if (p.votes == threshold) {
-            bool required = _requiresSpendingKey();
-            uint96 retireAt;
-            uint256 readyAt = block.timestamp;
-            if (!required) {
-                uint96 decision = decisionTime();
-                readyAt = decision;
-                // No earlier emergency freeze shortens notice of a proposal.
-                // A later vote also cannot restart the full-authority exit.
-                bool first = !_frozen();
-                if (
-                    !first && current.owner != 0
-                        && block.timestamp < uint256(proposals[currentId(epoch)].readyAt) + _window()
-                ) {
-                    revert OutsideRecoveryWindow();
-                }
-                retireAt = first ? decision : current.retireAt;
-            }
-            readyAt += _delay();
+        if (reached) {
+            (,, uint96 priorExpiry) = pending(epoch);
+            if (block.timestamp < priorExpiry) revert OutsideRecoveryWindow();
+            uint256 readyAt = block.timestamp + account.protectionDelay() + delay;
             if (readyAt + _window() > type(uint96).max) revert OutsideRecoveryWindow();
-            current = Request(nextCommitment, nextApproval, salt, newRotation, approvalRotation, retireAt);
+            current = Request(nextCommitment, nextApproval, salt, newRotation, approvalRotation);
             p.readyAt = uint96(readyAt);
-            // Timeout consent is bound to the current preimage and live account epoch.
-            if (required) p.epoch = epoch;
-            _freeze(id, p.readyAt, required);
+            account.noticeRecovery(id, p.readyAt);
             emit Ready(id, p.readyAt);
         }
     }
 
-    function execute(
-        bytes32 nextCommitment,
-        uint64 newRotation,
-        bytes32 nextApproval,
-        uint64 approvalRotation,
-        uint256 epoch,
-        bytes32 salt
-    ) external {
-        if (!installed(epoch)) revert InactivePolicy();
-        bytes32 id = proposalId(nextCommitment, newRotation, nextApproval, approvalRotation, epoch, salt);
-        uint256 readyAt = proposals[id].readyAt;
-        if (readyAt == 0 || block.timestamp >= readyAt + _window()) revert OutsideRecoveryWindow();
-        if (
-            block.timestamp < readyAt
-                && (_requiresSpendingKey() || block.timestamp < readyAt - _delay() || _recoveryConsent() != id)
-        ) {
+    /// @notice Required approval and installation happen in the same authenticated account call.
+    function execute(bytes32 proposal) external {
+        if (_recoveryModule() != address(this) || (_requiresSpendingKey() && msg.sender != address(account))) {
+            revert InactivePolicy();
+        }
+        uint256 epoch = _recoveryEpoch();
+        (bytes32 id, uint96 readyAt, uint96 expiresAt) = pending(epoch);
+        if (id == 0 || id != proposal || block.timestamp < readyAt || block.timestamp >= expiresAt) {
             revert OutsideRecoveryWindow();
         }
-        if (!_frozen()) revert InactivePolicy();
-        account.recover(nextCommitment, newRotation, nextApproval, approvalRotation, epoch, id);
-        emit Recovered(id, nextCommitment);
-    }
-
-    function _freeze(bytes32 id, uint96 readyAt, bool required) private {
-        account.freeze(id, readyAt, required ? _delay() + _window() : 0);
+        Request storage r = current;
+        account.recover(r.owner, r.ownerRotation, r.approver, r.approvalRotation, epoch, id);
+        emit Recovered(id, r.owner);
     }
 
     function installed(uint256 epoch) private view returns (bool) {
@@ -276,12 +222,10 @@ contract PaliFrameRecovery {
 
     // These shared typed reads keep solc from embedding a separate immutable
     // and ABI decoding sequence at each call site in every user's module.
-    function _delay() private view returns (uint96) { return delay; }
     function _window() private view returns (uint96) { return window; }
-
     function _recoveryEpoch() private view returns (uint256) { return account.recoveryEpoch(); }
     function _recoveryModule() private view returns (address) { return account.recoveryModule(); }
     function _requiresSpendingKey() private view returns (bool) { return account.requiresSpendingKey(); }
-    function _frozen() private view returns (bool) { return account.frozen(); }
-    function _recoveryConsent() private view returns (bytes32) { return account.recoveryConsent(); }
+    function _approvalCommitment() private view returns (bytes32) { return account.approvalCommitment(); }
+    function _freezeUntil() private view returns (uint96) { return account.freezeUntil(); }
 }

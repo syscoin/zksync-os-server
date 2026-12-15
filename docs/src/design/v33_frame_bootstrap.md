@@ -9,9 +9,9 @@ python3 contracts/frame-bootstrap.py --solc /path/to/solc-0.8.28 > frame-bootstr
 ```
 
 Check the manifest SHA-256 against `.github/workflows/native-frame-account.yml`.
-The compact candidate derives implementation `0x4ef5f15fe8625cc3f852896ad4ab530aad491cb7`.
+The compact candidate derives implementation `0xa0dd91464fa6603deb78245996041a6decdad8fb`.
 The recovery creation prefix before constructor arguments has Keccak-256
-`0xdf669f8f94689ca76e589523573b6741cf5b6a1751c30af0c1ab1fcbc0682795`.
+`0x4268f0a4914164960e8c655b0a4e8d5bce8421b43299f5dbbf2ae9cac126194e`.
 
 | Artifact | Scope |
 | --- | --- |
@@ -37,12 +37,14 @@ would leave the other checks unchanged.
 
 Set protection on the deployed proxy. Its address and balance stay in place.
 The wallet uses separate SHRINCS keys for the owner and approver. During setup
-Pali checks the approval key with a separate stateless challenge over
-the account and proposed policy. This wallet check cannot authorize a
-transaction. To spend, both keys prove the same digest through `0x0102`.
+Pali verifies a stateless confirmation from the proposed approval key.
+Installing or replacing a guardian also requires that account's owner
+and, when protected, its approver to confirm the specific invitation in
+Pali. These wallet checks cannot authorize a transaction. The contract
+enforces the existing spending policy until the change succeeds.
+To spend, both keys prove the same digest through `0x0102`.
 The account checks both proofs and key rotations before executing the call.
-With zero delay it
-requires both signatures immediately. With a positive delay the owner can
+With zero delay both keys sign immediately. With a delay the owner can
 queue only an exact digest, with zero tip and a capped fee. The request
 cannot pay the recipient. Both keys authorize the matching call at or after
 the deadline and before the seven-day window closes. Both can sign
@@ -59,56 +61,68 @@ not guarantee 48 hours of notice.
 
 ### Recovery on the same proxy
 
-One `PaliFrameRecovery` module supports both policies. Any guardian can
-freeze spending and clear the payment queue immediately. Reaching the vote
-threshold also freezes the account. Let `F` be the first freeze time, `T`
-the threshold time for the exact proposal, `S` the spending delay (zero
-without an approver), `R` the recovery delay and `W` the execution window.
-Expiry leaves spending frozen. Retry identical terms with a fresh salt.
+Pali’s single guardian starts recovery by voting for the exact replacement
+keys. The proposal binds the chain, module, account, commitments, rotations,
+policy epoch and salt. The vote leaves spending and queued payments alone.
+If the threshold is reached at time `T`, the execution window opens at
+`T + protectionDelay + delay` (inclusive) and closes `window` seconds later
+(exclusive). After expiry, start a new proposal with a fresh salt.
 
-**Consent required** (`requiresSpendingKey() == true`). From threshold until
-expiry, the owner or approver can sign `approveRecovery(bytes32)`. Execution
-requires that consent and `T + R <= now < T + R + W`. Losing the sole
-spending key prevents recovery. With both keys, the holder can instead
-sign a single zero-tip `replaceFrozenGuardian(address,uint256,uint96)`
-at or after `guardianReplacementAt() = F + max(S, R + W)`. Bind a different
-module, current epoch and exact deadline. The account checks identical
-runtime code and rotates both keys. Verify the new CREATE2 deployment and
-stored guardian identity, including `singleGuardian()` for a one-member module.
-Replacement unfreezes the account and preserves spending protection.
+| Account | Who finishes if a key is required? | Who can veto and remove the guardian? | After recovery |
+| --- | --- | --- | --- |
+| Regular | Owner | Owner | Module removed |
+| Protected | Either spending key | Both keys together | Both roles, module and policy retained |
 
-**Timeout** (`requiresSpendingKey() == false`). Only one threshold proposal
-can be live. The guardian threshold can take control without a spending key
-from `fallbackAt = T + S + R` until `expiresAt = fallbackAt + W` (exclusive).
-While frozen, sign one zero-tip `decideRecovery(module, epoch, proposal, opensAt, approve)`
-call. Recheck `decisionAllowed` before signing.
+When a key is required, `decideRecovery(module, epoch, proposal, opensAt, true)`
+approves and installs the keys in one call. Consent lasts only for that call.
+Waiting never waives the key requirement. When it is off, the guardian can
+finish alone and anyone can submit `execute(bytes32)` for the exact proposal
+during the window.
 
-- Approve with one spending key from `approveAt = T + S` until fallback
-  (exclusive). Bind `opensAt` to `approveAt`. The protected single-key fee
-  cap applies. This permits early execution of the exact proposal.
-- Decline from `retireAt = F + S` with **all** spending keys. Bind `opensAt`
-  to `retireAt` and name the current proposal even after expiry, or zero
-  for a freeze without a proposal. This removes the guardian and unfreezes
-  the account without a payment, preserving spending protection.
+Read both contracts at one canonical block. Match `recoveryState()` to
+`recoveryEpoch()` and recompute the proposal ID from `currentRequest()`.
+Decisions bind the exact opening time and use zero tip. Protected decisions
+with one signature also obey the single-key fee cap.
 
-Repeated freezes and new votes never reset the exit deadline. An earlier
-freeze never shortens proposal notice. Anyone can submit the separate
-`execute` call with the approved or eligible terms. Once execution is possible,
-ordering determines whether recovery or a competing exit succeeds. Recovery
-replaces the spending keys, keeping the module and policy on dual-key accounts
-and clearing the module on single-key accounts. Recovery, replacement and
-removal clear consent and advance the policy epoch independently of key rotations.
+Only Protected accounts allow `freeze(epoch)`. This separate vote clears the
+queue and pauses spending for seven days. With Pali’s default 48-hour spending
+and 48-hour recovery delays and seven-day window, recovery opens on day 4
+and expires on day 11. A freeze starting at `T` ends on day 7, leaving three
+days to finish while frozen. Normal spending resumes at `freezeUntil()`. Neither
+expiry changes keys or renews a used freeze.
 
-Pali can restore the latest request directly from the chain. Read the account
-and installed module at one canonical block. Match the epoch and recompute
-`proposalId` from `currentRequest()` and `recoveryState()`. Check
-`recoveryConsent()` separately. In required mode an earlier consent may
-remain valid after another proposal reaches threshold. Keep the earlier
-review to reconstruct its terms and check `status(id)` before execution.
+`decideRecovery(..., false)` vetoes the current proposal, removes the guardian
+and ends any freeze in one action. A named proposal can be rejected immediately
+or even after expiry while still current. During the window, transaction order
+decides between veto and completion. For a live freeze alone, use proposal zero
+and `opensAt = freezeUntil()`.
+
+During a freeze both keys can jointly authorize
+`replaceFrozenGuardian(module, epoch, freezeUntil)` to end it and keep the
+timing policy. Replacement, policy edits and even reinstalling the same
+policy reset the one-use freeze. Ordinary edits follow current spending
+rules. Rotations, proposals and recovery preserve the spent marker
+(`freezeUntil() != 0`).
+
+Recovery installs new keys at the same address and ends any freeze. Recovery,
+veto, replacement and policy installation each clear the queue, advance the
+epoch and invalidate earlier proposals.
+
 Sysnode alerts are optional. They cannot detect offline signing-state reuse.
 A missing journal grants no fresh compact slots. Keys under one phrase share
 backup risk. Earlier immutable proxies cannot acquire this policy. Check
 the bootstrap before deriving or funding addresses.
+
+### Private setup gas measurements
+
+In synthetic 5757 zkOS tests, deploying the first proxy and a one-guardian
+module used 8,524,237 gas with a compact signature or 8,858,893 with a stateless
+signature. Activation required a separate transaction using 432,640–432,652 gas.
+The last deployment frame used 33,097 execution and 7,787,700 state gas. At
+7,787,699 state gas deployment reverted but the owner key rotated. Pali budgets
+400,000 execution and 8,000,000 state gas for this frame, with a deployment
+fee cap of `11,000,000 × 2 × baseFee`. These private SYS-funded measurements
+do not establish public prices.
 
 ## Guardian activity
 
@@ -123,9 +137,9 @@ can emit both an approval and the new policy.
 | 2 | Queue protected action | Queued digest | Earliest execution time |
 | 3 | Approve with both keys | Signing digest | 0 |
 | 4 | Cancel | Queued digest | 0 |
-| 5 | First explicit freeze | Last stored queue digest, or zero | 0 |
-| 6 | Reach recovery threshold | Proposal | Required-mode ready time or timeout fallback time |
-| 7 | Consent to recovery | Proposal | 0 |
+| 5 | Emergency freeze | Last stored queue digest, or zero | Freeze expiry |
+| 6 | Reach recovery threshold | Proposal | Opening time |
+| 7 | Approve and recover | Proposal | 0 |
 | 8 | Recover | Proposal | 0 |
 | 9 | Decline and remove guardian | Current proposal or zero | Retired policy epoch |
 
@@ -134,10 +148,10 @@ application with receipt status zero. Show the approval separately from the
 payment result. Confirm a transfer from the application outcome and transfer logs.
 
 Kind 5 can include an expired digest because expiry leaves it in storage
-until the freeze clears it. A repeated explicit freeze emits no second
-notice. Kind 6 also freezes spending. Successful guardian replacement emits
-kind 3 followed by kind 1. A timeout decision emits only kind 7 or 9.
-Kind 7 records consent. Check kind 8 for completed recovery.
+until the freeze clears it. Kind 6 announces the proposal without pausing
+spending. A replacement during a freeze emits kind 3 then kind 1. Recovery
+with a spending key emits kinds 7 and 8 in the same receipt. Guardian-only
+completion emits kind 8. A rejection emits kind 9.
 
 ## Prepaid fees on 5757
 

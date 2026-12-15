@@ -233,11 +233,11 @@ fn canonical_genesis(
     let bytes = std::fs::read(path)?;
     let digest = B256::from_slice(&Sha256::digest(&bytes));
     let reference = matches!(digest,
-        value if value == b256!("e18bfa2d0b336d83be26e87610e0d638cba2006bef320dfb19544d0461eb229d")
-              || value == b256!("7825d03568c01c1fa7cd4d28520e8bbab8cf721bd3e8c1737a8da4d0ee7ce844"));
+        value if value == b256!("5a0a1658a81bf64d09e2ef1f72d69e8457b31252ae16261400e2d2a87ef14ad4")
+              || value == b256!("1cc6f657110100d2073e02d24d8bc978a2c5f3936f0e725643c6aa7c56191b80"));
     let priced = matches!(digest,
-        value if value == b256!("7f327eb76d4f211e9d73e0ce3708f84968603eaab51135ba58f482e934b26cee")
-              || value == b256!("dd5f895c9e3a4fd5337a126388f86619c3e1f3586acefa82da74175918958f60"));
+        value if value == b256!("caa4143d8665196be94803b7d7a09153639e3df37fd8a17793bb941e7e8aedeb")
+              || value == b256!("e9f38c9c5d2f8a92efd111c604f9b57c82c9726a7dfc6f2899055d74fd6098ad"));
     ensure!(
         (reference && !direct) || (priced && !reference_fees),
         "unrecognized frame fixture for the fee profile"

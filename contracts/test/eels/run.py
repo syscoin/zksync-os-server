@@ -99,41 +99,46 @@ def check_guardian(fixture, state, env, sender, guardian, module, recipient):
     assert fixture["tariff"] == "reference" and env.chain_id == 5757
     assert address(fixture["accountModule"]) == module and address(fixture["recipient"]) == recipient
     scenario = fixture["scenario"]
-    birth, replacing = scenario == "birth", scenario == "replace"
-    retiring = scenario in ("retire-solo", "retire-dual")
-    early = scenario in ("early-solo", "early")
-    decision = retiring or early or scenario in ("timeout-solo", "timeout-dual")
-    dual = scenario in ("retire-dual", "early", "timeout-dual")
-    required = scenario in ("owner", "approver")
-    assert decision or birth or replacing or required
-    labels = [
-        "enable-at-birth", "queue-payment", "freeze", "replace", "queue", "release",
-    ] if replacing else [
-        "enable-at-birth", "queue-payment", "cancel", "queue-recovery",
-        "recovery-only", "vote", "recover", "ordinary-again",
-    ] if birth else [
-        "ordinary", "enable", "dual", "reverted-call", "add-delay", "queue", "release",
-        "second-request", "freeze", "vote", "missing-consent", "consent", "recover",
-        "queue-removal", "remove", "ordinary-again",
-    ]
-    if decision:
-        payment = ["queue", "release"] if dual else ["ordinary-again"]
-        actions = ["retire"] if retiring else ["early" if early else "too-soon", "recover"]
-        labels = ["enable-at-birth", "vote"] + actions + payment
-        fields = [int(x, 0) for x in fixture["proposalValues"]]
-        owner, rotation, approval, index, epoch, salt = fields
-        encoded = b"".join(x.to_bytes(32, "big") for x in fields)
-        domain = (5757).to_bytes(32, "big") + module.rjust(32, b"\0") + sender.rjust(32, b"\0")
-        assert unhex(fixture["proposal"]) == keccak256(domain + encoded)
-    assert [t["label"] for t in fixture["transactions"]] == labels
+    required_dual = scenario in ("owner", "approver")
+    protected = scenario in ("retire-dual", "timeout-dual", "freeze-only", "replace")
+    labels = {
+        "birth": "enable-at-birth queue-payment cancel queue-recovery recovery-only vote recover ordinary-again",
+        "replace": "enable-at-birth queue-payment freeze replace queue release",
+        "retire-solo": "enable-at-birth vote retire ordinary-again",
+        "retire-dual": "enable-at-birth vote retire queue release",
+        "required-solo": "enable-at-birth vote during-notice required-key approve ordinary-again",
+        "freeze-only": ("enable-at-birth freeze repeat-freeze queue-payment release-after-thaw spent-freeze "
+                        "queue-rearm rearm refreeze retire queue release"),
+        "timeout-solo": "enable-at-birth unprotected-freeze vote too-soon recover ordinary-again",
+        "timeout-dual": "enable-at-birth queue-payment vote too-soon recover queue release",
+    }
+    sequence = (
+        "ordinary enable dual reverted-call add-delay queue release second-request freeze vote "
+        "required-key approve spent-freeze queue-removal remove ordinary-again"
+        if required_dual else labels[scenario]
+    )
+    assert [t["label"] for t in fixture["transactions"]] == sequence.split()
+    fields = [int(x, 0) for x in fixture["proposalValues"]]
+    owner, rotation, approval, index, epoch, salt = fields
+    def word(x):
+        return x.to_bytes(32, "big")
+
+    encoded = b"".join(map(word, fields))
+    domain = word(5757) + module.rjust(32, b"\0") + sender.rjust(32, b"\0")
+    proposal = keccak256(domain + encoded)
+    assert proposal == unhex(fixture["proposal"]) and owner == int(fixture["restoredOwner"], 16)
+    assert bool(approval) == (protected or required_dual)
     kinds = {
         "enable": [1], "enable-at-birth": [1], "dual": [3], "reverted-call": [3],
-        "add-delay": [3, 1], "release": [3], "cancel": [4], "freeze": [5], "replace": [3, 1],
-        "vote": [6], "consent": [7], "early": [7], "recover": [8], "retire": [9],
+        "add-delay": [3, 1], "release": [3], "release-after-thaw": [3], "cancel": [4],
+        "freeze": [5], "refreeze": [5], "replace": [3, 1], "rearm": [3, 1],
+        "vote": [6], "approve": [7, 8], "recover": [8], "retire": [9],
         "remove": [3, 1], "recovery-only": [3, 1],
     }
-    queued, proposal = bytes(32), None
-    paid = replacement_at = expires = 0
+    freezes = ("freeze", "refreeze", "repeat-freeze", "spent-freeze", "unprotected-freeze")
+    executions = ("required-key", "too-soon", "recover")
+    failed = ("reverted-call", "repeat-freeze", "spent-freeze", "unprotected-freeze", "required-key", "too-soon")
+    paid = freeze_until = ready = last_time = 0
     remaining = {sender: 10**18, guardian: 10**18}
     def block(i, time):
         return replace(env, state=BlockState(pre_state=state), number=Uint(i),
@@ -161,19 +166,43 @@ def check_guardian(fixture, state, env, sender, guardian, module, recipient):
         assert tx.chain_id == 5757 and tx.sender == (guardian if entry["voting"] else sender)
         assert get_transaction_hash(raw) == unhex(entry["id"])
         assert compute_frame_signature_hash(tx) == unhex(entry["digest"])
+        label = entry["label"]
         when = int(entry["time"])
-        if entry["label"] in ("release", "remove", "recovery-only"):
+        assert when > last_time
+        last_time = when
+        before = [int(state.get_storage(sender, Bytes32(word(n)))) for n in range(10)]
+        queued = word(before[7])
+        queue_expiry = before[8] + 7 * 86400
+        assert entry["voting"] == (label in freezes + executions + ("vote",))
+        assert entry["revert"] == (label in failed)
+        dual = label in ("dual", "reverted-call", "add-delay", "cancel", "release", "release-after-thaw",
+                         "remove", "recovery-only", "replace", "rearm") or (label == "retire" and protected)
+        assert entry["proofs"] == 1 + int(dual)
+        if entry["voting"]:
+            assert tx.frames[-1].to == module
+            if label in freezes:
+                assert tx.frames[-1].data == keccak256(b"freeze(uint256)")[:4] + word(before[4])
+            elif label == "vote":
+                assert tx.frames[-1].data == keccak256(b"vote(bytes32,uint64,bytes32,uint64,uint256,bytes32)")[:4] + encoded
+                ready = when + (before[6] >> 64 & (2**48 - 1)) + RECOVERY_DELAY
+            else:
+                assert tx.frames[-1].data == keccak256(b"execute(bytes32)")[:4] + proposal
+        if label in ("release", "release-after-thaw", "remove", "recovery-only", "rearm"):
+            assert when == before[8] and queued == unhex(entry["digest"])
             rejected(i, entry["raw"], when - 1)
-            rejected(i, entry["raw"], expires)
-        if entry["label"] == "vote" and required:
+            rejected(i, entry["raw"], queue_expiry)
+        if label == "vote" and required_dual:
             rejected(i, fixture["stale"]["raw"], fixture["releaseAt"])
-        if entry["label"] == "replace":
-            assert when == replacement_at and entry["proofs"] == 2 and not paid
+        if label == "replace" or (label == "retire" and not ready):
+            assert when < freeze_until and not ready
+            rejected(i, entry["raw"], freeze_until)
+        if label == "queue-payment" and scenario == "freeze-only":
+            assert when == freeze_until
             rejected(i, entry["raw"], when - 1)
-        if entry["label"] == "cancel":
-            rejected(i, entry["raw"], expires)
+        if label == "cancel":
+            rejected(i, entry["raw"], queue_expiry)
             # A fork can replace the queued payment but keep this nonce and both keys.
-            key = (sender, Bytes32((7).to_bytes(32, "big")))
+            key = (sender, Bytes32(word(7)))
             saved = state.storage[key]
             assert saved == int.from_bytes(queued, "big") != 0
             try:
@@ -181,111 +210,126 @@ def check_guardian(fixture, state, env, sender, guardian, module, recipient):
                 rejected(i, entry["raw"], when)
             finally:
                 state.storage[key] = saved
-        if decision:
-            label = entry["label"]
-            assert not entry["required"] and int(entry["delay"]) == (2 * 86400 if dual else 0)
-            assert entry["frozen"] == (label in ("vote", "early", "too-soon"))
-            assert entry["revert"] == (label == "too-soon")
-            assert entry["voting"] == (label in ("vote", "too-soon", "recover"))
-            assert entry["proofs"] == 1 + int(dual and label in ("retire", "release"))
-            if entry["voting"]:
-                assert tx.frames[-1].to == module and tx.frames[-1].data[4:] == encoded
-            if label == "vote":
-                opens = when + int(entry["delay"])
-                fallback = opens + RECOVERY_DELAY
-            if label in ("retire", "early"):
-                assert when == opens if dual else when == opens + 1
-                if dual:
-                    rejected(i, entry["raw"], opens - 1)
-                if early:
-                    rejected(i, entry["raw"], fallback)
-            if label == "too-soon":
-                assert when == fallback - 1
-            if label == "recover":
-                assert (opens < when < fallback) if early else (when == fallback)
+        if label in ("approve", "retire"):
+            named = proposal if ready else bytes(32)
+            assert tx.frames[-1].data == (
+                keccak256(b"decideRecovery(address,uint256,bytes32,uint96,bool)")[:4]
+                + module.rjust(32, b"\0") + word(before[4]) + named + word(ready or freeze_until)
+                + word(int(label == "approve"))
+            )
+            if label == "approve":
+                assert before[6] >> 241 == 1 and ready <= when < ready + RECOVERY_WINDOW
+                second = tx.frames[-2].data[:4] == keccak256(b"rotateApproval(bytes32)")[:4]
+                assert second == (scenario == "approver")
+                rejected(i, entry["raw"], ready + RECOVERY_WINDOW)
+            elif ready:
+                assert when < ready
+        if label in ("required-key", "too-soon", "recover"):
+            assert when == ready - int(label == "too-soon")
+            assert before[6] >> 241 == int(label == "required-key")
+            if label == "required-key":
+                # Replay the next owner-side approval before this guardian-only attempt.
+                # Neither proxy nonce nor replacement terms depend on the failed guardian call.
+                raw_approval = fixture["transactions"][i]["raw"]
+                rejected(i, raw_approval, ready - 1)
+                exact, valid, events = execute(i, decode_transaction(unhex(raw_approval)), ready)
+                assert all(int(fr.status) == 1 for fr in valid.frame_receipts)
+                assert [int.from_bytes(log.topics[1], "big") for log in events] == [7, 8]
+                now = TransactionState(parent=exact.state)
+                assert [int(get_storage(now, sender, Bytes32(word(n)))) for n in (0, 5)] == [owner, approval]
+            elif label == "recover":
                 # A valid guardian transaction can still have a failed recovery call.
-                _, late, late_logs = execute(i, tx, fallback + RECOVERY_WINDOW)
+                _, late, late_logs = execute(i, tx, ready + RECOVERY_WINDOW)
                 assert not late_logs and [int(fr.status) for fr in late.frame_receipts] == [1, 1, 1, 0]
         current, receipt, logs = execute(i, tx, when)
-        if entry["label"] == "freeze":
-            # Expiry prevents release but leaves the last digest in storage until cleared.
-            assert queued != bytes(32) and when < expires
-            _, _, expired_logs = execute(i, tx, expires)
-            assert expired_logs == logs
-            replacement_at = when + max(int(entry["delay"]), RECOVERY_DELAY + RECOVERY_WINDOW)
-        if entry["label"] in ("replace", "recover"):
-            replacement_at = 0
+        if label in ("freeze", "refreeze"):
+            assert freeze_until == 0 and before[5]
+            freeze_until = when + 7 * 86400
+            if before[7]:
+                # The queued digest remains stored after expiry. The freeze clock starts at inclusion.
+                assert when < queue_expiry
+                _, _, late = execute(i, tx, queue_expiry)
+                assert len(late) == 1 and late[0].topics == logs[0].topics
+                assert late[0].data == word(queue_expiry + 7 * 86400)
+        elif label in ("approve", "recover"):
+            freeze_until = min(freeze_until, when)
+        elif label in ("retire", "rearm", "replace", "remove"):
+            freeze_until = 0
         frames = receipt.frame_receipts
         status = [int(fr.status) for fr in frames]
         gas = [(int(fr.gas_used.execution), int(fr.gas_used.state)) for fr in frames]
         print(entry["label"], status, gas, flush=True)
         assert receipt.payer == tx.sender
-        expected = [2] if entry["app"] == "queueProtected" else kinds.get(entry["label"], [])
+        expected = [2] if label.startswith("queue") or label == "second-request" else kinds.get(label, [])
         assert [int.from_bytes(log.topics[1], "big") for log in logs] == expected
         for log, kind in zip(logs, expected):
             assert len(log.topics) == 3 and log.topics[0] == GUARDIAN_ACTIVITY and len(log.data) == 32
+            request = unhex(entry["digest"])
             if kind == 2:
-                queued = unhex(entry["queued"])
-                expires = int(entry["readyAt"]) + 7 * 86400
-            if kind == 6:
-                proposal = log.topics[2]
-                assert proposal != bytes(32)
-            request = queued if kind in (2, 4, 5) else proposal if kind >= 6 else unhex(entry["digest"])
+                request = unhex(entry["queued"])
+                assert request != bytes(32) and int(entry["readyAt"]) == when + 2 * 86400
+            elif kind in (4, 5):
+                request = queued
+            elif kind >= 6:
+                request = proposal if ready else bytes(32)
             assert log.topics[2] == request
-            detail = {1: int(entry["delay"]), 2: int(entry["readyAt"]), 9: 1}.get(kind, 0)
-            if kind == 6:
-                detail = fallback if decision else when + RECOVERY_DELAY
-            assert int.from_bytes(log.data, "big") == detail
-            if kind == 7:
-                assert proposal == unhex(entry["consent"])
+            detail = {1: int(entry["delay"]), 2: int(entry["readyAt"]), 5: freeze_until, 6: ready, 9: before[4]}
+            assert int.from_bytes(log.data, "big") == detail.get(kind, 0)
         assert status == [1] * (entry["proofs"] + 2 + (int(entry["nonce"]) == 2)) + [int(not entry["revert"])]
         view = TransactionState(parent=current.state)
         def slot(index, addr=sender):
-            return int(get_storage(view, addr, Bytes32(index.to_bytes(32, "big"))))
+            return int(get_storage(view, addr, Bytes32(word(index))))
         assert get_account(view, tx.sender).nonce == int(entry["nonce"])
         assert slot(0, tx.sender) == int(entry["expectedOwner"], 16)
         assert slot(1, tx.sender) & (2**64 - 1) == int(entry["rotation"])
-        assert slot(1) >> 160 == replacement_at
+        assert slot(1) >> 160 == int(entry["freezeUntil"]) == freeze_until
+        assert entry["frozen"] == (when < freeze_until)
         assert slot(3) == int(entry["module"], 16)
         assert slot(4) == int(entry["epoch"])
         assert slot(5) == int(entry["approval"], 16)
         assert slot(6) & (2**64 - 1) == int(entry["index"])
         assert slot(6) >> 64 & (2**48 - 1) == int(entry["delay"])
         assert slot(6) >> 112 & (2**128 - 1) == int(entry["singleFee"])
-        assert slot(6) >> 240 == (int(entry["required"]) << 1 | int(entry["frozen"]))
+        assert slot(6) >> 240 == int(entry["required"]) << 1
         assert slot(7) == int(entry["queued"], 16)
         assert slot(8) == int(entry["readyAt"])
-        assert slot(9) == int(entry["consent"], 16)
-        if decision and label == "vote":
-            # The wallet must be able to reconstruct the exact request from the module.
-            assert proposal == unhex(fixture["proposal"])
-            assert epoch == slot(4) == 1 and slot(6) >> 240 == 1
+        assert slot(9) == 0
+        if label in ("freeze", "refreeze"):
+            assert slot(7) == slot(8) == 0
+            assert slot(int.from_bytes(keccak256(word(before[4]) + word(7)), "big"), module) == 1
+        if label == "during-notice":
+            assert when < ready and not freeze_until and int(entry["paid"]) == 17
+        if label == "vote":
+            assert epoch == slot(4)
+            if scenario == "timeout-dual":
+                assert before[7] and before[8] > when and not freeze_until
             assert slot(2, module) == int.from_bytes(guardian, "big")
             assert [slot(n, module) for n in (3, 4, 5)] == [owner, approval, salt]
-            assert slot(6, module) == (rotation | index << 64 | opens << 128)
-            status_key = keccak256(proposal + (1).to_bytes(32, "big"))
-            assert slot(int.from_bytes(status_key, "big"), module) == (1 | fallback << 160)
-        if decision and label == "too-soon":
-            assert all(slot(n) == state.get_storage(sender, Bytes32(n.to_bytes(32, "big"))) for n in range(10))
-        if decision and label in ("recover", "retire"):
-            assert slot(4) == 2 and slot(6) >> 240 == slot(7) == slot(8) == slot(9) == 0
-            assert slot(3) == (int.from_bytes(module, "big") if dual and not retiring else 0)
-            if not retiring:
-                assert slot(0) == owner and slot(5) == approval
-        if entry["label"] == "recover":
-            assert slot(0) == int(fixture["restoredOwner"], 16)
-            if not decision:
-                assert slot(3) == (0 if birth else int.from_bytes(module, "big"))
-        if entry["label"] == "consent":
-            assert int(entry["rotation"]) == (9 if fixture["scenario"] == "owner" else 8)
-        if entry["label"] == "cancel":
+            assert slot(6, module) == (rotation | index << 64)
+            status_key = keccak256(proposal + word(1))
+            assert slot(int.from_bytes(status_key, "big"), module) == (1 | ready << 160)
+        if entry["voting"] and (entry["revert"] or label == "vote"):
+            # A notice may only change the module. It cannot freeze spending or discard a queued payment.
+            assert [slot(n) for n in range(10)] == before
+        if label in ("approve", "recover"):
+            recovered = [log for frame in frames for log in frame.logs if log.address == module]
+            assert len(recovered) == 1 and list(recovered[0].topics) == [
+                keccak256(b"Recovered(bytes32,bytes32)"), proposal, word(owner),
+            ]
+        if label in ("recover", "approve", "retire"):
+            assert slot(4) == before[4] + 1 and slot(7) == slot(8) == 0
+            assert slot(3) == (int.from_bytes(module, "big") if before[5] and label != "retire" else 0)
+            if label == "retire":
+                assert slot(6) >> 240 == 0 and bool(slot(5)) == bool(before[5])
+            else:
+                assert (slot(0), slot(5)) == (owner, approval)
+                assert slot(1) & (2**64 - 1) == rotation and slot(6) & (2**64 - 1) == index
+                assert slot(6) >> 64 == (before[6] >> 64 if approval else 0)
+        if label == "cancel":
             assert slot(5) and slot(7) == slot(8) == 0
-        if entry["label"] == "replace":
+        if label == "replace":
             assert slot(3) == int.from_bytes(REPLACEMENT, "big") and slot(4) == 2
-            assert slot(5) and slot(7) == slot(8) == slot(9) == 0
-            # Only the freeze flag and approval rotation change in the packed policy.
-            frozen_policy = int(state.get_storage(sender, Bytes32((6).to_bytes(32, "big"))))
-            assert slot(6) == (frozen_policy ^ (1 << 240)) + 1
+            assert slot(5) and slot(7) == slot(8) == 0 and slot(6) == before[6] + 1
             assert slot(2, REPLACEMENT) == 0x43 and slot(2, module) == int.from_bytes(guardian, "big")
         paid += int(entry["paid"])
         assert get_account(view, recipient).balance == paid
@@ -297,10 +341,10 @@ def check_guardian(fixture, state, env, sender, guardian, module, recipient):
                 assert remaining[payer] == new_balance
             remaining[payer] = new_balance
         state.apply(extract_block_diff(current.state))
-    assert paid == (60 if required else 11)
-    if dual:
+    assert paid == (60 if required_dual else {"freeze-only": 14, "required-solo": 28}.get(scenario, 11))
+    if protected:
         assert slot(5) and slot(6) >> 64 & (2**48 - 1) == 2 * 86400
-    elif not replacing:
+    else:
         assert slot(3) == slot(5) == slot(6) == 0
 
 
