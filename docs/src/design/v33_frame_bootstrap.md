@@ -156,9 +156,9 @@ completion emits kind 8. A rejection emits kind 9.
 ## Prepaid fees on 5757
 
 The four V33 host dependencies use zkOS
-`1f44f31477d409b53adc017ac59673550b6f7eb6` for 5757 development qualification.
+`8b4507a7802c3c0e6e6a5153bcc4cdb61dc5260a` for 5757 development qualification.
 This revision includes the SHA-aware runner and pins the priced Linux guest
-at `34194ed65f27c15beb460c536b4ee3474fdb641d`. The Docker image and
+at `1e725bffd274682bc04ea9de2c09510586dde291`. The Docker image and
 release binaries select the 5757 host. For a local sequencer or external node,
 use `--features zk_os_api_0_5_6/zksys-5757`. Run
 `python3 scripts/check-v33-frame-fee-overlay.py` to verify the locked
