@@ -82,6 +82,23 @@ filter. Test the indexed route through the intended proxy before enabling it
 for users. Replace the qualification image with the matching official release
 after it includes this API and passes the same checks.
 
+After indexing, check a distinct payment amount on a fresh recipient. From
+this directory, export `ZKSYS_CHAIN`, `ZKSYS_HOST` and `ZKSYS_PUBLIC_RPC` from
+`mainnet.env` and the four `ZKSYS_GENESIS_*` and `ZKSYS_CHECKPOINT_*` values
+above. Only public endpoints and identifiers are needed. Give it the recipient and **one exact payment amount in wei**.
+It reads the first page by address before looking up the discovered transaction.
+
+```sh
+RECIPIENT="$TEST_RECIPIENT" AMOUNT_WEI="$TEST_PAYMENT_WEI" python3 -B check_activity.py
+```
+
+The check requires a unique payment on that page, an unchanged outer
+transaction with zero value and a matching native log in a successful,
+finalized receipt. Keep the reported hash out of Pali. Open a clean watch-only
+profile on each wallet platform, verify the amount and direction in Activity,
+then open the row and compare its hash with the report. Refresh to check for
+duplicates. Keep live wallet rollout on hold until both paths pass.
+
 Follow [Token metadata](TOKEN-METADATA.md) after indexing to check or import approved ERC-20 icons. No token addresses or administrator credentials are supplied by the normal stack.
 
 Run the offline regression tests from this directory with `python3 -B -m unittest discover`. Docker Compose is required for profile checks.
