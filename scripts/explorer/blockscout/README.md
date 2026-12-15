@@ -13,7 +13,7 @@ Use a fresh database per v33 genesis. Both profiles use Ethereum JSON-RPC and th
 
 Build locally for the target architecture. Compose uses these local tags with pulling disabled.
 
-Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/459a82ca944ccf28c4f7974e6dcce0cb4ff96b7c). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-459a82ca944c` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
+Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/fda4b001568491b9ac6dfad53f5485bb2f8d7f2a). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-fda4b0015684` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
 
 Build [the unmodified frontend](https://github.com/blockscout/frontend/tree/f06ca43cbb8fd68618e19e8cde710e61ffb0efbc) from its checkout.
 
@@ -66,6 +66,21 @@ proofs and skipped actions have no EVM call. Use the receipt for committed
 logs and fee amounts.
 
 Verify the public RPC against the same identifiers before exposing the proxy through TLS. Check a pending and confirmed Frame in the account API and the receipt in `/api/eth-rpc`. A Frame with multiple external targets must have no invented contract creation address. Confirm the parent links, token metadata and contract addresses against the new deployment before advertising them.
+
+### Native Frame history
+
+For v33 qualification, query the private backend's Etherscan API with
+`module=account&action=txlist&address=<account>&frame_transfers=1`.
+Check a recipient who appears only in a successful type-6 Frame's EIP-7708 log.
+The transaction must appear once with the original payer and outer value.
+Compare the matching `nativeTransfers` entries with the receipt by log index,
+endpoints and raw value in wei. A recipient of SYS or TSYS may also receive an
+ERC-20 token in the same transaction. Check the two movements separately.
+
+A response with no `nativeTransfers` field does not confirm support for the
+filter. Test the indexed route through the intended proxy before enabling it
+for users. Replace the qualification image with the matching official release
+after it includes this API and passes the same checks.
 
 Follow [Token metadata](TOKEN-METADATA.md) after indexing to check or import approved ERC-20 icons. No token addresses or administrator credentials are supplied by the normal stack.
 

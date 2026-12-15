@@ -129,4 +129,8 @@ class MetadataTests(unittest.TestCase):
 
     def test_publisher_matches_build(self):
         self.assertIn("revision=" + publisher.REVISION, (HERE / "build-backend.sh").read_text().splitlines())
+        image = f"local/zksys-blockscout:12.1.0-v33-{publisher.REVISION[:12]}"
+        self.assertIn(f"image: {image}", (HERE / "compose.yaml").read_text())
+        self.assertIn(image, (HERE / "README.md").read_text())
+        self.assertIn(publisher.REVISION, (HERE / "TOKEN-METADATA.md").read_text())
         self.assertTrue((HERE / "assets/zksys-token-icon.svg").is_file())
