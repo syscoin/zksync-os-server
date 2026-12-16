@@ -124,6 +124,7 @@ impl<S, P: ProcessRawEvents> StartResolver<S, P> {
             provider,
             address,
             next_block,
+            scanned_anchor: None,
             end_block,
             max_blocks_to_process,
             block_boundary,
@@ -154,6 +155,8 @@ pub struct L1Watcher<P> {
     provider: NodeProvider,
     address: ValueOrArray<Address>,
     next_block: BlockNumber,
+    /// SYSCOIN: Empty confirmed windows need an anchor because a reorg can add a log behind the cursor.
+    scanned_anchor: Option<(BlockNumber, B256)>,
     /// `Some(eb)` makes the watcher exit `run` once `next_block > eb`. `None` runs forever.
     end_block: Option<BlockNumber>,
     max_blocks_to_process: u64,
@@ -177,6 +180,7 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
             provider,
             address,
             next_block,
+            scanned_anchor: None,
             end_block,
             max_blocks_to_process: config.max_blocks_to_process,
             block_boundary: BlockBoundary::Confirmed {
@@ -248,7 +252,13 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         certified: Option<(u64, B256)>,
         linked: bool,
     ) -> Result<(), L1WatcherError> {
-        let mut uncached = self.block_boundary == BlockBoundary::RequiredFinalized;
+        let guarded_scan = matches!(self.block_boundary, BlockBoundary::Confirmed { .. })
+            && self.processor.anchor_confirmed_scan();
+        let mut uncached = self.block_boundary == BlockBoundary::RequiredFinalized || guarded_scan;
+        if !linked && let Some(anchor) = self.scanned_anchor {
+            // SYSCOIN: A replaced empty block has no delivered event for the processor to anchor.
+            require_anchor(&self.provider, anchor).await?;
+        }
         if !linked && let Some(anchor) = self.processor.delivered_block() {
             // The new head may have moved behind the scan cursor. Check even on idle polls.
             require_anchor(&self.provider, anchor).await?;
@@ -261,9 +271,24 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
             // Inspect up to `self.max_blocks_to_process` blocks at a time
             let to_block = cap.min(from_block + self.max_blocks_to_process - 1);
 
+            if guarded_scan && let Some(anchor) = self.scanned_anchor {
+                // SYSCOIN: Catch a fork between windows of the same poll, before any more
+                // events can advance a monotone local frontier.
+                require_anchor(&self.provider, anchor).await?;
+            }
+            let window_anchor = if guarded_scan {
+                Some(read_canonical_anchor(&self.provider, to_block).await?)
+            } else {
+                None
+            };
+
             let events = self
                 .extract_logs_from_l1_blocks(from_block, to_block, uncached)
                 .await?;
+            if let Some(anchor) = window_anchor {
+                // SYSCOIN: The fork must not change while an empty getLogs response is in flight.
+                require_anchor(&self.provider, anchor).await?;
+            }
             if let Some(certified) = certified
                 && let ValueOrArray::Value(address) = self.address
                 && self.processor.event_signatures().matches(
@@ -332,6 +357,17 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
                 cap = cap.min(confirmed);
                 delay = (delay * 2).min(Duration::from_secs(30));
                 continue;
+            }
+            if let Some(anchor) = window_anchor {
+                if through != to_block {
+                    return Err(L1WatcherError::Other(anyhow::anyhow!(
+                        "confirmed scan ended before its canonical anchor"
+                    )));
+                }
+                // SYSCOIN: Processing can wait for another service. Recheck before publishing the
+                // cursor, then retain this hash for a quiet same-height reorg.
+                require_anchor(&self.provider, anchor).await?;
+                self.scanned_anchor = Some(anchor);
             }
             delay = INITIAL_BACKOFF;
             METRICS.most_recently_scanned_l1_block[&self.processor.name()].set(through);
@@ -410,6 +446,20 @@ pub(crate) async fn canonical_hash(
     }
 }
 
+async fn read_canonical_anchor(
+    provider: &NodeProvider,
+    height: BlockNumber,
+) -> Result<(BlockNumber, B256), L1WatcherError> {
+    let mut delay = Duration::from_millis(200);
+    loop {
+        if let Some(hash) = canonical_hash(provider, height).await? {
+            return Ok((height, hash));
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(10));
+    }
+}
+
 // SYSCOIN: an absent block is inconclusive. Only a different canonical hash
 // warrants stopping a pipeline that cannot roll back its published prefix.
 pub(crate) async fn require_anchor(
@@ -464,6 +514,63 @@ pub enum L1WatcherError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy::network::EthereumWallet;
+    use alloy::primitives::U256;
+    use alloy::providers::ProviderBuilder;
+    use alloy::transports::mock::Asserter;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zksync_os_contract_interface::IExecutor::BlockExecution;
+
+    struct ConfirmedExecutionProbe(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl ProcessRawEvents for ConfirmedExecutionProbe {
+        fn name(&self) -> &'static str {
+            "block_execution"
+        }
+
+        fn event_signatures(&self) -> alloy::rpc::types::Topic {
+            BlockExecution::SIGNATURE_HASH.into()
+        }
+
+        fn anchor_confirmed_scan(&self) -> bool {
+            true
+        }
+
+        async fn process_raw_event(
+            &mut self,
+            provider: &NodeProvider,
+            log: Log,
+        ) -> Result<(), L1WatcherError> {
+            require_anchor(
+                provider,
+                log.block_number
+                    .zip(log.block_hash)
+                    .expect("mined test log"),
+            )
+            .await?;
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn block(number: u64, hash: B256) -> alloy::rpc::types::Block {
+        let mut block: alloy::rpc::types::Block = Default::default();
+        block.header.inner.number = number;
+        block.header.hash = hash;
+        block
+    }
+
+    fn config() -> L1WatcherConfig {
+        L1WatcherConfig {
+            max_blocks_to_process: 5,
+            confirmations: 2,
+            poll_interval: Duration::from_secs(1),
+            finalized_poll_interval: Duration::from_secs(1),
+            logs_cache_capacity: 0,
+        }
+    }
 
     #[test]
     fn only_a_direct_child_can_skip_the_delivery_check() {
@@ -475,5 +582,96 @@ mod tests {
         assert!(!extends(previous, 10, parent));
         assert!(!extends(previous, 9, parent));
         assert!(!extends(None, 11, parent));
+    }
+
+    #[tokio::test]
+    async fn confirmed_execution_detects_quiet_same_height_orphan() {
+        let calls = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(calls.clone()),
+        )
+        .await
+        .unwrap();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let mut scan = L1Watcher::new_confirmed(
+            config(),
+            provider,
+            Address::ZERO.into(),
+            100,
+            None,
+            ConfirmedExecutionProbe(delivered.clone()),
+        );
+        let old = B256::repeat_byte(10);
+        let replacement = B256::repeat_byte(11);
+        let event = BlockExecution {
+            batchNumber: U256::from(7),
+            batchHash: B256::ZERO,
+            commitment: B256::ZERO,
+        };
+        let log = Log {
+            inner: alloy::primitives::Log {
+                address: Address::ZERO,
+                data: event.encode_log_data(),
+            },
+            block_number: Some(100),
+            block_hash: Some(old),
+            log_index: Some(0),
+            ..Default::default()
+        };
+        calls.push_success(&block(100, old));
+        calls.push_success(&vec![log]);
+        calls.push_success(&block(100, old));
+        calls.push_success(&block(100, old));
+        calls.push_success(&block(100, old));
+        scan.poll(100, None, true).await.unwrap();
+        assert_eq!(scan.next_block, 101);
+        assert_eq!(delivered.load(Ordering::SeqCst), 1);
+        assert!(calls.read_q().is_empty());
+
+        // SYSCOIN: A linked idle head incurs no extra RPC. A missed notification with the
+        // same canonical prefix verifies one header and keeps the cursor.
+        scan.poll(100, None, true).await.unwrap();
+        calls.push_success(&block(100, old));
+        scan.poll(100, None, false).await.unwrap();
+        assert!(calls.read_q().is_empty());
+
+        // SYSCOIN: There is no later execution event to make the cursor revisit block 100.
+        calls.push_success(&block(100, replacement));
+        let err = scan.poll(100, None, false).await.unwrap_err();
+        assert!(err.to_string().contains("reconcile before restart"));
+        assert_eq!(scan.next_block, 101);
+        assert_eq!(delivered.load(Ordering::SeqCst), 1);
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmed_scan_rejects_fork_during_empty_log_read() {
+        let calls = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(calls.clone()),
+        )
+        .await
+        .unwrap();
+        let mut scan = L1Watcher::new_confirmed(
+            config(),
+            provider,
+            Address::ZERO.into(),
+            100,
+            None,
+            ConfirmedExecutionProbe(Arc::new(AtomicUsize::new(0))),
+        );
+        calls.push_success(&block(100, B256::repeat_byte(10)));
+        calls.push_success(&Vec::<Log>::new());
+        calls.push_success(&block(100, B256::repeat_byte(11)));
+        let err = scan.poll(100, None, true).await.unwrap_err();
+        assert!(err.to_string().contains("reconcile before restart"));
+        assert_eq!(scan.next_block, 100);
+        assert!(calls.read_q().is_empty());
     }
 }

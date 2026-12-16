@@ -73,6 +73,12 @@ pub trait ProcessRawEvents: Send + Sync + 'static {
         None
     }
 
+    /// SYSCOIN: Confirmed execution and revert scans must retain even an empty window: a fork can
+    /// insert an event behind the cursor without producing a later matching log.
+    fn anchor_confirmed_scan(&self) -> bool {
+        false
+    }
+
     /// Invoked each time a new log matching the filter is found.
     ///
     /// `provider` is the settlement-layer provider the [`L1Watcher`](crate::L1Watcher) used to
@@ -155,6 +161,10 @@ where
         ProcessL1Event::delivered_block(self)
     }
 
+    fn anchor_confirmed_scan(&self) -> bool {
+        ProcessL1Event::anchor_confirmed_scan(self)
+    }
+
     async fn process_raw_event(
         &mut self,
         provider: &NodeProvider,
@@ -208,6 +218,11 @@ pub trait ProcessL1Event {
     /// SYSCOIN: downstream consumers cannot replace events that already entered a local block.
     fn delivered_block(&self) -> Option<(u64, B256)> {
         None
+    }
+
+    /// SYSCOIN: Retain and verify the hash of each scanned confirmed window, including empty ones.
+    fn anchor_confirmed_scan(&self) -> bool {
+        false
     }
 
     /// Invoked each time a new event is found.
