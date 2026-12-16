@@ -169,9 +169,16 @@ canonical chain into RocksDB from genesis upward using the node replay storage f
 
 ## CLI
 
-The recovery utility binary is `replay_archive_recovery`.
+Run `replay_archive_recovery` from the Server repository root. GCS downloads and GCP KMS
+decryption require Cargo's `--features gcp` before the `--` separator. The default build
+supports local files, S3 and age identities.
 
-Download archive objects:
+You can restart an interrupted download with the same source and output directory.
+The downloader skips files already present at each block number and hash. Use a new
+output directory when switching replicas, especially if they encrypt records with
+different keys.
+
+Download archive objects
 
 ```bash
 cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
@@ -195,7 +202,7 @@ Download archive objects from GCS using Application Default Credentials. The cal
 `storage.objects.list` and `storage.objects.get` on the bucket:
 
 ```bash
-cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
+cargo run -p zksync_os_replay_archive --features gcp --bin replay_archive_recovery -- \
   download \
   --gcs-bucket-base-url my-replay-archive \
   --output-root ./replay_archive_downloaded
@@ -206,7 +213,7 @@ identity federation, point ADC at the external-account configuration before star
 
 ```bash
 GOOGLE_APPLICATION_CREDENTIALS=./wif-credentials.json \
-cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
+cargo run -p zksync_os_replay_archive --features gcp --bin replay_archive_recovery -- \
   download \
   --gcs-bucket-base-url my-replay-archive \
   --output-root ./replay_archive_downloaded
@@ -214,15 +221,21 @@ cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
 
 For local testing, initialize local ADC with `gcloud auth application-default login`.
 
-Rebuild replay RocksDB from a KMS-encrypted archive (the primary mode for our deployments). The
-caller needs `cloudkms.cryptoKeyVersions.useToDecrypt` on the key version. ADC requires no
-credential CLI flags:
+For recovery, set `--replay-db-path` to `<general.rocks_db_path>/block_replay_wal` on the
+offline destination. The examples use the default storage root `./db/node1`. Use a fresh WAL
+directory and supply the trusted anchor number and hash. If the database rebuild
+stops partway through, start the rebuild in another empty directory. The importer
+rejects records that already exist.
+
+Rebuild replay RocksDB from a KMS-encrypted archive. The caller needs
+`cloudkms.cryptoKeyVersions.useToDecrypt` on the key version. Supply the full KMS key version
+resource name. ADC requires no credential CLI flags.
 
 ```bash
-cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
+cargo run -p zksync_os_replay_archive --features gcp --bin replay_archive_recovery -- \
   recover-rocksdb \
   --input-root ./replay_archive_downloaded \
-  --replay-db-path ./db/block_replay_wal \
+  --replay-db-path ./db/node1/block_replay_wal \
   --anchor-block-number 123 \
   --anchor-block-hash 0x... \
   --kms-key-version projects/../locations/../keyRings/../cryptoKeys/../cryptoKeyVersions/..
@@ -239,7 +252,7 @@ Rebuild replay RocksDB from an unencrypted archive:
 cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
   recover-rocksdb \
   --input-root ./replay_archive_downloaded \
-  --replay-db-path ./db/block_replay_wal \
+  --replay-db-path ./db/node1/block_replay_wal \
   --anchor-block-number 123 \
   --anchor-block-hash 0x...
 ```
@@ -250,7 +263,7 @@ For age-X25519-encrypted archives, pass the age identity file to `recover-rocksd
 cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
   recover-rocksdb \
   --input-root ./replay_archive_downloaded \
-  --replay-db-path ./db/block_replay_wal \
+  --replay-db-path ./db/node1/block_replay_wal \
   --anchor-block-number 123 \
   --anchor-block-hash 0x... \
   --identity-file ./replay-archive.key
@@ -264,13 +277,10 @@ REPLAY_ARCHIVE_AGE_SECRET_KEY='AGE-SECRET-KEY-...' \
 cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
   recover-rocksdb \
   --input-root ./replay_archive_downloaded \
-  --replay-db-path ./db/block_replay_wal \
+  --replay-db-path ./db/node1/block_replay_wal \
   --anchor-block-number 123 \
   --anchor-block-hash 0x...
 ```
-
-`--replay-db-path` must point to the `block_replay_wal` RocksDB directory, not the parent node
-storage directory.
 
 ## Node Configuration
 
@@ -313,7 +323,7 @@ configured credentials file, `endpoint` overrides S3 API endpoint for S3-compati
 providers, and `region` is used as the first region provider before falling back to the SDK
 defaults and then `auto`.
 
-GCS archive with GCP KMS encryption (the primary mode for our deployments):
+Build the node with `--features gcp` to use GCS or GCP KMS. This example uses both.
 
 ```yaml
 replay_archive:
