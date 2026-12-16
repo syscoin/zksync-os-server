@@ -140,6 +140,18 @@ async fn wait_for_rebuild_to_reach_tip(
     .await
 }
 
+// SYSCOIN: RPC can answer before WAL replay restores the sender's nonce.
+// Wait for the previous L2 tip before submitting a fresh liveness probe.
+async fn confirm_tx_after_replay(tester: &Tester, tip: u64) -> anyhow::Result<()> {
+    wait_for_rebuild_to_reach_tip(tester, tip).await?;
+    let receipt = send_throwaway_tx(tester).await?;
+    anyhow::ensure!(
+        receipt.block_number.is_some_and(|number| number > tip),
+        "expected a new L2 block after replaying block {tip}"
+    );
+    Ok(())
+}
+
 fn make_reverter_config(stopped: &StoppedTester) -> anyhow::Result<SignerConfig> {
     let chain_id = stopped
         .config()
@@ -649,8 +661,7 @@ async fn revert_l1_commits_without_rebuild_leaves_local_blocks_intact(
 
     let reverted = stopped.start_with_config(revert_config).await?;
 
-    // Confirm the node is alive.
-    send_throwaway_tx(&reverted).await?;
+    confirm_tx_after_replay(&reverted, tip_block).await?;
 
     // Local blocks must be unchanged: tip hash identical to pre-revert snapshot.
     let tip_hash_after = block_hash(&reverted, tip_block).await?;
@@ -698,6 +709,7 @@ async fn revert_l1_commits_without_rebuild_is_idempotent_on_restart(
     // Fetch the commit tx hash of batch 1 for the revert guard.
     let batch1_commit_tx_hash = fetch_on_chain_batch_commit_tx_hash(&tester, 1).await?;
 
+    let tip_block = tester.l2_provider.get_block_number().await?;
     let stopped = tester.stop().await?;
     let reverter_signer = make_reverter_config(&stopped)?;
     let mut revert_config = stopped.config().clone();
@@ -724,8 +736,7 @@ async fn revert_l1_commits_without_rebuild_is_idempotent_on_restart(
     let stopped2 = first_reverted.stop().await?;
     let second = stopped2.start_with_config(revert_config).await?;
 
-    // Confirm the node started cleanly and is alive.
-    send_throwaway_tx(&second).await?;
+    confirm_tx_after_replay(&second, tip_block).await?;
 
     Ok(())
 }
