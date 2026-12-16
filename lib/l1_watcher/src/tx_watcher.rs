@@ -1787,4 +1787,10 @@ mod tests {
         assert!(mock.read_q().is_empty());
         assert_eq!(rx.try_iter().count(), 0);
     }
+
+    // SYSCOIN: Exercise the real priority pool handoff without a multivm node build.
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/priority_reorg_control.test.rs"
+    ));
 }

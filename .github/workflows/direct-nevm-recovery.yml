@@ -58,7 +58,7 @@ jobs:
       - name: Check the assembled host lock
         run: |
           # SYSCOIN: Pin the complete host lock, including the finalized-priority watcher test transport.
-          echo "64a4fd16316bcdbef38eeb402521ba3c49a68c09eda7e8db3d570fd9348d9219  Cargo.lock" | sha256sum --check
+          echo "1bc2fd3b2f2202bb153cc2451c5983272b037011c8a5cdd86439807f91ddb146  Cargo.lock" | sha256sum --check
           echo "a3c50de6e6a4b5050c5ccb2345ae8513766a96a3111e8b3ff21762891fd21627  loadbase/Cargo.lock" | sha256sum --check
       - name: Qualify selected recovery and local replay controls
         shell: bash
