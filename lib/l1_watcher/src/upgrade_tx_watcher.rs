@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
-use crate::watcher::{L1WatcherError, StartResolver};
+use crate::watcher::{L1WatcherError, StartResolver, require_anchor};
 use crate::{EventSink, L1WatcherConfig, ProcessL1Event, util};
 use alloy::primitives::{Address, B256, BlockNumber, ChainId, U256};
 use alloy::providers::Provider;
@@ -24,6 +25,8 @@ use zksync_os_contract_interface::ISettlementLayerV31Upgrade::ISettlementLayerV3
 /// The constant value is higher than for other watchers, since we're looking for rare/specific events
 /// and we don't expect a lot of results.
 const UPGRADE_DATA_LOOKBEHIND_BLOCKS: u64 = 2_500_000;
+// SYSCOIN: Future upgrades can wait for hours; this bounds reorg detection without per-block RPCs.
+const UPGRADE_WAIT_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 fn decode_upgrade_init(calldata: &[u8]) -> anyhow::Result<(U256, Option<L2CanonicalTransaction>)> {
     if calldata.starts_with(&IDefaultUpgrade::upgradeVerifierOnlyCall::SELECTOR) {
@@ -603,12 +606,19 @@ impl ProcessL1Event for L1UpgradeTxWatcher {
         Some(B256::from(U256::from(self.l2_chain_id)))
     }
 
+    fn anchor_confirmed_scan(&self) -> bool {
+        true
+    }
+
     async fn process_event(
         &mut self,
-        _provider: &NodeProvider,
+        provider: &NodeProvider,
         request: L1UpgradeRequest,
-        _log: Log,
+        log: Log,
     ) -> Result<(), L1WatcherError> {
+        let anchor = log.block_number.zip(log.block_hash).ok_or_else(|| {
+            L1WatcherError::Other(anyhow::anyhow!("upgrade log has no mined block hash"))
+        })?;
         // Since we don't have the old events, current_version might be wrong
         // Update it here to pass related sanity checks
         if self.current_protocol_version
@@ -661,10 +671,16 @@ impl ProcessL1Event for L1UpgradeTxWatcher {
             "detected upgrade transaction to be sent"
         );
 
-        // Wait until the timestamp before sending the upgrade tx, so that it's immediately executable.
-        // TODO: this will block the watcher, so if e.g. a timestamp is set far in the future, and then an event
-        // to override it is emitted, we will not be able to process it.
-        self.wait_until_timestamp(request.timestamp).await;
+        // SYSCOIN: The upgrade data fetch and timestamp wait can outlive the log's fork.
+        // Never publish its transaction when the scheduling block is no longer canonical.
+        // SYSCOIN TODO: A later event on the same canonical chain still queues behind this wait.
+        wait_for_canonical_upgrade(
+            provider,
+            anchor,
+            UPGRADE_WAIT_RECHECK_INTERVAL,
+            self.wait_until_timestamp(request.timestamp),
+        )
+        .await?;
 
         tracing::info!(
             protocol_version = ?upgrade_info.protocol_version(),
@@ -676,6 +692,28 @@ impl ProcessL1Event for L1UpgradeTxWatcher {
 
         Ok(())
     }
+}
+
+async fn wait_for_canonical_upgrade(
+    provider: &NodeProvider,
+    anchor: (BlockNumber, B256),
+    recheck_interval: Duration,
+    wait: impl std::future::Future<Output = ()>,
+) -> Result<(), L1WatcherError> {
+    // SYSCOIN: Do not enter a potentially long wait on an already orphaned request.
+    require_anchor(provider, anchor).await?;
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut wait => break,
+            _ = tokio::time::sleep(recheck_interval) => {
+                // SYSCOIN: A far-future timestamp must not hide an L1 reorg indefinitely.
+                require_anchor(provider, anchor).await?;
+            }
+        }
+    }
+    require_anchor(provider, anchor).await
 }
 
 /// Request for the server to upgrade at a certain timestamp.
@@ -771,9 +809,135 @@ async fn find_l1_block_by_protocol_version(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watcher::L1Watcher;
+    use alloy::network::EthereumWallet;
+    use alloy::providers::ProviderBuilder;
+    use alloy::transports::mock::Asserter;
     use blake2::{Blake2s256, Digest as BlakeDigest};
+    use std::time::Duration;
     use zk_os_api::helpers::set_properties_code;
     use zk_os_basic_system::system_implementation::flat_storage_model::AccountProperties;
+
+    struct NoopUpgradeSink;
+
+    #[async_trait::async_trait]
+    impl EventSink<UpgradeInfo> for NoopUpgradeSink {
+        async fn push(&mut self, _: UpgradeInfo) {}
+    }
+
+    async fn mocked_provider(calls: Asserter) -> NodeProvider {
+        NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(calls),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn block(hash: B256) -> alloy::rpc::types::Block {
+        let mut block: alloy::rpc::types::Block = Default::default();
+        block.header.inner.number = 100;
+        block.header.hash = hash;
+        block
+    }
+
+    #[tokio::test]
+    async fn empty_confirmed_upgrade_window_rechecks_on_quiet_reorg() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let processor = L1UpgradeTxWatcher {
+            l2_chain_id: 5757,
+            provider_l1: provider.clone(),
+            bridgehub_l1: Address::ZERO,
+            bytecode_supplier_address: Address::ZERO,
+            ctm_l1: Address::ZERO,
+            current_protocol_version: ProtocolSemanticVersion::new(0, 33, 0),
+            sink: Box::new(NoopUpgradeSink),
+            max_blocks_to_process: 5,
+        };
+        let config = L1WatcherConfig {
+            max_blocks_to_process: 5,
+            confirmations: 2,
+            poll_interval: Duration::from_secs(1),
+            finalized_poll_interval: Duration::from_secs(1),
+            logs_cache_capacity: 0,
+        };
+        let mut scan =
+            L1Watcher::new_confirmed(config, provider, Address::ZERO.into(), 100, None, processor);
+        let old = B256::repeat_byte(10);
+        let replacement = B256::repeat_byte(11);
+        calls.push_success(&block(old));
+        calls.push_success(&Vec::<Log>::new());
+        calls.push_success(&block(old));
+        calls.push_success(&block(old));
+        scan.poll(100, None, true).await.unwrap();
+        assert!(calls.read_q().is_empty());
+
+        // SYSCOIN: The replacement may add an upgrade behind the cursor without a later log.
+        calls.push_success(&block(replacement));
+        assert!(
+            scan.poll(100, None, false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("reconcile before restart")
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_upgrade_rechecks_its_log_after_wait() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let old = B256::repeat_byte(10);
+        let replacement = B256::repeat_byte(11);
+        let (ready, pending) = tokio::sync::oneshot::channel::<()>();
+        calls.push_success(&block(old));
+        let wait =
+            wait_for_canonical_upgrade(&provider, (100, old), Duration::from_secs(5), async {
+                pending.await.expect("timestamp reached");
+            });
+        tokio::pin!(wait);
+        assert!(matches!(
+            futures::poll!(wait.as_mut()),
+            std::task::Poll::Pending
+        ));
+        calls.push_success(&block(replacement));
+        ready.send(()).unwrap();
+        assert!(
+            wait.await
+                .unwrap_err()
+                .to_string()
+                .contains("reconcile before restart")
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_upgrade_rechecks_while_timestamp_is_far_away() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let old = B256::repeat_byte(10);
+        let replacement = B256::repeat_byte(11);
+        calls.push_success(&block(old));
+        calls.push_success(&block(replacement));
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_canonical_upgrade(
+                &provider,
+                (100, old),
+                Duration::from_millis(1),
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("the old scheduling block must be checked before the timestamp")
+        .unwrap_err();
+        assert!(err.to_string().contains("reconcile before restart"));
+        assert!(calls.read_q().is_empty());
+    }
 
     #[test]
     fn recognizes_registered_verifier_only_cut() {

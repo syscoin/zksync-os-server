@@ -39,6 +39,8 @@ struct ExecuteWatcherState<Finality> {
     finality: Finality,
 }
 
+const CONFIRMED_EXECUTION_WAIT_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+
 impl<Finality: WriteFinality> L1ExecuteWatcher<Finality> {
     pub async fn create_watcher(
         config: L1WatcherConfig,
@@ -168,7 +170,13 @@ impl<Finality: WriteFinality> ExecuteWatcherState<Finality> {
             let wait = self.committed_batch_provider.wait_for_batch(batch_number);
             let discovered_batch = match confirmed_anchor {
                 Some((provider, anchor)) => {
-                    wait_for_canonical_execution(provider, anchor, wait).await?
+                    wait_for_canonical_execution(
+                        provider,
+                        anchor,
+                        wait,
+                        CONFIRMED_EXECUTION_WAIT_RECHECK_INTERVAL,
+                    )
+                    .await?
                 }
                 None => wait.await,
             };
@@ -187,12 +195,25 @@ async fn wait_for_canonical_execution<T>(
     provider: &NodeProvider,
     anchor: (u64, B256),
     wait: impl Future<Output = T>,
+    recheck_interval: Duration,
 ) -> Result<T, L1WatcherError> {
-    let batch = wait.await;
-    // SYSCOIN: A commit may arrive after the execution log's block was replaced. The
-    // ordinary executed frontier has no rollback operation.
-    require_anchor(provider, anchor).await?;
-    Ok(batch)
+    let mut wait = std::pin::pin!(wait);
+    // SYSCOIN: A replaced execution can wait forever for a commit that no longer exists.
+    // Check while waiting, and before publishing the ordinary executed frontier.
+    let mut recheck = tokio::time::interval_at(
+        tokio::time::Instant::now() + recheck_interval,
+        recheck_interval,
+    );
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            batch = &mut wait => {
+                require_anchor(provider, anchor).await?;
+                return Ok(batch);
+            }
+            _ = recheck.tick() => require_anchor(provider, anchor).await?,
+        }
+    }
 }
 
 fn update_executed_finality<Finality: WriteFinality>(
@@ -362,9 +383,12 @@ mod confirmed_scan_tests {
         let (ready, pending) = tokio::sync::oneshot::channel::<u64>();
         let old = B256::repeat_byte(10);
         let replacement = B256::repeat_byte(11);
-        let wait = wait_for_canonical_execution(&provider, (100, old), async {
-            pending.await.expect("batch arrived")
-        });
+        let wait = wait_for_canonical_execution(
+            &provider,
+            (100, old),
+            async { pending.await.expect("batch arrived") },
+            Duration::from_secs(5),
+        );
         tokio::pin!(wait);
         assert!(matches!(
             futures::poll!(wait.as_mut()),
@@ -381,6 +405,65 @@ mod confirmed_scan_tests {
                 .to_string()
                 .contains("reconcile before restart")
         );
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn orphaned_execution_fails_while_commit_is_still_missing() {
+        let calls = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(calls.clone()),
+        )
+        .await
+        .unwrap();
+        let mut replacement: alloy::rpc::types::Block = Default::default();
+        replacement.header.inner.number = 100;
+        replacement.header.hash = B256::repeat_byte(11);
+        calls.push_success(&replacement);
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_canonical_execution(
+                &provider,
+                (100, B256::repeat_byte(10)),
+                std::future::pending::<u64>(),
+                Duration::from_millis(10),
+            ),
+        )
+        .await
+        .expect("periodic canonical check must finish")
+        .unwrap_err();
+        assert!(error.to_string().contains("reconcile before restart"));
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ready_commit_only_checks_anchor_once() {
+        let calls = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(calls.clone()),
+        )
+        .await
+        .unwrap();
+        let mut canonical: alloy::rpc::types::Block = Default::default();
+        canonical.header.inner.number = 100;
+        canonical.header.hash = B256::repeat_byte(10);
+        calls.push_success(&canonical);
+        let batch = wait_for_canonical_execution(
+            &provider,
+            (100, canonical.header.hash),
+            async { 7u64 },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch, 7);
         assert!(calls.read_q().is_empty());
     }
 }

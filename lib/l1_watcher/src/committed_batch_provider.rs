@@ -57,6 +57,14 @@ struct Inner {
 }
 
 impl CommittedBatchProvider {
+    #[cfg(test)]
+    pub(crate) fn empty_for_tests(diamond_proxy_l1: ZkChain<NodeProvider>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(Inner::default())),
+            diamond_proxy_l1,
+        }
+    }
+
     /// Creates a provider, inserts the genesis batch if needed, and eagerly loads the startup
     /// frontier batches used by startup bookkeeping.
     pub async fn new(

@@ -110,6 +110,12 @@ impl<Finality: WriteFinality> ProcessL1Event for L1CommitWatcher<Finality> {
         self.delivered
     }
 
+    // SYSCOIN: A fork can add a commit to an already scanned empty block, behind this
+    // watcher's monotone cursor and without changing the last delivered commit.
+    fn anchor_confirmed_scan(&self) -> bool {
+        true
+    }
+
     async fn process_event(
         &mut self,
         provider: &NodeProvider,
@@ -219,6 +225,97 @@ fn should_skip_historical_commit(
 
 #[cfg(test)]
 mod tests {
+    #[derive(Clone)]
+    struct NoFinality;
+
+    impl zksync_os_storage_api::ReadFinality for NoFinality {
+        fn get_finality_status(&self) -> zksync_os_storage_api::FinalityStatus {
+            unreachable!("an empty commit window does not update finality")
+        }
+
+        fn subscribe(&self) -> tokio::sync::watch::Receiver<zksync_os_storage_api::FinalityStatus> {
+            unreachable!("an empty commit window does not subscribe to finality")
+        }
+    }
+
+    impl zksync_os_storage_api::WriteFinality for NoFinality {
+        fn update_finality_status(
+            &self,
+            _f: impl FnOnce(&mut zksync_os_storage_api::FinalityStatus),
+        ) {
+            unreachable!("an empty commit window does not update finality")
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_confirmed_commit_window_detects_replacement_before_next_commit() {
+        use super::*;
+        use crate::watcher::L1Watcher;
+        use alloy::network::EthereumWallet;
+        use alloy::primitives::{Address, B256};
+        use alloy::providers::ProviderBuilder;
+        use alloy::rpc::types::{Block, Log};
+        use alloy::transports::mock::Asserter;
+        use std::time::Duration;
+
+        let calls = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(calls.clone()),
+        )
+        .await
+        .unwrap();
+        let config = L1WatcherConfig {
+            max_blocks_to_process: 5,
+            confirmations: 2,
+            poll_interval: Duration::from_secs(1),
+            finalized_poll_interval: Duration::from_secs(1),
+            logs_cache_capacity: 0,
+        };
+        let chain = ZkChain::new(Address::ZERO, provider.clone());
+        let processor = L1CommitWatcher {
+            next_batch_number: 7,
+            delivered: None,
+            l1_block_initial_finality_init_at: 99,
+            startup_last_committed_batch: 6,
+            committed_batch_provider: CommittedBatchProvider::empty_for_tests(chain),
+            finality: NoFinality,
+            commit_submitted_rx: None,
+        };
+        let mut scan =
+            L1Watcher::new_confirmed(config, provider, Address::ZERO.into(), 100, None, processor);
+        let block = |hash| {
+            let mut b: Block = Default::default();
+            b.header.inner.number = 100;
+            b.header.hash = hash;
+            b
+        };
+        let old = B256::repeat_byte(10);
+        let replacement = B256::repeat_byte(11);
+        calls.push_success(&block(old));
+        calls.push_success(&Vec::<Log>::new());
+        calls.push_success(&block(old));
+        calls.push_success(&block(old));
+        scan.poll(100, None, true).await.unwrap();
+        assert!(calls.read_q().is_empty());
+
+        scan.poll(100, None, true).await.unwrap();
+        assert!(calls.read_q().is_empty());
+
+        // SYSCOIN: With no higher commit, the old cursor would otherwise stay past block 100.
+        calls.push_success(&block(replacement));
+        assert!(
+            scan.poll(100, None, false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("reconcile before restart")
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
     #[tokio::test]
     async fn verify_both_commit_blocks_before_advancing_finality() {
         use super::checked_commit_block;
