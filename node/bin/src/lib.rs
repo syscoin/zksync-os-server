@@ -106,7 +106,8 @@ use zksync_os_raft::{
     loopback_consensus,
 };
 use zksync_os_replay_archive::{
-    ReplayArchiveGateComponent, ReplayArchiver, ReplayArchivingWriteReplay, init_replay_archive,
+    ReplayArchiveGateComponent, ReplayArchiver, ReplayArchivingWriteReplay,
+    ensure_archived_genesis, init_replay_archive,
 };
 use zksync_os_reth_compat::provider::ZkProviderFactory;
 use zksync_os_revm_consistency_checker::node::RevmConsistencyChecker;
@@ -466,7 +467,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
 
     tracing::info!("Initializing BlockReplayStorage");
 
-    let (block_replay_storage, inserted_genesis_replay_record) = BlockReplayStorage::new(
+    let (block_replay_storage, _) = BlockReplayStorage::new(
         &config
             .general_config
             .rocks_db_path
@@ -1114,14 +1115,17 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
     );
     let replay_archive =
         init_replay_archive(config.replay_archive_config.clone().into(), runtime).await;
-    if let (Some((replay_archive_sender, _)), Some(inserted_genesis_replay_record)) =
-        (&replay_archive, inserted_genesis_replay_record)
-    {
-        let (genesis_replay_record, genesis_hash) = inserted_genesis_replay_record.split();
-        replay_archive_sender
-            .send((genesis_hash, genesis_replay_record))
-            .await
-            .expect("replay archive component stopped before accepting genesis replay record");
+    // SYSCOIN: Wait for block zero before starting the sequencer, including on restart.
+    if let Some((_, archive)) = &replay_archive {
+        let state = genesis.state().await;
+        ensure_archived_genesis(
+            archive.as_ref(),
+            &block_replay_storage,
+            state.header.hash(),
+            &state.context,
+        )
+        .await
+        .expect("failed to archive the WAL genesis");
     }
     let (replay_archive_sender, replay_archiver) = replay_archive.unzip();
     let archiving_block_replay_storage =

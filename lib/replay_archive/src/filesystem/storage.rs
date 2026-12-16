@@ -2,11 +2,8 @@ use crate::{ReplayArchiveStorage, ReplayArchiver, ReplayRecordArchiver, format_b
 use alloy::primitives::{BlockHash, BlockNumber};
 use anyhow::Context as _;
 use async_trait::async_trait;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Counter making concurrent temp file names unique within this process.
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// File-system implementation of [`ReplayArchiveStorage`].
 ///
@@ -31,66 +28,32 @@ impl FileSystemReplayArchiveStorage {
         self.block_dir_path(block_number)
             .join(format_block_hash(block_hash))
     }
-
-    async fn put_object_file_if_absent(
-        &self,
-        object_path: &Path,
-        object: &[u8],
-    ) -> anyhow::Result<()> {
-        let temp_path = temp_sibling_path(object_path);
-        tokio::fs::write(&temp_path, object)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to write replay archive object temp file {}",
-                    temp_path.display()
-                )
-            })?;
-        let link_result = tokio::fs::hard_link(&temp_path, object_path).await;
-        let cleanup_result = tokio::fs::remove_file(&temp_path).await;
-        match link_result {
-            Ok(()) => {
-                cleanup_result.with_context(|| {
-                    format!(
-                        "failed to remove replay archive temp file {}",
-                        temp_path.display()
-                    )
-                })?;
-                Ok(())
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                cleanup_result.with_context(|| {
-                    format!(
-                        "failed to remove replay archive temp file {}",
-                        temp_path.display()
-                    )
-                })?;
-                Ok(())
-            }
-            Err(err) => {
-                let _ = cleanup_result;
-                Err(err).with_context(|| {
-                    format!(
-                        "failed to create replay archive object {}",
-                        object_path.display()
-                    )
-                })
-            }
-        }
-    }
 }
 
-/// Temp path next to `path` so the final hard link stays on one filesystem.
-fn temp_sibling_path(path: &Path) -> PathBuf {
-    let file_name = path
+// SYSCOIN: Containers sharing a mount can have identical PIDs. Reserve a fresh
+// sibling exclusively, even when a previous writer left its partial file behind.
+fn publish_object(path: &Path, object: &[u8]) -> io::Result<()> {
+    let name = path
         .file_name()
-        .expect("replay archive object path must have a file name")
+        .expect("object file name")
         .to_string_lossy();
-    path.with_file_name(format!(
-        "{file_name}.partial-{}-{}",
-        std::process::id(),
-        TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ))
+    let mut attempt = 0u64;
+    let (partial, mut file) = loop {
+        let sibling =
+            path.with_file_name(format!("{name}.partial-{}-{attempt}", std::process::id()));
+        match std::fs::File::create_new(&sibling) {
+            Ok(file) => break (sibling, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(err) => return Err(err),
+        }
+    };
+    let written = file.write_all(object);
+    drop(file);
+    let linked = written.and_then(|()| match std::fs::hard_link(&partial, path) {
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    });
+    linked.and(std::fs::remove_file(partial))
 }
 
 #[async_trait]
@@ -115,18 +78,16 @@ impl ReplayArchiveStorage for FileSystemReplayArchiveStorage {
         block_hash: BlockHash,
         object: Vec<u8>,
     ) -> anyhow::Result<()> {
-        let block_dir_path = self.block_dir_path(block_number);
-        tokio::fs::create_dir_all(&block_dir_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to create replay archive block directory {}",
-                    block_dir_path.display()
-                )
-            })?;
-
-        let object_path = self.object_path(block_number, block_hash);
-        self.put_object_file_if_absent(&object_path, &object).await
+        let dir = self.block_dir_path(block_number);
+        let path = self.object_path(block_number, block_hash);
+        // Keep the blocking work and cleanup together if the caller stops waiting.
+        tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            publish_object(&path, &object)
+        })
+        .await
+        .context("replay archive writer task failed")?
+        .with_context(|| format!("failed to archive block #{block_number}, {block_hash}"))
     }
 
     async fn contains_object(
@@ -187,5 +148,35 @@ impl ReplayArchiver for FileSystemReplayArchiver {
         self.inner
             .contains_replay_record(block_number, block_hash)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_writer_retains_an_existing_partial() {
+        let root = tempfile::tempdir().unwrap();
+        let storage =
+            FileSystemReplayArchiveStorage::init(root.path().to_path_buf(), "second".to_owned())
+                .await
+                .unwrap();
+        let hash = BlockHash::with_last_byte(3);
+        let path = storage.object_path(0, hash);
+        std::fs::create_dir(storage.block_dir_path(0)).unwrap();
+        // Two containers can have the same process ID and both begin with counter zero.
+        let partial = path.with_file_name(format!(
+            "{}.partial-{}-0",
+            format_block_hash(hash),
+            std::process::id()
+        ));
+        std::fs::write(&partial, b"other writer").unwrap();
+        storage
+            .put_object_if_absent(0, hash, b"complete".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"complete");
+        assert_eq!(std::fs::read(partial).unwrap(), b"other writer");
     }
 }

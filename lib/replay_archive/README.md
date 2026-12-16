@@ -9,7 +9,12 @@ recovered from L1 committed batch range events once block replay records are ava
 
 ## Storage Layout
 
-All nodes and process restarts write to one shared namespace. Replay records use:
+Use a separate archive root or bucket for each deployment. Only replicas of that deployment
+should share it. Different chains can share a genesis header hash. A successful object lookup
+checks presence only. During recovery the node checks each record against the chain ID in the
+selected anchor. Verify the anchor independently against the intended deployment.
+
+Replay records use the following path.
 
 ```text
 <block_number>/<block_hash>
@@ -35,7 +40,16 @@ Implementations of `ReplayArchiveStorage` must provide idempotent, append-only w
 ## Write Path
 
 The node constructs a `ReplayArchiver` from the configured backend and starts
-`ReplayArchiveComponent`.
+`ReplayArchiveComponent`. On every archive-enabled startup, the node checks the genesis hash
+and context against its replay WAL and waits for the archive to contain block zero before
+starting the sequencer. This repairs an interrupted startup even when RocksDB already contains
+genesis. Existing objects are never replaced. For older WALs without a stored genesis hash,
+the node uses the parent hash from block one. If neither source exists, startup stops with
+an archive error. Restore a verified WAL before retrying.
+
+If you enable archiving late or switch to an empty archive, copy the missing historical records
+from a verified replica before relying on recovery. Startup checks block zero only. It does not
+scan the historical chain or test the replacement operator's decryption access.
 
 `ReplayArchivingWriteReplay` writes records to replay storage and sends `(block_hash, ReplayRecord)`
 to the component through a bounded channel. The actual archive write happens asynchronously in the
@@ -57,7 +71,7 @@ If the key is missing, the archiver builds the payload and performs an atomic co
 
 - GCS uses `if_generation_match(0)`.
 - S3 uses `If-None-Match: *`.
-- The filesystem writes a complete temporary file and hard-links it to the final path.
+- Each filesystem writer creates its own temporary file exclusively, writes the complete payload and hard-links it to the final path.
 
 When several nodes race, exactly one conditional create publishes the object. The other writers
 observe that the key already exists and also return success. A restart follows the same path and
