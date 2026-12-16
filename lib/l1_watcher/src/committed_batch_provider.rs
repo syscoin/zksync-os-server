@@ -52,7 +52,8 @@ struct Inner {
     block_range_index: RangeInclusiveMap<BlockNumber, u64>,
     /// L1 block where each batch's commit was observed during the startup sweep. Not populated
     /// for batches inserted by live watchers — no consumer needs those.
-    commit_locations: HashMap<u64, BlockNumber>,
+    // SYSCOIN: the same height may be occupied by a different block after startup.
+    commit_locations: HashMap<u64, (BlockNumber, B256)>,
 }
 
 impl CommittedBatchProvider {
@@ -130,7 +131,7 @@ impl CommittedBatchProvider {
     fn insert_with_commit_location(
         &self,
         batch: DiscoveredCommittedBatch,
-        commit_l1_block: BlockNumber,
+        commit_l1_block: (BlockNumber, B256),
     ) {
         let mut inner = self.inner.write().expect("lock poisoned");
         inner
@@ -141,6 +142,10 @@ impl CommittedBatchProvider {
 
     /// L1 block in which `batch_number`'s commit was observed during the startup sweep.
     pub fn commit_l1_block(&self, batch_number: u64) -> Option<BlockNumber> {
+        self.commit_anchor(batch_number).map(|(height, _)| height)
+    }
+
+    pub(crate) fn commit_anchor(&self, batch_number: u64) -> Option<(BlockNumber, B256)> {
         let inner = self.inner.read().expect("lock poisoned");
         inner.commit_locations.get(&batch_number).copied()
     }
@@ -231,7 +236,7 @@ impl CommittedBatchProvider {
                         batch_info,
                         block_range: swept_commit.block_range.clone(),
                     },
-                    swept_commit.l1_block_number,
+                    (swept_commit.l1_block_number, swept_commit.l1_block_hash),
                 ))
             })
             .buffer_unordered(INIT_MAX_PARALLEL_BATCH_FETCHES)
@@ -321,6 +326,7 @@ struct SweptCommit {
     tx_hash: TxHash,
     /// Settlement-layer block the commit was observed in.
     l1_block_number: BlockNumber,
+    l1_block_hash: B256,
 }
 
 /// Collects the latest `ReportCommittedBatchRangeZKsyncOS` + `BlockCommit` event pair per batch
@@ -372,10 +378,17 @@ async fn sweep_committed_batch_events(
     sweep.finish()
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct CommitLocation {
+    tx: TxHash,
+    block: BlockNumber,
+    hash: B256,
+}
+
 #[derive(Default)]
 struct CommitSweep {
-    reports: HashMap<u64, (RangeInclusive<BlockNumber>, TxHash, BlockNumber)>,
-    commitments: HashMap<u64, (B256, TxHash, BlockNumber)>,
+    reports: HashMap<u64, (RangeInclusive<BlockNumber>, CommitLocation)>,
+    commitments: HashMap<u64, (B256, CommitLocation)>,
 }
 
 impl CommitSweep {
@@ -401,19 +414,26 @@ impl CommitSweep {
                 "invalid log in L1 commit sweep"
             );
             previous = Some((block, index));
+            let location = CommitLocation {
+                tx,
+                block,
+                hash: log
+                    .block_hash
+                    .context("commit sweep log without block hash")?,
+            };
             match log.topic0() {
                 Some(topic) if *topic == ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH => {
                     let report = ReportCommittedBatchRangeZKsyncOS::decode_log(&log.inner)?.data;
                     self.reports.insert(
                         report.batchNumber,
-                        (report.firstBlockNumber..=report.lastBlockNumber, tx, block),
+                        (report.firstBlockNumber..=report.lastBlockNumber, location),
                     );
                 }
                 Some(topic) if *topic == IExecutor::BlockCommit::SIGNATURE_HASH => {
                     let commit = IExecutor::BlockCommit::decode_log(&log.inner)?.data;
                     self.commitments.insert(
                         u64::try_from(commit.batchNumber)?,
-                        (commit.commitment, tx, block),
+                        (commit.commitment, location),
                     );
                 }
                 Some(topic) if *topic == IExecutor::BlocksRevert::SIGNATURE_HASH => {
@@ -432,13 +452,13 @@ impl CommitSweep {
     fn finish(self) -> anyhow::Result<HashMap<u64, SweptCommit>> {
         self.reports
             .into_iter()
-            .map(|(batch, (block_range, tx_hash, l1_block_number))| {
-                let &(commitment, tx, block) = self
+            .map(|(batch, (block_range, location))| {
+                let &(commitment, other) = self
                     .commitments
                     .get(&batch)
                     .with_context(|| format!("missing BlockCommit for batch {batch}"))?;
                 anyhow::ensure!(
-                    tx == tx_hash && block == l1_block_number,
+                    location == other,
                     "commit events disagree on transaction for batch {batch}"
                 );
                 Ok((
@@ -446,8 +466,9 @@ impl CommitSweep {
                     SweptCommit {
                         block_range,
                         commitment,
-                        tx_hash,
-                        l1_block_number,
+                        tx_hash: location.tx,
+                        l1_block_number: location.block,
+                        l1_block_hash: location.hash,
                     },
                 ))
             })
@@ -531,6 +552,7 @@ mod tests {
                 data,
             },
             block_number: Some(height),
+            block_hash: Some(B256::repeat_byte(height as u8)),
             transaction_hash: Some(B256::repeat_byte(transaction)),
             log_index: Some(index),
             ..Default::default()
@@ -578,6 +600,18 @@ mod tests {
         let remaining = sweep.finish().unwrap();
         assert_eq!(remaining[&1].tx_hash, B256::repeat_byte(3));
         assert_eq!(remaining[&1].l1_block_number, 11);
+        assert_eq!(remaining[&1].l1_block_hash, B256::repeat_byte(11));
+        let mut mixed = CommitSweep::default();
+        let mut orphan = event(report.clone(), 11, 1, 3);
+        orphan.block_hash = Some(B256::repeat_byte(99));
+        mixed
+            .apply(
+                vec![event(commit.clone(), 11, 0, 3), orphan],
+                emitter,
+                11..=12,
+            )
+            .unwrap();
+        assert!(mixed.finish().is_err());
         let mut sweep = CommitSweep::default();
         sweep
             .apply(

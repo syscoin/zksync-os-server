@@ -1,12 +1,11 @@
 use crate::traits::SuffixRefresh;
-use crate::watcher::{L1WatcherError, StartResolver};
+use crate::watcher::{L1WatcherError, StartResolver, canonical_hash, retryable};
 use crate::{EventSink, L1WatcherConfig, ProcessL1Event, util};
 use alloy::eips::{BlockId, BlockNumberOrTag};
 use alloy::primitives::{B256, BlockNumber};
 use alloy::providers::Provider;
 use alloy::rpc::types::{Filter, Log};
 use alloy::sol_types::SolEvent;
-use alloy::transports::TransportError;
 use std::sync::Arc;
 use std::time::Duration;
 use zksync_os_contract_interface::IMailbox::NewPriorityRequest;
@@ -103,26 +102,6 @@ fn position(log: &Log) -> Result<(BlockNumber, u64), L1WatcherError> {
 fn block_hash(log: &Log) -> Result<B256, L1WatcherError> {
     log.block_hash
         .ok_or_else(|| L1WatcherError::Other(anyhow::anyhow!("missing priority block hash")))
-}
-
-fn retryable(err: &TransportError) -> bool {
-    err.as_transport_err().is_some_and(|e| e.is_retry_err())
-        || err.as_error_resp().is_some_and(|e| e.is_retry_err())
-}
-
-async fn canonical_hash(
-    provider: &NodeProvider,
-    height: BlockNumber,
-) -> Result<Option<B256>, L1WatcherError> {
-    match provider.get_block_by_number(height.into()).await {
-        Ok(Some(block)) if block.header.number == height => Ok(Some(block.header.hash)),
-        Ok(Some(_)) => Err(L1WatcherError::Other(anyhow::anyhow!(
-            "wrong priority block height"
-        ))),
-        Ok(None) => Ok(None),
-        Err(err) if retryable(&err) => Ok(None),
-        Err(err) => Err(err.into()),
-    }
 }
 
 fn trigger_present(logs: &[Log], trigger: &Log) -> Result<bool, L1WatcherError> {
@@ -387,7 +366,17 @@ impl L1TxWatcher {
             )));
         }
         let mut visible = self.visible(id).await?;
-        if !visible {
+        if visible {
+            // SYSCOIN: the count alone cannot identify the transaction. Reuse a checked
+            // block for adjacent log positions, never for a different hash or height.
+            if self.delivered_block_hash != Some(hash) || self.next_position.0 != pos.0 {
+                let mut delay = Duration::from_millis(200);
+                while !self.check_priority_anchor(provider, pos.0, hash).await? {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(10));
+                }
+            }
+        } else {
             // A replacement can make the count sufficient for a different transaction
             // with this ID. Check the headers after the count, including on success.
             loop {
@@ -472,6 +461,11 @@ impl ProcessL1Event for L1TxWatcher {
             };
             return Ok(Some((start, confirmed)));
         }
+    }
+
+    fn delivered_block(&self) -> Option<(u64, B256)> {
+        self.delivered_block_hash
+            .map(|hash| (self.next_position.0, hash))
     }
 
     fn take_suffix_refresh(&mut self) -> Option<SuffixRefresh> {
@@ -620,7 +614,11 @@ mod tests {
             mock.push_success(&logs);
             mock.push_success(&alloy::primitives::U64::from(12));
             mock.push_success(&block(10, B256::repeat_byte(10)));
-            if logs.len() == 4 {
+            if logs.len() == 2 {
+                mock.push_success(&block(9, B256::repeat_byte(9)));
+            } else if logs.len() == 4 {
+                mock.push_success(&block(9, B256::repeat_byte(9)));
+                mock.push_success(&block(10, B256::repeat_byte(10)));
                 mock.push_success(&block(9, B256::repeat_byte(9)));
             }
         }
@@ -674,6 +672,8 @@ mod tests {
         mock.push_success(&alloy::primitives::U64::from(13));
         mock.push_success(&[priority(4), replacement]);
         mock.push_success(&count(6));
+        mock.push_success(&block(11, B256::repeat_byte(12)));
+        mock.push_success(&block(10, B256::repeat_byte(10)));
         let mut scan = crate::L1Watcher::new_confirmed(
             L1WatcherConfig {
                 max_blocks_to_process: 5,
@@ -689,7 +689,7 @@ mod tests {
             watcher,
         );
         mock.push_success(&count(6));
-        scan.poll(11, None).await.unwrap();
+        scan.poll(11, None, true).await.unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [5]);
 
         // Only the first repair has 7 and 9 on either side of 8. Only the initial
@@ -710,12 +710,16 @@ mod tests {
             mock.push_success(&block(12, B256::repeat_byte(12)));
             mock.push_success(&block(11, B256::repeat_byte(12)));
         }
+        mock.push_success(&block(12, B256::repeat_byte(12)));
+        mock.push_success(&block(11, B256::repeat_byte(12)));
         mock.push_success(&count(11));
-        scan.poll(13, None).await.unwrap();
+        scan.poll(13, None, true).await.unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [6, 7, 8, 9, 10]);
         mock.push_success(&[at(11, 13)]);
+        mock.push_success(&block(13, B256::repeat_byte(13)));
+        mock.push_success(&block(12, B256::repeat_byte(12)));
         mock.push_success(&count(12));
-        scan.poll(13, None).await.unwrap();
+        scan.poll(13, None, true).await.unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [11]);
         assert!(mock.read_q().is_empty());
 
@@ -726,9 +730,36 @@ mod tests {
         mock.push_success(&block(13, B256::repeat_byte(13)));
         mock.push_success(&[at(11, 13), at(12, 14)]);
         mock.push_success(&count(13));
+        mock.push_success(&block(14, B256::repeat_byte(14)));
+        mock.push_success(&block(13, B256::repeat_byte(13)));
         mock.push_success(&count(13));
-        scan.poll(14, None).await.unwrap();
+        scan.poll(14, None, true).await.unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [12]);
         assert!(mock.read_q().is_empty());
+
+        // Even when the scan has no work, a missing header is retried. A linked head
+        // needs no extra header call.
+        scan.poll(14, None, true).await.unwrap();
+        mock.push_success(&None::<alloy::rpc::types::Block>);
+        mock.push_success(&block(14, B256::repeat_byte(14)));
+        scan.poll(13, None, false).await.unwrap();
+        assert!(mock.read_q().is_empty());
+
+        // The latest count can already cover the new ID on a different prefix.
+        mock.push_success(&[at(13, 15)]);
+        mock.push_success(&count(14));
+        mock.push_success(&block(15, B256::repeat_byte(15)));
+        mock.push_success(&block(14, B256::repeat_byte(99)));
+        let err = scan.poll(15, None, true).await.unwrap_err();
+        assert!(err.to_string().contains("reconcile before restart"));
+        assert!(mock.read_q().is_empty());
+        assert_eq!(rx.try_iter().count(), 0);
+
+        // SYSCOIN: a quiet same-height replacement has no next ID to expose the fork.
+        mock.push_success(&block(14, B256::repeat_byte(99)));
+        let err = scan.poll(14, None, false).await.unwrap_err();
+        assert!(err.to_string().contains("reconcile before restart"));
+        assert!(mock.read_q().is_empty());
+        assert_eq!(rx.try_iter().count(), 0);
     }
 }

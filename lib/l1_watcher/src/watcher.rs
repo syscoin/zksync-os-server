@@ -199,6 +199,7 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
             }
         };
 
+        let mut previous = None;
         loop {
             let header = headers.borrow_and_update().clone();
             let cap = match self.end_block {
@@ -219,7 +220,11 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
 
             let certified = (self.block_boundary == BlockBoundary::RequiredFinalized)
                 .then_some((header.number, header.hash));
-            if let Err(e) = self.poll(cap, certified).await {
+            // SYSCOIN: a direct child preserves the previous prefix. A fork or a missed
+            // notification can change an already delivered log even if the counts match.
+            let linked = extends(previous, header.number, header.parent_hash);
+            previous = Some((header.number, header.hash));
+            if let Err(e) = self.poll(cap, certified, linked).await {
                 tracing::error!("l1 watcher fatal error: {e}");
                 panic!("watcher failed: {e}");
             }
@@ -241,8 +246,14 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         &mut self,
         mut cap: BlockNumber,
         certified: Option<(u64, B256)>,
+        linked: bool,
     ) -> Result<(), L1WatcherError> {
         let mut uncached = self.block_boundary == BlockBoundary::RequiredFinalized;
+        if !linked && let Some(anchor) = self.processor.delivered_block() {
+            // The new head may have moved behind the scan cursor. Check even on idle polls.
+            require_anchor(&self.provider, anchor).await?;
+            uncached = true;
+        }
         const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
         let mut delay = INITIAL_BACKOFF;
         'windows: while self.next_block <= cap {
@@ -375,6 +386,51 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
     }
 }
 
+fn extends(previous: Option<(u64, B256)>, number: u64, parent: B256) -> bool {
+    previous.is_some_and(|(height, hash)| number.checked_sub(1) == Some(height) && parent == hash)
+}
+
+pub(crate) fn retryable(err: &alloy::transports::TransportError) -> bool {
+    err.as_transport_err().is_some_and(|e| e.is_retry_err())
+        || err.as_error_resp().is_some_and(|e| e.is_retry_err())
+}
+
+pub(crate) async fn canonical_hash(
+    provider: &NodeProvider,
+    height: BlockNumber,
+) -> Result<Option<B256>, L1WatcherError> {
+    match provider.get_block_by_number(height.into()).await {
+        Ok(Some(block)) if block.header.number == height => Ok(Some(block.header.hash)),
+        Ok(Some(_)) => Err(L1WatcherError::Other(anyhow::anyhow!(
+            "wrong settlement block height"
+        ))),
+        Ok(None) => Ok(None),
+        Err(err) if retryable(&err) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+// SYSCOIN: an absent block is inconclusive. Only a different canonical hash
+// warrants stopping a pipeline that cannot roll back its published prefix.
+pub(crate) async fn require_anchor(
+    provider: &NodeProvider,
+    (height, expected): (BlockNumber, B256),
+) -> Result<(), L1WatcherError> {
+    let mut delay = Duration::from_millis(200);
+    loop {
+        if let Some(hash) = canonical_hash(provider, height).await? {
+            if hash != expected {
+                return Err(L1WatcherError::Other(anyhow::anyhow!(
+                    "L1 delivery changed at block {height}; reconcile before restart"
+                )));
+            }
+            return Ok(());
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(10));
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum L1WatcherError {
     #[error("priority chain changed; rescan from block {0}")]
@@ -403,4 +459,21 @@ pub enum L1WatcherError {
     L1Reverted(u64),
     #[error("output has been closed")]
     OutputClosed,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_direct_child_can_skip_the_delivery_check() {
+        let parent = B256::repeat_byte(10);
+        let previous = Some((10, parent));
+        assert!(extends(previous, 11, parent));
+        assert!(!extends(previous, 11, B256::repeat_byte(20)));
+        assert!(!extends(previous, 12, parent));
+        assert!(!extends(previous, 10, parent));
+        assert!(!extends(previous, 9, parent));
+        assert!(!extends(None, 11, parent));
+    }
 }

@@ -796,8 +796,17 @@ pub(crate) async fn fetch_commit_batch_info(
     .await?;
 
     let CommitCalldata {
-        commit_batch_info, ..
+        chain_address,
+        commit_batch_info,
+        ..
     } = CommitCalldata::decode(tx.input()).map_err(L1WatcherError::Other)?;
+    // SYSCOIN: the outer transaction can target a validator that serves many chains.
+    if chain_address != *zk_chain.address() {
+        return Err(L1WatcherError::Other(anyhow::anyhow!(
+            "commit tx {tx_hash} encodes chain {chain_address} but {} was expected",
+            zk_chain.address()
+        )));
+    }
     if commit_batch_info.batch_number != batch_number {
         return Err(L1WatcherError::Other(anyhow::anyhow!(
             "commit tx {tx_hash} encodes batch {} but batch {batch_number} was expected",

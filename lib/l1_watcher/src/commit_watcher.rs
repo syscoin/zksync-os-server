@@ -1,6 +1,7 @@
 use crate::committed_batch_provider::CommittedBatchProvider;
 use crate::watcher::{L1WatcherError, StartResolver};
 use crate::{L1WatcherConfig, ProcessL1Event, util};
+use alloy::primitives::B256;
 use alloy::rpc::types::Log;
 use tokio::sync::watch;
 use zksync_os_batch_types::DiscoveredCommittedBatch;
@@ -22,6 +23,7 @@ use zksync_os_storage_api::WriteFinality;
 /// - node startup / recovery logic, which relies on the committed frontier stored in finality.
 pub struct L1CommitWatcher<Finality> {
     next_batch_number: u64,
+    delivered: Option<(u64, B256)>,
     // SL tip used for finality initialization. Used to identify historical events during catch-up.
     l1_block_initial_finality_init_at: u64,
     // Last committed batch as of startup. Historical commits above this value are stale.
@@ -58,9 +60,9 @@ impl<Finality: WriteFinality> L1CommitWatcher<Finality> {
             // The startup sweep in `CommittedBatchProvider` already resolved the live commit
             // block of the committed frontier batch; fall back to an L1 search when it is
             // unavailable (batch 0 at genesis).
-            let last_l1_block = match committed_batch_provider.commit_l1_block(last_committed_batch)
-            {
-                Some(block) => block,
+            let delivered = committed_batch_provider.commit_anchor(last_committed_batch);
+            let last_l1_block = match delivered {
+                Some((block, _)) => block,
                 None => {
                     util::find_l1_commit_block_by_batch_number(
                         &zk_chain,
@@ -75,6 +77,7 @@ impl<Finality: WriteFinality> L1CommitWatcher<Finality> {
 
             let processor = Self {
                 next_batch_number: last_committed_batch + 1,
+                delivered,
                 l1_block_initial_finality_init_at,
                 startup_last_committed_batch: last_committed_batch,
                 committed_batch_provider,
@@ -102,6 +105,10 @@ impl<Finality: WriteFinality> ProcessL1Event for L1CommitWatcher<Finality> {
 
     type SolEvent = ReportCommittedBatchRangeZKsyncOS;
     type WatchedEvent = ReportCommittedBatchRangeZKsyncOS;
+
+    fn delivered_block(&self) -> Option<(u64, B256)> {
+        self.delivered
+    }
 
     async fn process_event(
         &mut self,
@@ -147,6 +154,9 @@ impl<Finality: WriteFinality> ProcessL1Event for L1CommitWatcher<Finality> {
                 block_range: report.firstBlockNumber..=report.lastBlockNumber,
             };
 
+            // SYSCOIN: metadata reads may have crossed a reorg. Check the observed
+            // branch before advancing the monotonic frontier or releasing waiters.
+            let anchor = checked_commit_block(provider, self.delivered, &log).await?;
             let last_committed_block = committed_batch.last_block_number();
             self.finality.update_finality_status(|finality| {
                 assert!(
@@ -161,9 +171,27 @@ impl<Finality: WriteFinality> ProcessL1Event for L1CommitWatcher<Finality> {
                 finality.last_committed_block = last_committed_block;
             });
             self.committed_batch_provider.insert(committed_batch);
+            self.delivered = Some(anchor);
         }
         Ok(())
     }
+}
+
+async fn checked_commit_block(
+    provider: &NodeProvider,
+    delivered: Option<(u64, B256)>,
+    log: &Log,
+) -> Result<(u64, B256), L1WatcherError> {
+    let current = log.block_number.zip(log.block_hash).ok_or_else(|| {
+        L1WatcherError::Other(anyhow::anyhow!("missing committed block coordinates"))
+    })?;
+    if let Some(previous) = delivered
+        && previous != current
+    {
+        crate::watcher::require_anchor(provider, previous).await?;
+    }
+    crate::watcher::require_anchor(provider, current).await?;
+    Ok(current)
 }
 
 /// Returns true if the commit event is for a batch that this session's pipeline has not yet
@@ -191,6 +219,63 @@ fn should_skip_historical_commit(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn verify_both_commit_blocks_before_advancing_finality() {
+        use super::checked_commit_block;
+        use alloy::network::EthereumWallet;
+        use alloy::primitives::B256;
+        use alloy::providers::ProviderBuilder;
+        use alloy::rpc::types::{Block, Log};
+        use alloy::transports::mock::Asserter;
+        use zksync_os_provider::NodeProvider;
+        let calls = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(calls.clone()),
+        )
+        .await
+        .unwrap();
+        let block = |number, hash| {
+            let mut b: Block = Default::default();
+            b.header.inner.number = number;
+            b.header.hash = hash;
+            b
+        };
+        let first = B256::repeat_byte(7);
+        let second = B256::repeat_byte(10);
+        let prev = Some((7, first));
+        let log = Log {
+            block_number: Some(10),
+            block_hash: Some(second),
+            ..Default::default()
+        };
+        calls.push_success(&block(7, first));
+        calls.push_success(&block(10, second));
+        assert_eq!(
+            checked_commit_block(&provider, prev, &log).await.unwrap(),
+            (10, second)
+        );
+        calls.push_success(&block(7, B256::ZERO));
+        assert!(checked_commit_block(&provider, prev, &log).await.is_err());
+        calls.push_success(&block(7, first));
+        calls.push_success(&block(10, B256::ZERO));
+        assert!(checked_commit_block(&provider, prev, &log).await.is_err());
+        calls.push_success(&block(10, second));
+        assert!(
+            checked_commit_block(&provider, Some((10, second)), &log)
+                .await
+                .is_ok()
+        );
+        assert!(
+            checked_commit_block(&provider, prev, &Log::default())
+                .await
+                .is_err()
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
     use super::should_restart_for_unexpected_commit;
     use super::should_skip_historical_commit;
     use tokio::sync::watch;

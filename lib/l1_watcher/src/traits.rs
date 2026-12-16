@@ -68,6 +68,11 @@ pub trait ProcessRawEvents: Send + Sync + 'static {
         None
     }
 
+    /// SYSCOIN: downstream consumers cannot replace events that already entered a local block.
+    fn delivered_block(&self) -> Option<(u64, B256)> {
+        None
+    }
+
     /// Invoked each time a new log matching the filter is found.
     ///
     /// `provider` is the settlement-layer provider the [`L1Watcher`](crate::L1Watcher) used to
@@ -146,6 +151,10 @@ where
         ProcessL1Event::take_suffix_refresh(self)
     }
 
+    fn delivered_block(&self) -> Option<(u64, B256)> {
+        ProcessL1Event::delivered_block(self)
+    }
+
     async fn process_raw_event(
         &mut self,
         provider: &NodeProvider,
@@ -193,6 +202,11 @@ pub trait ProcessL1Event {
 
     /// After a slow recovery, keep the checked block but refetch later blocks.
     fn take_suffix_refresh(&mut self) -> Option<SuffixRefresh> {
+        None
+    }
+
+    /// SYSCOIN: downstream consumers cannot replace events that already entered a local block.
+    fn delivered_block(&self) -> Option<(u64, B256)> {
         None
     }
 
