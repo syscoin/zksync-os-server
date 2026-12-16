@@ -16,7 +16,7 @@ use zksync_os_types::L1PriorityEnvelope;
 /// Watches L1 priority transaction events and feeds them into the L1 transaction subpool.
 ///
 /// This component reads `NewPriorityRequest` events from the L1 mailbox, waits until the same
-/// priority request is visible at the latest L1 block, and then inserts the corresponding
+/// priority request is visible at the selected L1 boundary, and then inserts the corresponding
 /// `L1PriorityEnvelope` into its sink.
 pub struct L1TxWatcher {
     next_l1_priority_id: u64,
@@ -26,6 +26,8 @@ pub struct L1TxWatcher {
     zk_chain: ZkChain<NodeProvider>,
     cached_total_priority_ops_resp: Option<u64>,
     confirmations: u64,
+    // SYSCOIN: the certified parent removes the pre-finality enqueue race.
+    finalized_priority: bool,
     refresh_suffix: Option<SuffixRefresh>,
     sink: Box<dyn EventSink<Arc<L1PriorityEnvelope>>>,
 }
@@ -34,6 +36,7 @@ impl L1TxWatcher {
     pub async fn create_watcher(
         config: L1WatcherConfig,
         zk_chain: ZkChain<NodeProvider>,
+        finalized_priority: bool,
         sink: impl EventSink<Arc<L1PriorityEnvelope>>,
     ) -> anyhow::Result<StartResolver<u64, Self>> {
         tracing::info!(
@@ -44,12 +47,17 @@ impl L1TxWatcher {
         );
 
         let provider = zk_chain.provider().clone();
+        anyhow::ensure!(
+            !finalized_priority || provider.requires_finalized_tag(),
+            "finalized priority admission requires a certified settlement provider"
+        );
         let address = (*zk_chain.address()).into();
 
         let max_blocks = config.max_blocks_to_process.max(1);
         let resolve_start = move |next_l1_priority_id: u64| async move {
             let next_l1_block =
-                find_l1_block_by_priority_id(&zk_chain, next_l1_priority_id).await?;
+                find_l1_block_by_priority_id(&zk_chain, next_l1_priority_id, finalized_priority)
+                    .await?;
             tracing::info!(next_l1_block, "resolved on L1");
             let processor = Self {
                 next_l1_priority_id,
@@ -59,38 +67,60 @@ impl L1TxWatcher {
                 zk_chain,
                 cached_total_priority_ops_resp: None,
                 confirmations: config.confirmations,
+                finalized_priority,
                 refresh_suffix: None,
                 sink: Box::new(sink),
             };
             Ok((next_l1_block, processor))
         };
 
-        Ok(StartResolver::new(
-            config,
-            provider,
-            address,
-            None,
-            resolve_start,
-        ))
+        if finalized_priority {
+            Ok(StartResolver::new_required_finalized(
+                config,
+                provider,
+                address,
+                resolve_start,
+            ))
+        } else {
+            Ok(StartResolver::new(
+                config,
+                provider,
+                address,
+                None,
+                resolve_start,
+            ))
+        }
     }
 }
 
 async fn find_l1_block_by_priority_id(
     zk_chain: &ZkChain<NodeProvider>,
     next_l1_priority_id: u64,
+    finalized_priority: bool,
 ) -> anyhow::Result<BlockNumber> {
     let deployment_block = zk_chain.deployment_block().await?;
-    util::find_l1_block_by_predicate(
-        zk_chain.provider(),
-        deployment_block,
-        move |block| async move {
-            let res = zk_chain
-                .get_total_priority_txs_at_block(block.into())
-                .await?;
-            Ok(res >= next_l1_priority_id)
-        },
-    )
-    .await
+    let predicate = move |block: BlockNumber| async move {
+        let res = zk_chain
+            .get_total_priority_txs_at_block(block.into())
+            .await?;
+        Ok(res >= next_l1_priority_id)
+    };
+    if finalized_priority {
+        // SYSCOIN: A restart must not anchor its replay cursor in a block beyond
+        // the finalized scan boundary; that block may still be replaced.
+        let through = zk_chain.provider().required_finalized_header().await.number;
+        anyhow::ensure!(
+            deployment_block <= through,
+            "priority mailbox deployment at block {deployment_block} is not finalized through block {through}"
+        );
+        anyhow::ensure!(
+            predicate(through).await?,
+            "replay priority cursor {next_l1_priority_id} exceeds finalized L1 count at block {through}; reconcile before restart"
+        );
+        util::find_first_true_block(deployment_block, through, predicate).await
+    } else {
+        util::find_l1_block_by_predicate(zk_chain.provider(), deployment_block, predicate).await
+    }
 }
 
 fn position(log: &Log) -> Result<(BlockNumber, u64), L1WatcherError> {
@@ -150,19 +180,26 @@ impl L1TxWatcher {
             return Ok(true);
         }
         if self.delivered_block_hash.is_none() {
-            let start = find_l1_block_by_priority_id(&self.zk_chain, self.next_l1_priority_id)
-                .await
-                .map_err(L1WatcherError::Other)?;
+            let start = find_l1_block_by_priority_id(
+                &self.zk_chain,
+                self.next_l1_priority_id,
+                self.finalized_priority,
+            )
+            .await
+            .map_err(L1WatcherError::Other)?;
             self.next_position = (start, 0);
         }
         self.cached_total_priority_ops_resp = None;
         Err(L1WatcherError::PriorityReorg(self.next_position.0))
     }
 
-    async fn confirmed_height(
+    async fn admission_height(
         &self,
         provider: &NodeProvider,
     ) -> Result<Option<BlockNumber>, L1WatcherError> {
+        if self.finalized_priority {
+            return Ok(Some(provider.required_finalized_header().await.number));
+        }
         match provider.get_block_number().await {
             Ok(tip) => Ok(Some(tip.saturating_sub(self.confirmations))),
             Err(err) if retryable(&err) => Ok(None),
@@ -178,7 +215,7 @@ impl L1TxWatcher {
     ) -> Result<Option<SuffixRefresh>, L1WatcherError> {
         // A shorter head can leave both checked hashes unchanged. Sample the
         // confirmation boundary before the headers, never after them.
-        let Some(confirmed_through) = self.confirmed_height(provider).await? else {
+        let Some(confirmed_through) = self.admission_height(provider).await? else {
             return Ok(None);
         };
         if confirmed_through < height {
@@ -206,9 +243,14 @@ impl L1TxWatcher {
         {
             return Ok(true);
         }
+        let boundary = if self.finalized_priority {
+            BlockNumberOrTag::Finalized
+        } else {
+            BlockNumberOrTag::Latest
+        };
         let total = self
             .zk_chain
-            .get_total_priority_txs_at_block(BlockId::Number(BlockNumberOrTag::Latest))
+            .get_total_priority_txs_at_block(BlockId::Number(boundary))
             .await?;
         self.cached_total_priority_ops_resp = Some(total);
         Ok(total > id)
@@ -419,7 +461,7 @@ impl L1TxWatcher {
         loop {
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(30));
-            let Some(confirmed) = self.confirmed_height(&provider).await? else {
+            let Some(confirmed) = self.admission_height(&provider).await? else {
                 continue;
             };
             if let Some(hash) = self.delivered_block_hash
@@ -533,6 +575,45 @@ impl ProcessL1Event for L1TxWatcher {
 mod tests {
     use super::*;
 
+    #[derive(Clone)]
+    struct RecordingTransport {
+        mock: alloy::transports::mock::MockTransport,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl tower::Service<alloy::rpc::json_rpc::RequestPacket> for RecordingTransport {
+        type Response = alloy::rpc::json_rpc::ResponsePacket;
+        type Error = alloy::transports::TransportError;
+        type Future = alloy::transports::TransportFut<'static>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, packet: alloy::rpc::json_rpc::RequestPacket) -> Self::Future {
+            let mut requests = self.requests.lock().unwrap();
+            match &packet {
+                alloy::rpc::json_rpc::RequestPacket::Single(request) => requests.push((
+                    request.method().to_owned(),
+                    request.serialized().get().to_owned(),
+                )),
+                alloy::rpc::json_rpc::RequestPacket::Batch(batch) => {
+                    requests.extend(batch.iter().map(|request| {
+                        (
+                            request.method().to_owned(),
+                            request.serialized().get().to_owned(),
+                        )
+                    }));
+                }
+            }
+            drop(requests);
+            self.mock.call(packet)
+        }
+    }
+
     #[test]
     fn priority_scan_uses_mined_order_across_and_within_blocks() {
         let log = |block, index| Log {
@@ -634,6 +715,109 @@ mod tests {
         alloy::primitives::Bytes::from(U256::from(total).to_be_bytes::<32>().to_vec())
     }
 
+    fn test_config() -> L1WatcherConfig {
+        L1WatcherConfig {
+            max_blocks_to_process: 5,
+            confirmations: 2,
+            poll_interval: Duration::from_secs(1),
+            finalized_poll_interval: Duration::from_secs(1),
+            logs_cache_capacity: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn finalized_outer_scan_waits_for_certificate_and_reads_finalized_count() {
+        use alloy::network::EthereumWallet;
+        use alloy::primitives::{Address, Bytes, U64};
+        use alloy::providers::ProviderBuilder;
+        use alloy::rpc::client::RpcClient;
+        use alloy::transports::mock::{Asserter, MockTransport};
+
+        let mock = Asserter::new();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = RecordingTransport {
+            mock: MockTransport::new(mock.clone()),
+            requests: requests.clone(),
+        };
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_client(RpcClient::builder().transport(transport, true)),
+        )
+        .await
+        .unwrap()
+        .with_required_finalized_tag();
+        requests.lock().unwrap().clear();
+
+        let (sink, rx) = std::sync::mpsc::channel::<(u64, B256)>();
+        let resolver = L1TxWatcher::create_watcher(
+            test_config(),
+            ZkChain::new(Address::ZERO, provider),
+            true,
+            sink,
+        )
+        .await
+        .unwrap();
+
+        // The latest chain already has block 10, while the finalized prefix ends
+        // at 9 with only IDs 0..4. Resolve must not search into block 10.
+        mock.push_success(&U64::from(11));
+        mock.push_success(&Bytes::new());
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        for total in [5, 0, 4, 5, 4] {
+            mock.push_success(&count(total));
+        }
+        let mut scan = resolver.resolve(5).await.unwrap();
+        assert_eq!(scan.next_block_for_test(), 7);
+        assert!(mock.read_q().is_empty());
+
+        mock.push_success(&Vec::<Log>::new());
+        mock.push_success(&count(5));
+        scan.poll(9, Some((9, B256::repeat_byte(9))), true)
+            .await
+            .unwrap();
+        assert_eq!(scan.next_block_for_test(), 10);
+        assert!(rx.try_iter().next().is_none());
+        assert!(mock.read_q().is_empty());
+
+        let (log, tx_hash) = priority_log(5, 55, 10, B256::repeat_byte(10));
+        mock.push_success(&vec![log]);
+        mock.push_success(&count(6));
+        mock.push_success(&block(10, B256::repeat_byte(10)));
+        mock.push_success(&block(10, B256::repeat_byte(10)));
+        mock.push_success(&count(6));
+        scan.poll(10, Some((10, B256::repeat_byte(10))), true)
+            .await
+            .unwrap();
+        assert_eq!(scan.next_block_for_test(), 11);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(5, tx_hash)]);
+        assert!(mock.read_q().is_empty());
+
+        let requests = requests.lock().unwrap();
+        assert!(requests.iter().any(|(method, raw)| {
+            method == "eth_getBlockByNumber" && raw.contains("\"finalized\"")
+        }));
+        let calls: Vec<_> = requests
+            .iter()
+            .filter(|(method, _)| method == "eth_call")
+            .map(|(_, raw)| raw.as_str())
+            .collect();
+        assert!(calls.iter().any(|raw| raw.contains("\"finalized\"")));
+        assert!(calls.iter().any(|raw| raw.contains("\"0x9\"")));
+        assert!(calls.iter().any(|raw| raw.contains("\"0xa\"")));
+        assert!(!calls.iter().any(|raw| raw.contains("\"latest\"")));
+        let log_ranges: Vec<_> = requests
+            .iter()
+            .filter(|(method, _)| method == "eth_getLogs")
+            .map(|(_, raw)| raw.as_str())
+            .collect();
+        assert_eq!(log_ranges.len(), 2);
+        assert!(log_ranges[0].contains("\"toBlock\":\"0x9\""));
+        assert!(log_ranges[1].contains("\"fromBlock\":\"0xa\""));
+        assert!(log_ranges[1].contains("\"toBlock\":\"0xa\""));
+    }
+
     async fn confirmed_priority_scan(
         mock: alloy::transports::mock::Asserter,
         next_block: u64,
@@ -663,6 +847,7 @@ mod tests {
             zk_chain: ZkChain::new(Address::ZERO, provider.clone()),
             cached_total_priority_ops_resp: None,
             confirmations: 2,
+            finalized_priority: false,
             refresh_suffix: None,
             sink: Box::new(sink),
         };
@@ -711,10 +896,222 @@ mod tests {
             zk_chain: ZkChain::new(Address::ZERO, provider.clone()),
             cached_total_priority_ops_resp: None,
             confirmations: 2,
+            finalized_priority: false,
             refresh_suffix: None,
             sink: Box::new(sink),
         };
         (provider, watcher, rx)
+    }
+
+    #[tokio::test]
+    async fn finalized_priority_is_selected_only_by_the_launch_policy() {
+        use alloy::network::EthereumWallet;
+        use alloy::primitives::Address;
+        use alloy::providers::ProviderBuilder;
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let plain = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(mock),
+        )
+        .await
+        .unwrap();
+        let (sink, _) = std::sync::mpsc::channel::<u64>();
+        assert!(
+            L1TxWatcher::create_watcher(
+                test_config(),
+                ZkChain::new(Address::ZERO, plain.clone()),
+                true,
+                sink,
+            )
+            .await
+            .is_err()
+        );
+
+        let certified = plain.with_required_finalized_tag();
+        let (sink, _) = std::sync::mpsc::channel::<u64>();
+        let finalized = L1TxWatcher::create_watcher(
+            test_config(),
+            ZkChain::new(Address::ZERO, certified.clone()),
+            true,
+            sink,
+        )
+        .await
+        .unwrap();
+        assert!(finalized.requires_finalized_boundary());
+
+        let (sink, _) = std::sync::mpsc::channel::<u64>();
+        let other_chain = L1TxWatcher::create_watcher(
+            test_config(),
+            ZkChain::new(Address::ZERO, certified),
+            false,
+            sink,
+        )
+        .await
+        .unwrap();
+        assert!(!other_chain.requires_finalized_boundary());
+    }
+
+    #[tokio::test]
+    async fn finalized_priority_start_uses_the_last_finalized_prefix() {
+        use alloy::network::EthereumWallet;
+        use alloy::primitives::{Address, Bytes, U64};
+        use alloy::providers::ProviderBuilder;
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(mock.clone()),
+        )
+        .await
+        .unwrap()
+        .with_required_finalized_tag();
+        let chain = ZkChain::new(Address::ZERO, provider);
+
+        // Latest already includes the next request, but finalized only includes
+        // its predecessor. The restart search must anchor at the predecessor.
+        mock.push_success(&U64::from(12));
+        mock.push_success(&Bytes::new());
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        for total in [5, 0, 4, 5, 4] {
+            mock.push_success(&count(total));
+        }
+        assert_eq!(
+            find_l1_block_by_priority_id(&chain, 5, true).await.unwrap(),
+            7
+        );
+        assert!(mock.read_q().is_empty());
+
+        // A pre-existing local replay cursor ahead of finalized L1 is a
+        // reconciliation condition, not a reason to scan unfinalized blocks.
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        mock.push_success(&count(5));
+        assert!(
+            find_l1_block_by_priority_id(&chain, 6, true)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("reconcile before restart")
+        );
+        assert!(mock.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn finalized_priority_delivery_uses_finality_even_when_latest_has_only_one_confirmation()
+    {
+        use alloy::network::EthereumWallet;
+        use alloy::primitives::Address;
+        use alloy::providers::ProviderBuilder;
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(mock.clone()),
+        )
+        .await
+        .unwrap()
+        .with_required_finalized_tag();
+        let (sink, rx) = std::sync::mpsc::channel::<(u64, B256)>();
+        let mut watcher = L1TxWatcher {
+            next_l1_priority_id: 5,
+            next_position: (9, 0),
+            delivered_block_hash: Some(B256::repeat_byte(9)),
+            max_blocks: 5,
+            zk_chain: ZkChain::new(Address::ZERO, provider.clone()),
+            cached_total_priority_ops_resp: None,
+            confirmations: 2,
+            finalized_priority: true,
+            refresh_suffix: None,
+            sink: Box::new(sink),
+        };
+        let (log, tx_hash) = priority_log(5, 55, 10, B256::repeat_byte(10));
+        let tx =
+            L1PriorityEnvelope::try_from(NewPriorityRequest::decode_log(&log.inner).unwrap().data)
+                .unwrap();
+
+        // A latest height of 11 would leave this log one deep. Its certified
+        // finalized header is already 10, so two confirmations are irrelevant.
+        mock.push_success(&count(6));
+        mock.push_success(&block(10, B256::repeat_byte(10)));
+        mock.push_success(&block(10, B256::repeat_byte(10)));
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        watcher.enqueue(&provider, tx, &log).await.unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(5, tx_hash)]);
+        assert_eq!(watcher.next_l1_priority_id, 6);
+        assert!(mock.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn finalized_priority_waits_for_a_certificate_and_keeps_other_chains_confirmed() {
+        use alloy::network::EthereumWallet;
+        use alloy::providers::ProviderBuilder;
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let plain = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(mock.clone()),
+        )
+        .await
+        .unwrap();
+        let (_, mut ordinary, rx) = confirmed_priority_processor(mock.clone()).await;
+        mock.push_success(&alloy::primitives::U64::from(11));
+        assert_eq!(ordinary.admission_height(&plain).await.unwrap(), Some(9));
+        assert!(rx.try_iter().next().is_none());
+
+        ordinary.finalized_priority = true;
+        let certified = plain.with_required_finalized_tag();
+        mock.push_success(&None::<alloy::rpc::types::Block>);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                ordinary.admission_height(&certified)
+            )
+            .await
+            .is_err()
+        );
+        assert!(rx.try_iter().next().is_none());
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        assert!(matches!(
+            ordinary
+                .checked_window(&certified, 10, B256::repeat_byte(10))
+                .await,
+            Err(L1WatcherError::PriorityReorg(9))
+        ));
+        // A different unfinalized block at the same height is still outside the
+        // selected boundary and cannot put either payload into the queue.
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        assert!(matches!(
+            ordinary
+                .checked_window(&certified, 10, B256::repeat_byte(110))
+                .await,
+            Err(L1WatcherError::PriorityReorg(9))
+        ));
+        assert!(rx.try_iter().next().is_none());
+
+        // Gap retry uses the finalized cap too; it cannot reconsider block 10
+        // while the certificate still ends at 9, regardless of latest height.
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        assert_eq!(
+            ordinary
+                .retry_window_after_count(9, 10, Duration::from_millis(1), Ok(6))
+                .await
+                .unwrap(),
+            Some((9, 9))
+        );
+        assert!(mock.read_q().is_empty());
     }
 
     #[tokio::test]
@@ -1208,6 +1605,7 @@ mod tests {
             zk_chain: ZkChain::new(Address::ZERO, provider.clone()),
             cached_total_priority_ops_resp: Some(5),
             confirmations: 0,
+            finalized_priority: false,
             refresh_suffix: None,
             sink: Box::new(sink),
         };

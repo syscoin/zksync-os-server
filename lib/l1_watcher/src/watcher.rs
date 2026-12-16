@@ -103,6 +103,11 @@ impl<S, P: ProcessRawEvents> StartResolver<S, P> {
         resolver
     }
 
+    #[cfg(test)]
+    pub(crate) fn requires_finalized_boundary(&self) -> bool {
+        self.block_boundary == BlockBoundary::RequiredFinalized
+    }
+
     /// Resolves the starting point into a concrete start block and processor, producing a
     /// ready-to-run [`L1Watcher`].
     pub async fn resolve(self, start: S) -> anyhow::Result<L1Watcher<P>> {
@@ -167,6 +172,11 @@ pub struct L1Watcher<P> {
 }
 
 impl<P: ProcessRawEvents> L1Watcher<P> {
+    #[cfg(test)]
+    pub(crate) fn next_block_for_test(&self) -> BlockNumber {
+        self.next_block
+    }
+
     /// Builds a watcher for a single pre-resolved segment, tailing the confirmed boundary
     /// (`latest - confirmations`). Unlike a finalized-boundary watcher, it reacts to an
     /// event within `confirmations` blocks instead of waiting out finality.

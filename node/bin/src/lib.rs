@@ -165,6 +165,24 @@ fn frame_replay_profile(
     }
 }
 
+fn finalized_priority_policy(
+    replay_profile: zksync_os_network::version::ReplayProfile,
+    protocol_version: &ProtocolSemanticVersion,
+    required_finalized_tag: bool,
+    chain_id: u64,
+    l1_chain_id: u64,
+) -> bool {
+    use zksync_os_network::version::ReplayProfile;
+
+    replay_profile == ReplayProfile::CanonicalFrames
+        && protocol_version.is_direct_poda_v33()
+        && required_finalized_tag
+        && matches!(
+            (chain_id, l1_chain_id),
+            (ZKSYS_CHAIN_ID, NEVM_CHAIN_ID) | (57057, 5700)
+        )
+}
+
 async fn check_zksys_parent(provider: &impl Provider) -> anyhow::Result<()> {
     anyhow::ensure!(
         provider.get_chain_id().await? == NEVM_CHAIN_ID,
@@ -1055,6 +1073,19 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         tree_for_rpc,
     );
 
+    // SYSCOIN: only the checked direct Frame profile on its certified NEVM parent
+    // may consume priority requests at finality. Legacy Tanenbaum stays confirmed.
+    let require_finalized_priority = finalized_priority_policy(
+        replay_profile,
+        current_protocol_version,
+        node_startup_state
+            .l1_state
+            .diamond_proxy_l1
+            .provider()
+            .requires_finalized_tag(),
+        chain_id,
+        node_startup_state.l1_state.l1_chain_id,
+    );
     let pool = Pool::new(
         runtime.clone(),
         genesis.clone(),
@@ -1062,6 +1093,7 @@ pub async fn run(runtime: &Runtime, config: Config) -> ServerPorts {
         zksync_os_mempool::Config {
             node_role,
             chain_id,
+            require_finalized_priority,
             interop_roots_per_tx: config.sequencer_config.interop_roots_per_tx,
             bytecode_supplier_address,
             l1_watcher_config: config.l1_watcher_config.clone().into(),
@@ -2382,13 +2414,106 @@ mod tests {
 
 #[cfg(test)]
 mod replay_profile_tests {
-    use super::{check_frame_replay_registration, frame_genesis_anchor, frame_replay_profile};
+    use super::{
+        check_frame_replay_registration, finalized_priority_policy, frame_genesis_anchor,
+        frame_replay_profile,
+    };
     use crate::config::GenesisConfig;
     use alloy::primitives::B256;
     use zk_os_api_0_5_6::frame_profile::{CANONICAL_MARKER, LEGACY_MARKER, marker_key};
     use zksync_os_merkle_tree::{MerkleTree, PatchSet};
     use zksync_os_merkle_tree_api::TreeEntry;
     use zksync_os_network::version::ReplayProfile;
+
+    #[test]
+    fn finalized_priority_requires_the_registered_direct_profile_and_parent() {
+        use super::{NEVM_CHAIN_ID, ZKSYS_CHAIN_ID};
+        use zksync_os_types::ProtocolSemanticVersion;
+
+        let direct = ProtocolSemanticVersion::new(0, 33, 2);
+        let legacy_version = ProtocolSemanticVersion::new(0, 32, 0);
+        let cases = [
+            (
+                "5757 launch",
+                ReplayProfile::CanonicalFrames,
+                direct.clone(),
+                true,
+                ZKSYS_CHAIN_ID,
+                NEVM_CHAIN_ID,
+                true,
+            ),
+            (
+                "legacy profile",
+                ReplayProfile::Legacy,
+                direct.clone(),
+                true,
+                ZKSYS_CHAIN_ID,
+                NEVM_CHAIN_ID,
+                false,
+            ),
+            (
+                "legacy protocol",
+                ReplayProfile::CanonicalFrames,
+                legacy_version,
+                true,
+                ZKSYS_CHAIN_ID,
+                NEVM_CHAIN_ID,
+                false,
+            ),
+            (
+                "missing certificate",
+                ReplayProfile::CanonicalFrames,
+                direct.clone(),
+                false,
+                ZKSYS_CHAIN_ID,
+                NEVM_CHAIN_ID,
+                false,
+            ),
+            (
+                "wrong parent",
+                ReplayProfile::CanonicalFrames,
+                direct.clone(),
+                true,
+                ZKSYS_CHAIN_ID,
+                5700,
+                false,
+            ),
+            (
+                "local test chain",
+                ReplayProfile::CanonicalFrames,
+                direct.clone(),
+                true,
+                31337,
+                NEVM_CHAIN_ID,
+                false,
+            ),
+            (
+                "current Tanenbaum",
+                ReplayProfile::Legacy,
+                direct.clone(),
+                true,
+                57057,
+                5700,
+                false,
+            ),
+            (
+                "future registered Tanenbaum",
+                ReplayProfile::CanonicalFrames,
+                direct,
+                true,
+                57057,
+                5700,
+                true,
+            ),
+        ];
+        for (name, profile, version, required, child, parent, expected) in cases {
+            assert_eq!(
+                finalized_priority_policy(profile, &version, required, child, parent),
+                expected,
+                "{name}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn missing_finalized_registration_anchor_fails_immediately() {
