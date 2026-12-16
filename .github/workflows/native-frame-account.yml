@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: syscoin/pali-wallet
-          ref: 8f8832d1433c7601e813682a4d08b1b2d063b862
+          ref: 86ccc3a11b8e84321c16fef66c35153f5088f87b
           path: reference-wallet
           persist-credentials: false
           sparse-checkout: |
