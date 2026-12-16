@@ -125,6 +125,7 @@ impl<S, P: ProcessRawEvents> StartResolver<S, P> {
             address,
             next_block,
             scanned_anchor: None,
+            last_scanned_block: None,
             end_block,
             max_blocks_to_process,
             block_boundary,
@@ -157,6 +158,7 @@ pub struct L1Watcher<P> {
     next_block: BlockNumber,
     /// SYSCOIN: Empty confirmed windows need an anchor because a reorg can add a log behind the cursor.
     scanned_anchor: Option<(BlockNumber, B256)>,
+    last_scanned_block: Option<BlockNumber>,
     /// `Some(eb)` makes the watcher exit `run` once `next_block > eb`. `None` runs forever.
     end_block: Option<BlockNumber>,
     max_blocks_to_process: u64,
@@ -181,6 +183,7 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
             address,
             next_block,
             scanned_anchor: None,
+            last_scanned_block: None,
             end_block,
             max_blocks_to_process: config.max_blocks_to_process,
             block_boundary: BlockBoundary::Confirmed {
@@ -266,6 +269,22 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
         }
         const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
         let mut delay = INITIAL_BACKOFF;
+        if !linked
+            && self.last_scanned_block.is_some_and(|last| last >= cap)
+            && self.next_block > cap
+        {
+            // SYSCOIN: A fork can add a request behind an empty confirmed cursor,
+            // even when the new head is shorter. Count-based processors can rewind it now.
+            if let Some((start, confirmed)) = self
+                .processor
+                .retry_quiet_head_change(cap, self.last_scanned_block != Some(cap), delay)
+                .await?
+            {
+                self.next_block = self.next_block.min(start);
+                cap = cap.min(confirmed);
+                uncached = true;
+            }
+        }
         'windows: while self.next_block <= cap {
             let from_block = self.next_block;
             // Inspect up to `self.max_blocks_to_process` blocks at a time
@@ -372,6 +391,7 @@ impl<P: ProcessRawEvents> L1Watcher<P> {
             delay = INITIAL_BACKOFF;
             METRICS.most_recently_scanned_l1_block[&self.processor.name()].set(through);
             self.next_block = through + 1;
+            self.last_scanned_block = Some(through);
         }
 
         Ok(())

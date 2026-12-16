@@ -63,6 +63,16 @@ pub trait ProcessRawEvents: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// SYSCOIN: Reconcile an already scanned confirmed cursor when the head changes without advancing it.
+    async fn retry_quiet_head_change(
+        &mut self,
+        _through: u64,
+        _retreated: bool,
+        _delay: std::time::Duration,
+    ) -> Result<Option<(u64, u64)>, L1WatcherError> {
+        Ok(None)
+    }
+
     /// After a slow recovery, keep the checked block but refetch later blocks.
     fn take_suffix_refresh(&mut self) -> Option<SuffixRefresh> {
         None
@@ -153,6 +163,15 @@ where
         ProcessL1Event::retry_window(self, range, delay).await
     }
 
+    async fn retry_quiet_head_change(
+        &mut self,
+        through: u64,
+        retreated: bool,
+        delay: std::time::Duration,
+    ) -> Result<Option<(u64, u64)>, L1WatcherError> {
+        ProcessL1Event::retry_quiet_head_change(self, through, retreated, delay).await
+    }
+
     fn take_suffix_refresh(&mut self) -> Option<SuffixRefresh> {
         ProcessL1Event::take_suffix_refresh(self)
     }
@@ -205,6 +224,16 @@ pub trait ProcessL1Event {
     async fn retry_window(
         &mut self,
         _range: std::ops::RangeInclusive<u64>,
+        _delay: std::time::Duration,
+    ) -> Result<Option<(u64, u64)>, L1WatcherError> {
+        Ok(None)
+    }
+
+    /// SYSCOIN: Reconcile a changed head while the cursor is beyond its confirmed boundary.
+    async fn retry_quiet_head_change(
+        &mut self,
+        _through: u64,
+        _retreated: bool,
         _delay: std::time::Duration,
     ) -> Result<Option<(u64, u64)>, L1WatcherError> {
         Ok(None)

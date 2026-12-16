@@ -175,27 +175,23 @@ impl L1TxWatcher {
         provider: &NodeProvider,
         height: BlockNumber,
         expected: B256,
-        ready: bool,
     ) -> Result<Option<SuffixRefresh>, L1WatcherError> {
         // A shorter head can leave both checked hashes unchanged. Sample the
         // confirmation boundary before the headers, never after them.
-        let confirmed_through = if ready {
-            let Some(height) = self.confirmed_height(provider).await? else {
-                return Ok(None);
-            };
-            height
-        } else {
-            BlockNumber::MAX
+        let Some(confirmed_through) = self.confirmed_height(provider).await? else {
+            return Ok(None);
         };
+        if confirmed_through < height {
+            // SYSCOIN: The old block may no longer have a header. Return to the outer
+            // watcher so it can rescan from the delivered position.
+            self.cached_total_priority_ops_resp = None;
+            return Err(L1WatcherError::PriorityReorg(self.next_position.0));
+        }
         if !self
             .check_priority_anchor(provider, height, expected)
             .await?
         {
             return Ok(None);
-        }
-        if confirmed_through < height {
-            self.cached_total_priority_ops_resp = None;
-            return Err(L1WatcherError::PriorityReorg(self.next_position.0));
         }
         Ok(Some(SuffixRefresh {
             confirmed_through,
@@ -287,11 +283,9 @@ impl L1TxWatcher {
             let missing = self.next_l1_priority_id;
             // Even a historical count lookup can fail if the fork moved under it.
             let response = self.read_gap(provider, stop.0, target).await;
-            let ready = response.as_ref().is_ok_and(|logs| !logs.is_empty());
-            if let Some(mut refresh) = self
-                .checked_window(provider, stop.0, expected, ready)
-                .await?
-            {
+            // SYSCOIN: An empty response can mean the old trigger is now above
+            // the confirmed head. Check the fresh cap before its old header.
+            if let Some(mut refresh) = self.checked_window(provider, stop.0, expected).await? {
                 let mut logs = response?;
                 let still_present = trigger_present(&logs, trigger)?;
                 if logs.iter().any(|log| {
@@ -366,21 +360,11 @@ impl L1TxWatcher {
             )));
         }
         let mut visible = self.visible(id).await?;
-        if visible {
-            // SYSCOIN: the count alone cannot identify the transaction. Reuse a checked
-            // block for adjacent log positions, never for a different hash or height.
-            if self.delivered_block_hash != Some(hash) || self.next_position.0 != pos.0 {
-                let mut delay = Duration::from_millis(200);
-                while !self.check_priority_anchor(provider, pos.0, hash).await? {
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(10));
-                }
-            }
-        } else {
+        if !visible {
             // A replacement can make the count sufficient for a different transaction
             // with this ID. Check the headers after the count, including on success.
             loop {
-                if let Some(refresh) = self.checked_window(provider, pos.0, hash, visible).await?
+                if let Some(refresh) = self.checked_window(provider, pos.0, hash).await?
                     && visible
                 {
                     self.refresh_suffix = Some(refresh);
@@ -391,6 +375,20 @@ impl L1TxWatcher {
                 visible = self.visible(id).await?;
             }
         }
+        // SYSCOIN: A count or earlier header check can go stale while this event waits.
+        // Check again for every delivery, including adjacent logs on one block.
+        let mut delay = Duration::from_millis(200);
+        loop {
+            if let Some(checked) = self.checked_window(provider, pos.0, hash).await? {
+                if let Some(refresh) = &mut self.refresh_suffix {
+                    refresh.confirmed_through =
+                        refresh.confirmed_through.min(checked.confirmed_through);
+                }
+                break;
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
+        }
         tracing::debug!(priority_id = id, hash = ?tx.hash(), "sending new priority transaction for processing");
         self.sink.push(Arc::new(tx)).await;
         self.next_l1_priority_id = id + 1;
@@ -398,32 +396,14 @@ impl L1TxWatcher {
         self.delivered_block_hash = Some(hash);
         Ok(())
     }
-}
 
-#[async_trait::async_trait]
-impl ProcessL1Event for L1TxWatcher {
-    const NAME: &'static str = "priority_tx";
-
-    type SolEvent = NewPriorityRequest;
-    type WatchedEvent = L1PriorityEnvelope;
-
-    fn order_events(logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
-        crate::traits::ordered_mined_logs(logs)
-    }
-
-    async fn retry_window(
+    async fn retry_window_after_count(
         &mut self,
-        range: std::ops::RangeInclusive<BlockNumber>,
+        from: BlockNumber,
+        through: BlockNumber,
         mut delay: Duration,
+        count: Result<u64, ContractError>,
     ) -> Result<Option<(BlockNumber, BlockNumber)>, L1WatcherError> {
-        // A quiet queue has no next log to expose an omission. The latest count
-        // can also include unconfirmed requests outside this window.
-        let (from, through) = range.into_inner();
-        let from = from.max(self.next_position.0);
-        let count = self
-            .zk_chain
-            .get_total_priority_txs_at_block(through.into())
-            .await;
         if matches!(count, Ok(n) if n == self.next_l1_priority_id) {
             return Ok(None);
         }
@@ -451,7 +431,9 @@ impl ProcessL1Event for L1TxWatcher {
             }
             // The original block can disappear during the count call.
             let start = match count {
-                _ if confirmed < through => from,
+                // SYSCOIN: A shorter head can expose a missed request before this window.
+                // Keep the last delivered position so the next confirmed cap can scan it.
+                _ if confirmed < through => self.next_position.0,
                 Ok(n) if n > self.next_l1_priority_id => self.first_missing_block(through).await?,
                 Ok(_) => from,
                 Err(ContractError::CallAtBlock(err, ..)) if matches!(&*err, alloy::contract::Error::TransportError(e) if retryable(e)) => {
@@ -461,6 +443,66 @@ impl ProcessL1Event for L1TxWatcher {
             };
             return Ok(Some((start, confirmed)));
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl ProcessL1Event for L1TxWatcher {
+    const NAME: &'static str = "priority_tx";
+
+    type SolEvent = NewPriorityRequest;
+    type WatchedEvent = L1PriorityEnvelope;
+
+    fn order_events(logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
+        crate::traits::ordered_mined_logs(logs)
+    }
+
+    async fn retry_window(
+        &mut self,
+        range: std::ops::RangeInclusive<BlockNumber>,
+        delay: Duration,
+    ) -> Result<Option<(BlockNumber, BlockNumber)>, L1WatcherError> {
+        // SYSCOIN: A quiet queue has no next log to expose an omission. The latest
+        // count can also include unconfirmed requests outside this window.
+        let (from, through) = range.into_inner();
+        let from = from.max(self.next_position.0);
+        let count = self
+            .zk_chain
+            .get_total_priority_txs_at_block(through.into())
+            .await;
+        self.retry_window_after_count(from, through, delay, count)
+            .await
+    }
+
+    async fn retry_quiet_head_change(
+        &mut self,
+        through: BlockNumber,
+        retreated: bool,
+        delay: Duration,
+    ) -> Result<Option<(BlockNumber, BlockNumber)>, L1WatcherError> {
+        // SYSCOIN: A shorter head can put the old delivered position outside the
+        // confirmed boundary. It cannot contain the next request behind that position.
+        if through < self.next_position.0 {
+            return Ok(retreated.then_some((self.next_position.0, through)));
+        }
+        let count = self
+            .zk_chain
+            .get_total_priority_txs_at_block(through.into())
+            .await;
+        if let Ok(n) = count {
+            if n < self.next_l1_priority_id {
+                return Err(L1WatcherError::Other(anyhow::anyhow!(
+                    "priority count below delivered prefix at block {through}"
+                )));
+            }
+            if n == self.next_l1_priority_id {
+                // SYSCOIN: A retreat can unconfirm a request between the new cap
+                // and the old cursor. Keep that suffix for the next head advance.
+                return Ok(retreated.then_some((through.saturating_add(1), through)));
+            }
+        }
+        self.retry_window_after_count(self.next_position.0, through, delay, count)
+            .await
     }
 
     fn delivered_block(&self) -> Option<(u64, B256)> {
@@ -526,6 +568,577 @@ mod tests {
         async fn push(&mut self, item: Arc<L1PriorityEnvelope>) {
             self.send(item.priority_id()).unwrap();
         }
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink<Arc<L1PriorityEnvelope>> for std::sync::mpsc::Sender<(u64, B256)> {
+        async fn push(&mut self, item: Arc<L1PriorityEnvelope>) {
+            self.send((item.priority_id(), *item.hash())).unwrap();
+        }
+    }
+
+    fn priority_log(id: u64, value: u64, height: u64, block_hash: B256) -> (Log, B256) {
+        use alloy::primitives::{Address, U256, keccak256};
+        use alloy::sol_types::SolValue;
+        use zksync_os_contract_interface::L2CanonicalTransaction;
+
+        let zero = U256::ZERO;
+        let transaction = L2CanonicalTransaction {
+            txType: U256::from(127),
+            from: zero,
+            to: zero,
+            gasLimit: U256::from(200_000),
+            gasPerPubdataByteLimit: U256::from(800),
+            maxFeePerGas: zero,
+            maxPriorityFeePerGas: zero,
+            paymaster: zero,
+            nonce: U256::from(id),
+            value: U256::from(value),
+            reserved: [zero; 4],
+            data: Default::default(),
+            signature: Default::default(),
+            factoryDeps: vec![],
+            paymasterInput: Default::default(),
+            reservedDynamic: Default::default(),
+        };
+        let event = NewPriorityRequest {
+            txId: transaction.nonce,
+            txHash: keccak256(transaction.abi_encode()),
+            expirationTimestamp: 0,
+            transaction,
+            factoryDeps: vec![],
+        };
+        let hash = *L1PriorityEnvelope::try_from(event.clone()).unwrap().hash();
+        let log = Log {
+            inner: alloy::primitives::Log {
+                address: Address::ZERO,
+                data: event.encode_log_data(),
+            },
+            block_number: Some(height),
+            block_hash: Some(block_hash),
+            log_index: Some(id),
+            ..Log::default()
+        };
+        (log, hash)
+    }
+
+    fn block(height: u64, hash: B256) -> alloy::rpc::types::Block {
+        let mut block: alloy::rpc::types::Block = Default::default();
+        block.header.inner.number = height;
+        block.header.hash = hash;
+        block
+    }
+
+    fn count(total: u64) -> alloy::primitives::Bytes {
+        use alloy::primitives::U256;
+        alloy::primitives::Bytes::from(U256::from(total).to_be_bytes::<32>().to_vec())
+    }
+
+    async fn confirmed_priority_scan(
+        mock: alloy::transports::mock::Asserter,
+        next_block: u64,
+        next_position: (u64, u64),
+    ) -> (
+        crate::L1Watcher<L1TxWatcher>,
+        std::sync::mpsc::Receiver<(u64, B256)>,
+    ) {
+        use alloy::network::EthereumWallet;
+        use alloy::primitives::Address;
+        use alloy::providers::ProviderBuilder;
+
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(mock),
+        )
+        .await
+        .unwrap();
+        let (sink, rx) = std::sync::mpsc::channel::<(u64, B256)>();
+        let watcher = L1TxWatcher {
+            next_l1_priority_id: 5,
+            next_position,
+            delivered_block_hash: Some(B256::repeat_byte(next_position.0 as u8)),
+            max_blocks: 5,
+            zk_chain: ZkChain::new(Address::ZERO, provider.clone()),
+            cached_total_priority_ops_resp: None,
+            confirmations: 2,
+            refresh_suffix: None,
+            sink: Box::new(sink),
+        };
+        let scan = crate::L1Watcher::new_confirmed(
+            L1WatcherConfig {
+                max_blocks_to_process: 5,
+                confirmations: 2,
+                poll_interval: Duration::from_secs(1),
+                finalized_poll_interval: Duration::from_secs(1),
+                logs_cache_capacity: 0,
+            },
+            provider,
+            Address::ZERO.into(),
+            next_block,
+            None,
+            watcher,
+        );
+        (scan, rx)
+    }
+
+    async fn confirmed_priority_processor(
+        mock: alloy::transports::mock::Asserter,
+    ) -> (
+        NodeProvider,
+        L1TxWatcher,
+        std::sync::mpsc::Receiver<(u64, B256)>,
+    ) {
+        use alloy::network::EthereumWallet;
+        use alloy::primitives::Address;
+        use alloy::providers::ProviderBuilder;
+
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(mock),
+        )
+        .await
+        .unwrap();
+        let (sink, rx) = std::sync::mpsc::channel::<(u64, B256)>();
+        let watcher = L1TxWatcher {
+            next_l1_priority_id: 5,
+            next_position: (9, 0),
+            delivered_block_hash: Some(B256::repeat_byte(9)),
+            max_blocks: 5,
+            zk_chain: ZkChain::new(Address::ZERO, provider.clone()),
+            cached_total_priority_ops_resp: None,
+            confirmations: 2,
+            refresh_suffix: None,
+            sink: Box::new(sink),
+        };
+        (provider, watcher, rx)
+    }
+
+    #[tokio::test]
+    async fn ready_priority_rewinds_when_latest_head_loses_a_confirmation() {
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let (provider, mut watcher, rx) = confirmed_priority_processor(mock.clone()).await;
+        let (log, _) = priority_log(5, 55, 10, B256::repeat_byte(10));
+        let tx =
+            L1PriorityEnvelope::try_from(NewPriorityRequest::decode_log(&log.inner).unwrap().data)
+                .unwrap();
+
+        // SYSCOIN: The previous tip confirms block 10 and both old headers match. The
+        // head then retreats before delivery, leaving block 10 only one deep.
+        mock.push_success(&alloy::primitives::U64::from(12));
+        mock.push_success(&block(10, B256::repeat_byte(10)));
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        assert!(
+            watcher
+                .checked_window(&provider, 10, B256::repeat_byte(10))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(11));
+
+        let err = watcher.enqueue(&provider, tx, &log).await.unwrap_err();
+        assert!(matches!(err, L1WatcherError::PriorityReorg(9)));
+        assert!(rx.try_iter().next().is_none());
+        assert_eq!(watcher.next_l1_priority_id, 5);
+        assert!(mock.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ready_priority_rewinds_without_waiting_for_a_missing_old_header() {
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let (provider, mut watcher, rx) = confirmed_priority_processor(mock.clone()).await;
+        let (log, _) = priority_log(5, 55, 10, B256::repeat_byte(10));
+        let tx =
+            L1PriorityEnvelope::try_from(NewPriorityRequest::decode_log(&log.inner).unwrap().data)
+                .unwrap();
+
+        // SYSCOIN: The old event is at 10, but the current tip is only 9. A header
+        // lookup for 10 would return None and must not trap enqueue in a retry.
+        mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(9));
+        mock.push_success(&None::<alloy::rpc::types::Block>);
+        let err =
+            tokio::time::timeout(Duration::from_secs(1), watcher.enqueue(&provider, tx, &log))
+                .await
+                .expect("underconfirmed request must return to the outer scan")
+                .unwrap_err();
+        assert!(matches!(err, L1WatcherError::PriorityReorg(9)));
+        assert_eq!(watcher.next_l1_priority_id, 5);
+        assert!(rx.try_iter().next().is_none());
+        assert_eq!(mock.read_q().len(), 1);
+
+        // SYSCOIN: Once headers are available again, the delivered prefix still has to
+        // match before this old event can enter the sink.
+        mock.pop_response();
+        let tx =
+            L1PriorityEnvelope::try_from(NewPriorityRequest::decode_log(&log.inner).unwrap().data)
+                .unwrap();
+        mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(12));
+        mock.push_success(&block(10, B256::repeat_byte(10)));
+        mock.push_success(&block(9, B256::repeat_byte(109)));
+        let err = watcher.enqueue(&provider, tx, &log).await.unwrap_err();
+        assert!(err.to_string().contains("reconcile before restart"));
+        assert!(rx.try_iter().next().is_none());
+        assert!(mock.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gap_recovery_rescans_lower_confirmed_request_after_trigger_disappears() {
+        use alloy::primitives::Address;
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let (provider, mut watcher, rx) = confirmed_priority_processor(mock.clone()).await;
+        watcher.next_position = (6, 5);
+        watcher.delivered_block_hash = Some(B256::repeat_byte(6));
+        let (trigger, _) = priority_log(7, 77, 10, B256::repeat_byte(10));
+
+        // SYSCOIN: The old trigger at 10 vanishes when the head falls to 9.
+        // The count has no ID 7, but a new ID 5 is already confirmed at 7.
+        mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(9));
+        mock.push_success(&None::<alloy::rpc::types::Block>);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            watcher.recover_gap(&provider, &trigger, 7),
+        )
+        .await
+        .expect("stale gap trigger must return to the outer scan");
+        assert!(matches!(result, Err(L1WatcherError::PriorityReorg(6))));
+        assert_eq!(watcher.next_l1_priority_id, 5);
+        assert!(rx.try_iter().next().is_none());
+        assert_eq!(mock.read_q().len(), 1);
+        mock.pop_response();
+
+        let (old_prefix, _) = priority_log(4, 44, 6, B256::repeat_byte(6));
+        let (missing, missing_hash) = priority_log(5, 55, 7, B256::repeat_byte(107));
+        mock.push_success(&[old_prefix, missing]);
+        mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(9));
+        mock.push_success(&block(7, B256::repeat_byte(107)));
+        mock.push_success(&block(6, B256::repeat_byte(6)));
+        mock.push_success(&count(6));
+        let mut scan = crate::L1Watcher::new_confirmed(
+            L1WatcherConfig {
+                max_blocks_to_process: 5,
+                confirmations: 2,
+                poll_interval: Duration::from_secs(1),
+                finalized_poll_interval: Duration::from_secs(1),
+                logs_cache_capacity: 0,
+            },
+            provider,
+            Address::ZERO.into(),
+            6,
+            None,
+            watcher,
+        );
+        scan.poll(7, None, true).await.unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(5, missing_hash)]);
+        assert!(mock.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn count_wait_rescans_lower_confirmed_replacement_after_old_header_disappears() {
+        use alloy::primitives::Address;
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let (provider, mut watcher, rx) = confirmed_priority_processor(mock.clone()).await;
+        watcher.next_position = (6, 5);
+        watcher.delivered_block_hash = Some(B256::repeat_byte(6));
+        let (old_log, old_hash) = priority_log(5, 50, 10, B256::repeat_byte(10));
+        let old_tx = L1PriorityEnvelope::try_from(
+            NewPriorityRequest::decode_log(&old_log.inner).unwrap().data,
+        )
+        .unwrap();
+
+        // SYSCOIN: The old ID 5 is gone on a shorter branch at head 9. Its
+        // count is 5, and the absent block-10 header must not trap this event.
+        mock.push_success(&count(5));
+        mock.push_success(&alloy::primitives::U64::from(9));
+        mock.push_success(&None::<alloy::rpc::types::Block>);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            watcher.enqueue(&provider, old_tx, &old_log),
+        )
+        .await
+        .expect("stale count wait must return to the outer scan");
+        assert!(matches!(result, Err(L1WatcherError::PriorityReorg(6))));
+        assert!(rx.try_iter().next().is_none());
+        assert_eq!(mock.read_q().len(), 1);
+        mock.pop_response();
+
+        let (old_prefix, _) = priority_log(4, 44, 6, B256::repeat_byte(6));
+        let (replacement, replacement_hash) = priority_log(5, 55, 7, B256::repeat_byte(107));
+        // SYSCOIN: A later fork adds ID 5 at block 7; the outer rescan must
+        // accept this payload after abandoning the stale block-10 event.
+        assert_ne!(old_hash, replacement_hash);
+        mock.push_success(&[old_prefix, replacement]);
+        mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(9));
+        mock.push_success(&block(7, B256::repeat_byte(107)));
+        mock.push_success(&block(6, B256::repeat_byte(6)));
+        mock.push_success(&count(6));
+        let mut scan = crate::L1Watcher::new_confirmed(
+            L1WatcherConfig {
+                max_blocks_to_process: 5,
+                confirmations: 2,
+                poll_interval: Duration::from_secs(1),
+                finalized_poll_interval: Duration::from_secs(1),
+                logs_cache_capacity: 0,
+            },
+            provider,
+            Address::ZERO.into(),
+            6,
+            None,
+            watcher,
+        );
+        scan.poll(7, None, true).await.unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(5, replacement_hash)]);
+        assert!(mock.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn adjacent_priority_log_checks_replaced_block_before_second_delivery() {
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let (provider, mut watcher, rx) = confirmed_priority_processor(mock.clone()).await;
+        let old_block = B256::repeat_byte(10);
+        let (first, first_hash) = priority_log(5, 55, 10, old_block);
+        let (second, _) = priority_log(6, 66, 10, old_block);
+        let first_tx = L1PriorityEnvelope::try_from(
+            NewPriorityRequest::decode_log(&first.inner).unwrap().data,
+        )
+        .unwrap();
+        let second_tx = L1PriorityEnvelope::try_from(
+            NewPriorityRequest::decode_log(&second.inner).unwrap().data,
+        )
+        .unwrap();
+
+        mock.push_success(&count(7));
+        mock.push_success(&alloy::primitives::U64::from(12));
+        mock.push_success(&block(10, old_block));
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        watcher.enqueue(&provider, first_tx, &first).await.unwrap();
+
+        // SYSCOIN: The old second log still has ID 6 and the cached count is 7. Only a
+        // per-delivery header read can catch the different canonical payload.
+        mock.push_success(&alloy::primitives::U64::from(12));
+        mock.push_success(&block(10, B256::repeat_byte(110)));
+        let err = watcher
+            .enqueue(&provider, second_tx, &second)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("reconcile before restart"));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(5, first_hash)]);
+        assert_eq!(watcher.next_l1_priority_id, 6);
+        assert!(mock.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn quiet_same_height_priority_fork_reconciles_count_without_next_head() {
+        use alloy::transports::mock::Asserter;
+        let mock = Asserter::new();
+        let (mut scan, rx) = confirmed_priority_scan(mock.clone(), 10, (9, 0)).await;
+
+        // SYSCOIN: The old branch has no ID 5 in its confirmed block 10.
+        mock.push_success(&Vec::<Log>::new());
+        mock.push_success(&count(5));
+        scan.poll(10, None, true).await.unwrap();
+        assert!(rx.try_iter().next().is_none());
+        assert!(mock.read_q().is_empty());
+
+        // SYSCOIN: An empty-to-empty fork must not trigger another getLogs scan.
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        mock.push_success(&count(5));
+        scan.poll(10, None, false).await.unwrap();
+        assert!(rx.try_iter().next().is_none());
+        assert!(mock.read_q().is_empty());
+
+        // SYSCOIN: Another same-height fork inserts two requests into the scanned block.
+        // No newer L1 head is supplied: recovery must happen on this poll.
+        let (first, first_hash) = priority_log(5, 51, 10, B256::repeat_byte(110));
+        let (second, second_hash) = priority_log(6, 61, 10, B256::repeat_byte(110));
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        mock.push_success(&count(7));
+        mock.push_success(&alloy::primitives::U64::from(12));
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        mock.push_success(&[first, second]);
+        mock.push_success(&count(7));
+        mock.push_success(&alloy::primitives::U64::from(12));
+        mock.push_success(&block(10, B256::repeat_byte(110)));
+        mock.push_success(&block(9, B256::repeat_byte(9)));
+        mock.push_success(&alloy::primitives::U64::from(12));
+        mock.push_success(&block(10, B256::repeat_byte(110)));
+        mock.push_success(&count(7));
+        scan.poll(10, None, false).await.unwrap();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [(5, first_hash), (6, second_hash)]
+        );
+        assert!(mock.read_q().is_empty());
+
+        // SYSCOIN: A linked idle poll does not query the count or enqueue duplicates.
+        scan.poll(10, None, true).await.unwrap();
+        assert!(rx.try_iter().next().is_none());
+        assert!(mock.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shorter_confirmed_head_rewinds_to_new_priority_request() {
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let (mut scan, rx) = confirmed_priority_scan(mock.clone(), 9, (8, 5)).await;
+
+        // SYSCOIN: Block 10 was scanned empty at a latest height of 12.
+        mock.push_success(&Vec::<Log>::new());
+        mock.push_success(&count(5));
+        scan.poll(10, None, true).await.unwrap();
+        assert!(mock.read_q().is_empty());
+
+        // SYSCOIN: Below the delivered position there is no eligible suffix to
+        // search, so a shorter cap must not make a historical count call.
+        mock.push_success(&block(8, B256::repeat_byte(8)));
+        scan.poll(7, None, false).await.unwrap();
+        assert!(mock.read_q().is_empty());
+        assert!(rx.try_iter().next().is_none());
+
+        // SYSCOIN: The replacement head at 11 confirms a new ID 5 in block 9. It
+        // must be delivered without waiting for the head to regain height 12.
+        let (new_log, new_hash) = priority_log(5, 55, 9, B256::repeat_byte(109));
+        mock.push_success(&block(8, B256::repeat_byte(8)));
+        mock.push_success(&[new_log]);
+        mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(11));
+        mock.push_success(&block(9, B256::repeat_byte(109)));
+        mock.push_success(&block(8, B256::repeat_byte(8)));
+        mock.push_success(&count(6));
+        scan.poll(9, None, false).await.unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(5, new_hash)]);
+        assert!(mock.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn low_count_retreat_preserves_next_confirmed_block() {
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let (mut scan, rx) = confirmed_priority_scan(mock.clone(), 8, (7, 5)).await;
+
+        // SYSCOIN: The original confirmed cap 10 had no request after ID 4.
+        mock.push_success(&Vec::<Log>::new());
+        mock.push_success(&count(5));
+        scan.poll(10, None, true).await.unwrap();
+
+        // SYSCOIN: A shorter changed head confirms only through block 7. Its
+        // equal count cannot justify retaining the old cursor at block 11.
+        mock.push_success(&block(7, B256::repeat_byte(7)));
+        mock.push_success(&count(5));
+        scan.poll(7, None, false).await.unwrap();
+        assert!(rx.try_iter().next().is_none());
+        assert!(mock.read_q().is_empty());
+
+        // SYSCOIN: The next linked head confirms ID 5 at block 8. There is no
+        // further fork notification and the old cap 10 is never regained.
+        let (new_log, new_hash) = priority_log(5, 58, 8, B256::repeat_byte(108));
+        mock.push_success(&[new_log]);
+        mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(10));
+        mock.push_success(&block(8, B256::repeat_byte(108)));
+        mock.push_success(&block(7, B256::repeat_byte(7)));
+        mock.push_success(&count(6));
+        scan.poll(8, None, true).await.unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(5, new_hash)]);
+        assert!(mock.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn quiet_count_ahead_keeps_rewind_when_head_retreats_during_retry() {
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let (mut scan, rx) = confirmed_priority_scan(mock.clone(), 8, (7, 5)).await;
+
+        // SYSCOIN: The old head at 12 allowed an empty scan through block 10.
+        mock.push_success(&Vec::<Log>::new());
+        mock.push_success(&count(5));
+        scan.poll(10, None, true).await.unwrap();
+
+        // SYSCOIN: The changed head exposes a higher count at 10, then retreats
+        // during the retry delay so only block 7 remains confirmed.
+        let (old_prefix, _) = priority_log(4, 40, 7, B256::repeat_byte(7));
+        mock.push_success(&block(7, B256::repeat_byte(7)));
+        mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(9));
+        mock.push_success(&block(7, B256::repeat_byte(7)));
+        mock.push_success(&[old_prefix]);
+        mock.push_success(&count(5));
+        scan.poll(10, None, false).await.unwrap();
+        assert!(rx.try_iter().next().is_none());
+        assert!(mock.read_q().is_empty());
+
+        // SYSCOIN: When block 8 becomes confirmed, its new ID must be read from
+        // the retained rewind position without waiting for cap 10 again.
+        let (new_log, new_hash) = priority_log(5, 55, 8, B256::repeat_byte(108));
+        mock.push_success(&[new_log]);
+        mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(10));
+        mock.push_success(&block(8, B256::repeat_byte(108)));
+        mock.push_success(&block(7, B256::repeat_byte(7)));
+        mock.push_success(&count(6));
+        scan.poll(8, None, true).await.unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(5, new_hash)]);
+        assert!(mock.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ordinary_incomplete_window_keeps_rewind_when_head_retreats() {
+        use alloy::transports::mock::Asserter;
+
+        let mock = Asserter::new();
+        let (mut scan, rx) = confirmed_priority_scan(mock.clone(), 8, (7, 5)).await;
+
+        // SYSCOIN: Block 9 was scanned empty before the count later advanced.
+        mock.push_success(&Vec::<Log>::new());
+        mock.push_success(&count(5));
+        scan.poll(9, None, true).await.unwrap();
+
+        // SYSCOIN: The ordinary block-10 window misses ID 5, then the head
+        // retreats during retry. Its old window start cannot remain the cursor.
+        let (old_prefix, _) = priority_log(4, 40, 7, B256::repeat_byte(7));
+        mock.push_success(&Vec::<Log>::new());
+        mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(9));
+        mock.push_success(&block(7, B256::repeat_byte(7)));
+        mock.push_success(&[old_prefix]);
+        mock.push_success(&count(5));
+        scan.poll(10, None, true).await.unwrap();
+        assert!(rx.try_iter().next().is_none());
+        assert!(mock.read_q().is_empty());
+
+        // SYSCOIN: Once cap reaches 8, the newly confirmed ID is still in range.
+        let (new_log, new_hash) = priority_log(5, 56, 8, B256::repeat_byte(108));
+        mock.push_success(&[new_log]);
+        mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(10));
+        mock.push_success(&block(8, B256::repeat_byte(108)));
+        mock.push_success(&block(7, B256::repeat_byte(7)));
+        mock.push_success(&count(6));
+        scan.poll(8, None, true).await.unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(5, new_hash)]);
+        assert!(mock.read_q().is_empty());
     }
 
     #[tokio::test]
@@ -615,11 +1228,15 @@ mod tests {
             mock.push_success(&alloy::primitives::U64::from(12));
             mock.push_success(&block(10, B256::repeat_byte(10)));
             if logs.len() == 2 {
+                mock.push_success(&alloy::primitives::U64::from(12));
                 mock.push_success(&block(9, B256::repeat_byte(9)));
             } else if logs.len() == 4 {
                 mock.push_success(&block(9, B256::repeat_byte(9)));
+                mock.push_success(&alloy::primitives::U64::from(12));
                 mock.push_success(&block(10, B256::repeat_byte(10)));
                 mock.push_success(&block(9, B256::repeat_byte(9)));
+                mock.push_success(&alloy::primitives::U64::from(12));
+                mock.push_success(&block(10, B256::repeat_byte(10)));
             }
         }
         watcher
@@ -662,6 +1279,7 @@ mod tests {
         mock.push_success(&[trigger, stale]);
         // The trigger is replaced while waiting for the count to include the missing ID.
         mock.push_success(&count(5));
+        mock.push_success(&alloy::primitives::U64::from(13));
         mock.push_success(&block(11, B256::repeat_byte(11)));
         mock.push_success(&block(10, B256::repeat_byte(10)));
         mock.push_success(&count(7));
@@ -672,6 +1290,7 @@ mod tests {
         mock.push_success(&alloy::primitives::U64::from(13));
         mock.push_success(&[priority(4), replacement]);
         mock.push_success(&count(6));
+        mock.push_success(&alloy::primitives::U64::from(13));
         mock.push_success(&block(11, B256::repeat_byte(12)));
         mock.push_success(&block(10, B256::repeat_byte(10)));
         let mut scan = crate::L1Watcher::new_confirmed(
@@ -710,12 +1329,18 @@ mod tests {
             mock.push_success(&block(12, B256::repeat_byte(12)));
             mock.push_success(&block(11, B256::repeat_byte(12)));
         }
+        mock.push_success(&alloy::primitives::U64::from(14));
         mock.push_success(&block(12, B256::repeat_byte(12)));
         mock.push_success(&block(11, B256::repeat_byte(12)));
+        for _ in 0..4 {
+            mock.push_success(&alloy::primitives::U64::from(14));
+            mock.push_success(&block(12, B256::repeat_byte(12)));
+        }
         mock.push_success(&count(11));
         scan.poll(13, None, true).await.unwrap();
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [6, 7, 8, 9, 10]);
         mock.push_success(&[at(11, 13)]);
+        mock.push_success(&alloy::primitives::U64::from(15));
         mock.push_success(&block(13, B256::repeat_byte(13)));
         mock.push_success(&block(12, B256::repeat_byte(12)));
         mock.push_success(&count(12));
@@ -730,6 +1355,7 @@ mod tests {
         mock.push_success(&block(13, B256::repeat_byte(13)));
         mock.push_success(&[at(11, 13), at(12, 14)]);
         mock.push_success(&count(13));
+        mock.push_success(&alloy::primitives::U64::from(16));
         mock.push_success(&block(14, B256::repeat_byte(14)));
         mock.push_success(&block(13, B256::repeat_byte(13)));
         mock.push_success(&count(13));
@@ -748,6 +1374,7 @@ mod tests {
         // The latest count can already cover the new ID on a different prefix.
         mock.push_success(&[at(13, 15)]);
         mock.push_success(&count(14));
+        mock.push_success(&alloy::primitives::U64::from(17));
         mock.push_success(&block(15, B256::repeat_byte(15)));
         mock.push_success(&block(14, B256::repeat_byte(99)));
         let err = scan.poll(15, None, true).await.unwrap_err();
