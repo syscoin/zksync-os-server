@@ -11,7 +11,7 @@ import sys
 import check
 
 
-REVISION = "fda4b001568491b9ac6dfad53f5485bb2f8d7f2a"
+REVISION = "93df13a7a5c2bbc9b966df5cd640864c97c3a3c0"
 DOMAINS = {"5757": "syscoin.org", "57057": "tanenbaum.io"}
 MAX_BYTES = 256 * 1024
 

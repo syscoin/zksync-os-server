@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repository=https://github.com/syscoin/zksys-blockscout.git
-revision=fda4b001568491b9ac6dfad53f5485bb2f8d7f2a
+revision=93df13a7a5c2bbc9b966df5cd640864c97c3a3c0
 version=12.1.0
 source_dir=$(mktemp -d)
 trap 'rm -rf -- "$source_dir"' EXIT

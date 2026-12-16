@@ -13,7 +13,7 @@ Use a fresh database per v33 genesis. Both profiles use Ethereum JSON-RPC and th
 
 Build locally for the target architecture. Compose uses these local tags with pulling disabled.
 
-Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/fda4b001568491b9ac6dfad53f5485bb2f8d7f2a). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-fda4b0015684` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
+Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/93df13a7a5c2bbc9b966df5cd640864c97c3a3c0). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-93df13a7a5c2` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
 
 Build [the unmodified frontend](https://github.com/blockscout/frontend/tree/f06ca43cbb8fd68618e19e8cde710e61ffb0efbc) from its checkout.
 
@@ -70,7 +70,7 @@ Verify the public RPC against the same identifiers before exposing the proxy thr
 ### Native Frame history
 
 For v33 qualification, query the private backend's Etherscan API with
-`module=account&action=txlist&address=<account>&frame_transfers=1`.
+`module=account&action=txlist&address=<account>&frame_transfers=1&frame_candidates=1`.
 Check a recipient who appears only in a successful type-6 Frame's EIP-7708 log.
 The transaction must appear once with the original payer and outer value.
 Compare the matching `nativeTransfers` entries with the receipt by log index,
@@ -92,9 +92,25 @@ It reads the first page by address before looking up the discovered transaction.
 RECIPIENT="$TEST_RECIPIENT" AMOUNT_WEI="$TEST_PAYMENT_WEI" python3 -B check_activity.py
 ```
 
-The check requires a unique payment on that page, an unchanged outer
-transaction with zero value and a matching native log in a successful,
-finalized receipt. Keep the reported hash out of Pali. Open a clean watch-only
+The default check requires a successful, finalized receipt and a zero-value
+outer transaction. Use a different recipient to check a native transfer that
+survived a later frame failure. The envelope must report failure, with the
+transfer listed only under `nativeTransferCandidates`. The second option
+applies only to 5757. An older explorer may ignore it.
+
+```sh
+ACTIVITY_CASE=retained RECIPIENT="$RETAINED_RECIPIENT" AMOUNT_WEI="$RETAINED_WEI" python3 -B check_activity.py
+```
+
+Both checks require a unique match and compare the indexed row to the
+finalized transaction, the ordered logs of each successful frame and the
+native transfer at its exact position. The RPC leaves the target blank.
+Blockscout shows the external sender-mode target when there is exactly one.
+Use a recipient that appears only in the logs. For the second check, verify
+that Activity keeps the envelope failure and shows only the confirmed
+movements. A candidate alone is insufficient evidence of payment.
+
+Keep the reported hash out of Pali. Open a clean watch-only
 profile on each wallet platform, verify the amount and direction in Activity,
 then open the row and compare its hash with the report. Refresh to check for
 duplicates. Keep live wallet rollout on hold until both paths pass.
