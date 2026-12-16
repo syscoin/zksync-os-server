@@ -55,8 +55,12 @@ alloy::sol! {
         bytes32[] sides;
     }
 
+    // SYSCOIN: Read the confirmed schedule while an earlier upgrade event waits, so an
+    // administrator's replacement timestamp can supersede it before watcher enqueue.
+    #[sol(rpc)]
     interface ServerNotifier {
         event UpgradeTimestampUpdated(uint256 indexed chainId, uint256 indexed protocolVersion, uint256 upgradeTimestamp);
+        function protocolVersionToUpgradeTimestamp(uint256 chainId, uint256 oldProtocolVersion) external view returns (uint256);
     }
 
     interface ISystemContext {
@@ -262,6 +266,9 @@ alloy::sol! {
         /// given (old) protocol version. Non-zero means this CTM owns the upgrade cut data for
         /// that version. Populated starting with the V31 ChainTypeManager.
         function upgradeCutDataBlock(uint256 protocolVersion) external view returns (uint256);
+
+        // SYSCOIN: The owner can replace a cut without changing the upgrade timestamp.
+        function upgradeCutHash(uint256 oldProtocolVersion) external view returns (bytes32);
     }
 
     interface IDefaultUpgrade {
