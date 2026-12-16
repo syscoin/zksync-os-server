@@ -144,7 +144,7 @@ pub trait L2Subpool:
 
     fn best_transactions_stream(&self) -> L2TransactionsStream {
         let pool = self.clone();
-        // Subscribe first so a transaction inserted during the best-tx snapshot still wakes the stream.
+        // SYSCOIN: Subscribe first so a transaction inserted during the best-tx snapshot still wakes the stream.
         let pending_txs_listener =
             self.pending_transactions_listener_for(TransactionListenerKind::All);
         L2TransactionsStream {
