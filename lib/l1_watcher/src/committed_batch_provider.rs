@@ -216,6 +216,7 @@ impl CommittedBatchProvider {
                     &self.diamond_proxy_l1,
                     swept_commit.tx_hash,
                     swept_commit.l1_block_number,
+                    swept_commit.l1_block_hash,
                     batch_number,
                 )
                 .await?;

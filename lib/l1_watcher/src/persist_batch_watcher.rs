@@ -134,11 +134,13 @@ impl<BatchStorage: WriteBatch> L1PersistBatchWatcher<BatchStorage> {
     ) -> Result<DiscoveredCommittedBatch, L1WatcherError> {
         let tx_hash = log.transaction_hash.expect("indexed log without tx hash");
         let l1_block_number = log.block_number.expect("indexed log without block number");
+        let l1_block_hash = log.block_hash.expect("indexed log without block hash");
         let zk_chain = ZkChain::new(log.address(), provider.clone());
         let committed = util::fetch_committed_batch_data(
             &zk_chain,
             tx_hash,
             l1_block_number,
+            l1_block_hash,
             report.batchNumber,
         )
         .await?;
