@@ -150,6 +150,22 @@ impl ConnectionHandler for Zks2faConnectionHandler {
         peer_id: PeerId,
         conn: ProtocolConnection,
     ) -> Self::Connection {
+        // This handler runs before eth Status completes. Do not let an untrusted peer obtain a
+        // verifier challenge signature or submit verification work during that window.
+        if matches!(&self.role, Twofa2Role::ExternalNode(_)) && !self.state.is_trusted(&peer_id) {
+            tracing::warn!(%peer_id, "rejecting zks_2fa connection from untrusted peer");
+            drop(conn);
+            let (outbound_tx, outbound_rx) = mpsc::channel(1);
+            drop(outbound_tx);
+            return Zks2faConnection {
+                outbound_rx,
+                task: tokio::spawn(async {}),
+                peer_id,
+                connection_registry: self.connection_registry,
+                registered: false,
+                _permit: self.permit,
+            };
+        }
         // Note: session lifecycle (`Established`/`Closed`) is intentionally owned by the `zks`
         // replay connection, which every verifier peer also has. Emitting those events here too
         // would double-count peers in `PeerSessionStore`. We only emit verifier-specific events.
@@ -183,6 +199,7 @@ impl ConnectionHandler for Zks2faConnectionHandler {
             task,
             peer_id,
             connection_registry,
+            registered: true,
             _permit: self.permit,
         }
     }
@@ -198,15 +215,18 @@ pub struct Zks2faConnection {
     task: tokio::task::JoinHandle<()>,
     peer_id: PeerId,
     connection_registry: Zks2faConnectionRegistry,
+    registered: bool,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Drop for Zks2faConnection {
     fn drop(&mut self) {
-        self.connection_registry
-            .write()
-            .expect("zks_2fa connection registry lock poisoned")
-            .remove(&self.peer_id);
+        if self.registered {
+            self.connection_registry
+                .write()
+                .expect("zks_2fa connection registry lock poisoned")
+                .remove(&self.peer_id);
+        }
         self.task.abort();
     }
 }

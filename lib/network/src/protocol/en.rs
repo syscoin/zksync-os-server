@@ -180,14 +180,17 @@ async fn receive_replays<P: ZksProtocolVersionSpec>(
 mod tests {
     use super::*;
     use crate::protocol::ProtocolEvent;
-    use crate::version::ZksProtocolV5;
+    use crate::version::{ZksProtocolV5, ZksProtocolV6};
+    use alloy::eips::Encodable2718;
     use alloy::primitives::B256;
     use assert_matches::assert_matches;
     use reth_network_peers::PeerId;
     use std::time::Duration;
     use zksync_os_metadata::NODE_SEMVER_VERSION;
     use zksync_os_storage_api::BlockContext;
-    use zksync_os_types::{BlockStartCursors, ProtocolSemanticVersion};
+    use zksync_os_types::{
+        BlockStartCursors, ExecutionVersion, ProtocolSemanticVersion, SystemTxEnvelope,
+    };
 
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -251,6 +254,53 @@ mod tests {
                 interop_fee_number: 456,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn malformed_canonical_system_tx_does_not_advance_replay_cursor() {
+        let mut record = test_record(1);
+        record.block_context.chain_id = 5757;
+        record.block_context.execution_version = ExecutionVersion::V8 as u32;
+        record.protocol_version = ProtocolSemanticVersion::new(0, 33, 2);
+        let system = SystemTxEnvelope::set_sl_chain_id(57, 0);
+        record.transactions = vec![system.clone().into()];
+        let mut wire: <ZksProtocolV6 as ZksProtocolVersionSpec>::Record = record.into();
+        let selector = alloy::consensus::Transaction::input(&system);
+        let mut malformed = system.encoded_2718().to_vec();
+        let offset = malformed
+            .windows(4)
+            .position(|window| window == &selector[..4])
+            .unwrap();
+        malformed[offset..offset + 4].fill(0);
+        wire.transactions[0] = malformed.into();
+
+        let next = Arc::new(RwLock::new(1));
+        let (replay_tx, mut replay_rx) = mpsc::channel(1);
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let peer_id = PeerId::random();
+        let incoming = futures::stream::iter([ZksMessage::<ZksProtocolV6>::BlockReplays(
+            crate::wire::BlockReplays {
+                records: vec![wire],
+            },
+        )]);
+        receive_replays::<ZksProtocolV6>(
+            incoming,
+            5757,
+            next.clone(),
+            replay_tx,
+            events_tx,
+            peer_id,
+            INACTIVITY_TIMEOUT,
+        )
+        .await;
+
+        assert_eq!(*next.read().unwrap(), 1);
+        assert!(replay_rx.try_recv().is_err());
+        assert_matches!(
+            events_rx.try_recv(),
+            Ok(ProtocolEvent::ReplayStreamStalled { peer_id: stalled, next_block: 1 })
+                if stalled == peer_id
+        );
     }
 
     #[tokio::test]
