@@ -144,19 +144,15 @@ impl L1UpgradeTxWatcher {
 
     async fn fetch_upgrade_info(
         &self,
-        provider: &NodeProvider,
         request: &L1UpgradeRequest,
-        confirmed: BlockNumber,
+        upgrade_cut_data_log: Log,
     ) -> anyhow::Result<(UpgradeInfo, B256)> {
         let L1UpgradeRequest {
             timestamp,
             old_protocol_version,
-            raw_old_protocol_version,
+            ..
         } = request;
 
-        let upgrade_cut_data_log = self
-            .find_upgrade_cut_log(provider, *raw_old_protocol_version, confirmed)
-            .await?;
         let raw_diamond_cut: Log<NewUpgradeCutData> = upgrade_cut_data_log.log_decode()?;
         let diamond_cut_data = raw_diamond_cut.inner.data.diamondCutData;
         // SYSCOIN: CTM hashes the exact ABI-encoded cut; retain that identity across the wait.
@@ -289,7 +285,7 @@ impl L1UpgradeTxWatcher {
             // SYSCOIN: A cached numeric log range can outlive a fork while the cap hash is fresh.
             let cut_provider = provider.clone().without_logs_cache();
             let fetched = self
-                .fetch_upgrade_info(&cut_provider, request, confirmed)
+                .find_upgrade_cut_log(&cut_provider, request.raw_old_protocol_version, confirmed)
                 .await;
             let same_cap = canonical_hash(provider, confirmed).await? == Some(cap_hash);
             let latest_after = match provider.get_block_number().await {
@@ -307,7 +303,11 @@ impl L1UpgradeTxWatcher {
                 delay = (delay * 2).min(Duration::from_secs(10));
                 continue;
             }
-            return fetched.map_err(L1WatcherError::Batch);
+            let cut_log = fetched.map_err(L1WatcherError::Batch)?;
+            return self
+                .fetch_upgrade_info(request, cut_log)
+                .await
+                .map_err(L1WatcherError::Batch);
         }
     }
 
@@ -1270,8 +1270,12 @@ mod tests {
         };
         calls.push_success(&Bytes::from(U256::from(cap).abi_encode()));
         calls.push_success(&vec![cut_log]);
+        let selected_cut = watcher
+            .find_upgrade_cut_log(&provider, request.raw_old_protocol_version, cap)
+            .await
+            .unwrap();
         let (_, selected_hash) = watcher
-            .fetch_upgrade_info(&provider, &request, cap)
+            .fetch_upgrade_info(&request, selected_cut)
             .await
             .unwrap();
         assert_eq!(selected_hash, cut_hash);
