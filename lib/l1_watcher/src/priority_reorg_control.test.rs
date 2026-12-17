@@ -58,6 +58,7 @@ async fn confirmed_postcheck_reorg_reaches_active_pool_before_next_anchor_check(
         cached_total_priority_ops_resp: None,
         confirmations: 2,
         finalized_priority: false,
+        finalized_poll_interval: Duration::from_secs(1),
         refresh_suffix: None,
         sink: Box::new(sink),
     };
@@ -149,6 +150,7 @@ async fn finalized_priority_does_not_offer_prefinalized_request_to_active_pool()
         cached_total_priority_ops_resp: None,
         confirmations: 2,
         finalized_priority: true,
+        finalized_poll_interval: Duration::from_secs(1),
         refresh_suffix: None,
         sink: Box::new(sink),
     };

@@ -49,8 +49,8 @@ pub struct Zks2faConnectionHandler {
     role: Twofa2Role,
     state: HandlerSharedState,
     connection_registry: Zks2faConnectionRegistry,
-    /// Owned permit that corresponds to a taken active connection slot.
-    permit: OwnedSemaphorePermit,
+    /// Trusted outgoing peers do not use an untrusted connection slot.
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Zks2faProtocolHandler {
@@ -83,12 +83,22 @@ impl Zks2faProtocolHandler {
         socket_addr: SocketAddr,
         peer_id: Option<PeerId>,
     ) -> Option<Zks2faConnectionHandler> {
+        if let Some(peer_id) = peer_id
+            && self.state.is_trusted(&peer_id)
+        {
+            return Some(Zks2faConnectionHandler {
+                role: self.role.clone(),
+                state: self.state.clone(),
+                connection_registry: self.connection_registry.clone(),
+                permit: None,
+            });
+        }
         match self.state.try_acquire_connection_slot() {
             Ok(permit) => Some(Zks2faConnectionHandler {
                 role: self.role.clone(),
                 state: self.state.clone(),
                 connection_registry: self.connection_registry.clone(),
-                permit,
+                permit: Some(permit),
             }),
             Err(_) => {
                 match peer_id {
@@ -155,6 +165,7 @@ impl ConnectionHandler for Zks2faConnectionHandler {
         if matches!(&self.role, Twofa2Role::ExternalNode(_)) && !self.state.is_trusted(&peer_id) {
             tracing::warn!(%peer_id, "rejecting zks_2fa connection from untrusted peer");
             drop(conn);
+            drop(self.permit);
             let (outbound_tx, outbound_rx) = mpsc::channel(1);
             drop(outbound_tx);
             return Zks2faConnection {
@@ -163,7 +174,7 @@ impl ConnectionHandler for Zks2faConnectionHandler {
                 peer_id,
                 connection_registry: self.connection_registry,
                 registered: false,
-                _permit: self.permit,
+                _permit: None,
             };
         }
         // Note: session lifecycle (`Established`/`Closed`) is intentionally owned by the `zks`
@@ -216,7 +227,7 @@ pub struct Zks2faConnection {
     peer_id: PeerId,
     connection_registry: Zks2faConnectionRegistry,
     registered: bool,
-    _permit: OwnedSemaphorePermit,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for Zks2faConnection {

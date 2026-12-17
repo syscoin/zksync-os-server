@@ -1049,6 +1049,65 @@ async fn zks_2fa_authorizes_verifier_and_replays() {
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn trusted_verifier_outgoing_bypasses_connection_cap() {
+    // The external node must reach its pinned serving node even when its untrusted inbound
+    // connection slots are exhausted. Replay and verification use separate subprotocols.
+    let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
+    let main_addr = net.peers_mut()[0].local_addr();
+    let record = dummy_record::<ZksProtocolV5>(1);
+    let mut main = net.peers_mut()[0].add_zks_2fa_sub_protocol(
+        NodeRole::MainNode,
+        0,
+        [(1, record.clone())],
+        100,
+        None,
+        None,
+    );
+    let mut external = net.peers_mut()[1].add_zks_2fa_sub_protocol(
+        NodeRole::ExternalNode,
+        1,
+        [(1, record.clone())],
+        0,
+        Some(default_verifier_signing_key()),
+        Some(main_id),
+    );
+    let external_id = net.peers_mut()[1].peer_id();
+    let handle = net.spawn();
+    handle.peers()[1].network().add_peer(main_id, main_addr);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut authorized = false;
+    let mut replay_requested = false;
+    while !(authorized && replay_requested) {
+        match tokio::time::timeout_at(deadline, main.protocol_rx.recv())
+            .await
+            .expect("trusted verifier did not connect with zero untrusted slots")
+        {
+            Some(ProtocolEvent::VerifierAuthorized { peer_id, .. }) => {
+                assert_eq!(peer_id, external_id);
+                authorized = true;
+            }
+            Some(ProtocolEvent::ReplayRequested { peer_id, .. }) => {
+                assert_eq!(peer_id, external_id);
+                replay_requested = true;
+            }
+            Some(ProtocolEvent::MaxActiveConnectionsExceeded { .. }) => {
+                panic!("trusted verifier consumed an untrusted connection slot")
+            }
+            Some(_) => {}
+            None => panic!("main node event stream closed"),
+        }
+    }
+    assert_eq!(
+        tokio::time::timeout_at(deadline, external.replay_rx.recv())
+            .await
+            .expect("trusted replay did not arrive"),
+        Some(record)
+    );
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn external_verifier_rejects_untrusted_peer_before_challenge_signing() {
     let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
     let record = dummy_record::<ZksProtocolV5>(1);

@@ -28,6 +28,7 @@ pub struct L1TxWatcher {
     confirmations: u64,
     // SYSCOIN: the certified parent removes the pre-finality enqueue race.
     finalized_priority: bool,
+    finalized_poll_interval: Duration,
     refresh_suffix: Option<SuffixRefresh>,
     sink: Box<dyn EventSink<Arc<L1PriorityEnvelope>>>,
 }
@@ -54,10 +55,15 @@ impl L1TxWatcher {
         let address = (*zk_chain.address()).into();
 
         let max_blocks = config.max_blocks_to_process.max(1);
+        let finalized_poll_interval = config.finalized_poll_interval;
         let resolve_start = move |next_l1_priority_id: u64| async move {
-            let next_l1_block =
-                find_l1_block_by_priority_id(&zk_chain, next_l1_priority_id, finalized_priority)
-                    .await?;
+            let next_l1_block = find_l1_block_by_priority_id(
+                &zk_chain,
+                next_l1_priority_id,
+                finalized_priority,
+                finalized_poll_interval,
+            )
+            .await?;
             tracing::info!(next_l1_block, "resolved on L1");
             let processor = Self {
                 next_l1_priority_id,
@@ -68,6 +74,7 @@ impl L1TxWatcher {
                 cached_total_priority_ops_resp: None,
                 confirmations: config.confirmations,
                 finalized_priority,
+                finalized_poll_interval,
                 refresh_suffix: None,
                 sink: Box::new(sink),
             };
@@ -97,29 +104,58 @@ async fn find_l1_block_by_priority_id(
     zk_chain: &ZkChain<NodeProvider>,
     next_l1_priority_id: u64,
     finalized_priority: bool,
+    finalized_poll_interval: Duration,
 ) -> anyhow::Result<BlockNumber> {
-    let deployment_block = zk_chain.deployment_block().await?;
-    let predicate = move |block: BlockNumber| async move {
-        let res = zk_chain
-            .get_total_priority_txs_at_block(block.into())
-            .await?;
-        Ok(res >= next_l1_priority_id)
+    // SYSCOIN: an external node can receive a valid replay before its own finalized L1
+    // view catches up. The shared deployment cache may still contain the pre-deploy zero
+    // fallback. Search the certified prefix directly, including for cursor zero.
+    let count_at = |height: BlockNumber| async move {
+        match zk_chain
+            .get_total_priority_txs_at_block(height.into())
+            .await
+        {
+            Ok(total) => Ok(Some(total)),
+            Err(ContractError::CallAtBlock(err, ..))
+                if finalized_priority
+                    && matches!(*err, alloy::contract::Error::ZeroData(..))
+                    && !zk_chain.code_exists_at_block(height.into()).await? =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(anyhow::Error::from(err)),
+        }
     };
-    if finalized_priority {
-        // SYSCOIN: A restart must not anchor its replay cursor in a block beyond
-        // the finalized scan boundary; that block may still be replaced.
+    let reached = |total: Option<u64>| total.is_some_and(|n| n >= next_l1_priority_id);
+    let predicate = |height| async move { Ok(reached(count_at(height).await?)) };
+    if !finalized_priority {
+        let deployment = zk_chain.deployment_block().await?;
+        return util::find_l1_block_by_predicate(zk_chain.provider(), deployment, predicate).await;
+    }
+
+    let mut waits = 0u64;
+    loop {
         let through = zk_chain.provider().required_finalized_header().await.number;
-        anyhow::ensure!(
-            deployment_block <= through,
-            "priority mailbox deployment at block {deployment_block} is not finalized through block {through}"
-        );
-        anyhow::ensure!(
-            predicate(through).await?,
-            "replay priority cursor {next_l1_priority_id} exceeds finalized L1 count at block {through}; reconcile before restart"
-        );
-        util::find_first_true_block(deployment_block, through, predicate).await
-    } else {
-        util::find_l1_block_by_predicate(zk_chain.provider(), deployment_block, predicate).await
+        let total = count_at(through).await?;
+        if reached(total) {
+            return util::find_first_true_block(0, through, predicate).await;
+        }
+        if waits == 0 {
+            tracing::warn!(
+                next_l1_priority_id,
+                through,
+                ?total,
+                "waiting for finalized L1 to catch up to the priority replay cursor"
+            );
+        } else if waits.is_multiple_of(10) {
+            tracing::error!(
+                next_l1_priority_id,
+                through,
+                ?total,
+                "priority ingestion stalled; check local L1 finality and reconcile the replay cursor"
+            );
+        }
+        waits = waits.saturating_add(1);
+        tokio::time::sleep(finalized_poll_interval.max(Duration::from_millis(100))).await;
     }
 }
 
@@ -184,6 +220,7 @@ impl L1TxWatcher {
                 &self.zk_chain,
                 self.next_l1_priority_id,
                 self.finalized_priority,
+                self.finalized_poll_interval,
             )
             .await
             .map_err(L1WatcherError::Other)?;
@@ -848,6 +885,7 @@ mod tests {
             cached_total_priority_ops_resp: None,
             confirmations: 2,
             finalized_priority: false,
+            finalized_poll_interval: Duration::from_secs(1),
             refresh_suffix: None,
             sink: Box::new(sink),
         };
@@ -897,6 +935,7 @@ mod tests {
             cached_total_priority_ops_resp: None,
             confirmations: 2,
             finalized_priority: false,
+            finalized_poll_interval: Duration::from_secs(1),
             refresh_suffix: None,
             sink: Box::new(sink),
         };
@@ -974,30 +1013,47 @@ mod tests {
         .with_required_finalized_tag();
         let chain = ZkChain::new(Address::ZERO, provider);
 
-        // Latest already includes the next request, but finalized only includes
-        // its predecessor. The restart search must anchor at the predecessor.
-        mock.push_success(&U64::from(12));
+        // Another watcher queried deployment before the local node had synced it.
+        mock.push_success(&U64::from(3));
         mock.push_success(&Bytes::new());
+        assert_eq!(chain.deployment_block().await.unwrap(), 0);
+        mock.push_success(&block(3, B256::repeat_byte(3)));
+        mock.push_success(&Bytes::new());
+        mock.push_success(&Bytes::new());
+
+        // The first probe is before deployment. The finalized prefix contains the
+        // predecessor of the next request at block seven.
         mock.push_success(&block(9, B256::repeat_byte(9)));
-        for total in [5, 0, 4, 5, 4] {
+        mock.push_success(&count(5));
+        mock.push_success(&Bytes::new());
+        mock.push_success(&Bytes::new());
+        for total in [4, 5, 4] {
             mock.push_success(&count(total));
         }
         assert_eq!(
-            find_l1_block_by_priority_id(&chain, 5, true).await.unwrap(),
+            find_l1_block_by_priority_id(&chain, 5, true, Duration::from_millis(1))
+                .await
+                .unwrap(),
             7
         );
         assert!(mock.read_q().is_empty());
 
-        // A pre-existing local replay cursor ahead of finalized L1 is a
-        // reconciliation condition, not a reason to scan unfinalized blocks.
+        // An honest EN can replay this cursor before its own finalized L1 RPC catches up.
+        // Wait for the certified prefix, then search it without sampling latest.
         mock.push_success(&block(9, B256::repeat_byte(9)));
         mock.push_success(&count(5));
-        assert!(
-            find_l1_block_by_priority_id(&chain, 6, true)
+        mock.push_success(&block(10, B256::repeat_byte(10)));
+        mock.push_success(&count(6));
+        mock.push_success(&Bytes::new());
+        mock.push_success(&Bytes::new());
+        for total in [5, 5, 5] {
+            mock.push_success(&count(total));
+        }
+        assert_eq!(
+            find_l1_block_by_priority_id(&chain, 6, true, Duration::from_millis(1))
                 .await
-                .unwrap_err()
-                .to_string()
-                .contains("reconcile before restart")
+                .unwrap(),
+            10
         );
         assert!(mock.read_q().is_empty());
     }
@@ -1030,6 +1086,7 @@ mod tests {
             cached_total_priority_ops_resp: None,
             confirmations: 2,
             finalized_priority: true,
+            finalized_poll_interval: Duration::from_secs(1),
             refresh_suffix: None,
             sink: Box::new(sink),
         };
@@ -1606,6 +1663,7 @@ mod tests {
             cached_total_priority_ops_resp: Some(5),
             confirmations: 0,
             finalized_priority: false,
+            finalized_poll_interval: Duration::from_secs(1),
             refresh_suffix: None,
             sink: Box::new(sink),
         };

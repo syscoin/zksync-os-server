@@ -190,6 +190,7 @@ impl<P: ZksProtocolVersionSpec, Replay: ReadReplay + Clone> ConnectionHandler
         if matches!(&self.role, ProtocolRole::ExternalNode(_)) && !self.state.is_trusted(&peer_id) {
             tracing::warn!(%peer_id, "rejecting replay connection from untrusted peer");
             drop(conn);
+            drop(self.permit);
             let (outbound_tx, outbound_rx) = mpsc::channel(1);
             drop(outbound_tx);
             return ZksConnection {
@@ -197,7 +198,7 @@ impl<P: ZksProtocolVersionSpec, Replay: ReadReplay + Clone> ConnectionHandler
                 task: tokio::spawn(async {}),
                 events_sender,
                 peer_id,
-                _permit: self.permit,
+                _permit: None,
             };
         }
         events_sender
