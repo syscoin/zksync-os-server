@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: syscoin/pali-wallet
-          ref: 8cfedd1918f2ba7f06b826733ebb83714806c459
+          ref: 17ad7d4a7319facbea96c118f893fa716062c0b7
           path: reference-wallet
           persist-credentials: false
           sparse-checkout: |
@@ -61,7 +61,13 @@ jobs:
           deps="$RUNNER_TEMP/frame-wallet-deps"
           mkdir "$deps"
           cp reference-wallet/yarn.lock "$deps/"
-          node -e 'let {ethers} = require("./reference-wallet/package.json").dependencies; process.stdout.write(JSON.stringify({dependencies:{ethers}}))' > "$deps/package.json"
+          # Keep the wallet's WebSocket override so the reduced manifest matches yarn.lock.
+          node > "$deps/package.json" <<'NODE'
+          const { dependencies: { ethers }, resolutions } = require("./reference-wallet/package.json")
+          const key = "**/ethers/ws"
+          if (!resolutions[key]) throw new Error("Missing Pali ethers WebSocket resolution")
+          process.stdout.write(JSON.stringify({ dependencies: { ethers }, resolutions: { [key]: resolutions[key] } }))
+          NODE
           yarn --cwd "$deps" install --frozen-lockfile --ignore-scripts --non-interactive
           ln -s "$deps/node_modules" reference-wallet/node_modules
           "$EELS_PYTHON" contracts/test/eels/run.py --emit-template "$SOLC" > "$RUNNER_TEMP/account-template.hex"
