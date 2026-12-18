@@ -1,5 +1,5 @@
 use anyhow::{Context, ensure};
-use std::{fs, path::Path};
+use std::{fs, io::Write, path::Path};
 use tokio::sync::Semaphore;
 
 // Job directories are immutable history. Only the active generation is work to pick.
@@ -11,7 +11,11 @@ pub(crate) struct DirectQueue {
 }
 
 impl DirectQueue {
-    pub(crate) fn start(root: &Path, capacity: usize) -> anyhow::Result<Self> {
+    pub(crate) fn start(
+        root: &Path,
+        capacity: usize,
+        qualification_sha256: alloy::primitives::B256,
+    ) -> anyhow::Result<Self> {
         ensure!(
             root.canonicalize()? == root && root.is_dir(),
             "invalid GKR spool"
@@ -29,7 +33,10 @@ impl DirectQueue {
         let active = tempfile::Builder::new()
             .prefix(".active-")
             .tempdir_in(root)?;
-        let live = fs::File::create_new(active.path().join(".live"))?;
+        let mut live = fs::File::create_new(active.path().join(".live"))?;
+        // The publisher looks up results by the complete qualification as well as the job.
+        // Publish the pin on the locked inode before workers can observe this generation.
+        live.write_all(alloy::hex::encode(qualification_sha256).as_bytes())?;
         live.try_lock()?;
         let name = active.path().file_name().unwrap().as_encoded_bytes();
         super::direct_poda::persist(&root.join("active"), name, true)?;
@@ -79,15 +86,17 @@ impl DirectQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy::primitives::B256;
 
     #[tokio::test]
     async fn replay_selects_a_fresh_window_and_completion_releases_one_slot() -> anyhow::Result<()>
     {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
-        let queue = DirectQueue::start(&root, 2)?;
-        assert!(DirectQueue::start(&root, 2).is_err());
+        let queue = DirectQueue::start(&root, 2, B256::repeat_byte(0xab))?;
+        assert!(DirectQueue::start(&root, 2, B256::repeat_byte(0xab)).is_err());
         let active = root.join(fs::read_to_string(root.join("active"))?);
+        assert_eq!(fs::read_to_string(active.join(".live"))?, "ab".repeat(32));
         for name in ["a", "b", "c"] {
             fs::create_dir(root.join(name))?;
             fs::write(root.join(name).join("manifest.json"), b"abc")?;
@@ -121,11 +130,15 @@ mod tests {
     async fn old_files_are_not_work_after_restart() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
-        let queue = DirectQueue::start(&root, 1)?;
+        let queue = DirectQueue::start(&root, 1, B256::repeat_byte(0x11))?;
         let first = queue.active.path().to_owned();
         drop(queue);
-        let queue = DirectQueue::start(&root, 1)?;
+        let queue = DirectQueue::start(&root, 1, B256::repeat_byte(0x22))?;
         assert_ne!(first, queue.active.path());
+        assert_eq!(
+            fs::read_to_string(queue.active.path().join(".live"))?,
+            "22".repeat(32)
+        );
         assert_eq!(queue.active.path().read_dir()?.count(), 1);
         Ok(())
     }

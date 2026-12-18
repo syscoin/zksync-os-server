@@ -3,6 +3,7 @@ pub mod config;
 mod metrics;
 pub mod pipeline_component;
 mod pipelined;
+mod proof_recovery;
 pub mod upgrade_gatekeeper;
 
 use crate::commands::{L1SenderCommand, SendToL1};
@@ -356,7 +357,7 @@ where
             let confirmed_nonce =
                 confirmed_nonce.expect("stop-and-wait recovery must capture the nonce baseline");
             // A later lookup can fail after earlier commands have already been dequeued.
-            self.recover_in_flight_txs(&mut inbound, &state_reporter, confirmed_nonce)
+            self.recover_in_flight_txs(&mut inbound, &outbound, &state_reporter, confirmed_nonce)
                 .await?
         };
 
@@ -868,12 +869,20 @@ where
         &self,
         tx_hashes: Vec<B256>,
     ) -> TransactionReceiptFuture {
+        self.confirm_receipt(tx_hashes, self.config.pipelining_enabled)
+    }
+
+    fn confirm_receipt(
+        &self,
+        tx_hashes: Vec<B256>,
+        observed_inclusion: bool,
+    ) -> TransactionReceiptFuture {
         let provider = self.provider.clone();
         let required_confirmations = self.config.required_confirmations;
         let timeout = self.config.transaction_timeout;
         let poll_interval = self.config.poll_interval;
-        // SYSCOIN: Upstream fix. Only the pipelined forwarder has already observed inclusion.
-        let watch_disappearance = self.config.pipelining_enabled && !timeout.is_zero();
+        // SYSCOIN: An observed proof event establishes inclusion even on serial restart.
+        let watch_disappearance = observed_inclusion && !timeout.is_zero();
         async move {
             let started_at = Instant::now();
             let mut empty_polls = 0;
@@ -974,6 +983,7 @@ where
     async fn recover_in_flight_txs(
         &self,
         inbound: &mut PeekableReceiver<L1SenderCommand<Input>>,
+        outbound: &mpsc::Sender<SignedBatchEnvelope<FriProof>>,
         state_reporter: &ComponentStateReporter,
         latest_nonce: u64,
     ) -> anyhow::Result<Vec<(alloy::primitives::B256, Input)>> {
@@ -1019,6 +1029,16 @@ where
                         command_name,
                         "eth_getTransactionBySenderAndNonce is not supported by current provider.",
                     );
+                    if Input::COMPONENT_ID == zksync_os_pipeline::ComponentId::L1SenderProve {
+                        self.reconcile_without_nonce_lookup(
+                            operator_address,
+                            latest_nonce,
+                            inbound,
+                            outbound,
+                            state_reporter,
+                        )
+                        .await?;
+                    }
                     return Ok(vec![]);
                 }
                 Err(err) => {
@@ -1596,6 +1616,8 @@ impl L1SenderFeeConfig {
 
 #[cfg(test)]
 mod tests {
+    mod proof_restart;
+
     use super::*;
     use crate::commands::commit::CommitCommand;
     use crate::config::L1SenderConfig;
@@ -1652,6 +1674,10 @@ mod tests {
     }
 
     fn mocked_sender(provider: NodeProvider) -> L1Sender<CommitCommand> {
+        mocked_sender_for(provider)
+    }
+
+    fn mocked_sender_for<C>(provider: NodeProvider) -> L1Sender<C> {
         L1Sender {
             provider,
             config: L1SenderConfig {
@@ -1851,7 +1877,7 @@ mod tests {
         let mut inbound = PeekableReceiver::new(rx);
         let (reporter, _) = ComponentStateReporter::new("serial_fallback_test");
         let paired = sender
-            .recover_in_flight_txs(&mut inbound, &reporter, 0)
+            .recover_in_flight_txs(&mut inbound, &mpsc::channel(1).0, &reporter, 0)
             .await
             .unwrap();
         assert!(paired.is_empty());

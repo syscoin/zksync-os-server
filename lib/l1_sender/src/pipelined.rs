@@ -190,6 +190,7 @@ where
         let start = self
             .plan_pipelined_recovery(
                 &mut inbound,
+                &outbound,
                 &state_reporter,
                 operator_address,
                 latest_nonce,
@@ -782,6 +783,7 @@ where
     async fn plan_pipelined_recovery(
         &self,
         inbound: &mut PeekableReceiver<L1SenderCommand<Input>>,
+        outbound: &mpsc::Sender<SignedBatchEnvelope<FriProof>>,
         state_reporter: &ComponentStateReporter,
         operator_address: Address,
         latest_nonce: u64,
@@ -846,14 +848,16 @@ where
                     command_name,
                     in_flight_count,
                     "eth_getTransactionBySenderAndNonce is not supported by the current L1 \
-                     provider, so in-flight transactions cannot be paired with queued commands. \
-                     Waiting for them to settle before sending anything. For crash-tolerant \
-                     operation use a provider that supports the method (reth/Erigon family), or \
-                     restart with `force_transaction_resubmission.enabled = true` to replace \
-                     them.",
+                     provider. Waiting for in-flight transactions to settle before sending.",
                 );
                 let settled_nonce = self
-                    .wait_for_in_flight_txs_to_settle(operator_address)
+                    .reconcile_without_nonce_lookup(
+                        operator_address,
+                        latest_nonce,
+                        inbound,
+                        outbound,
+                        state_reporter,
+                    )
                     .await?;
                 return Ok(Some(PipelinedStart {
                     seeds: vec![],
@@ -1013,7 +1017,7 @@ where
     /// Polls until the operator account has no pending transactions (pending nonce == latest
     /// nonce). Used when in-flight transactions exist but cannot be paired with queued
     /// commands because the provider lacks `eth_getTransactionBySenderAndNonce`.
-    async fn wait_for_in_flight_txs_to_settle(
+    pub(super) async fn wait_for_in_flight_txs_to_settle(
         &self,
         operator_address: Address,
     ) -> anyhow::Result<u64> {

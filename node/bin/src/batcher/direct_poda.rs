@@ -312,6 +312,34 @@ impl Core {
         }
     }
 
+    async fn saved_data_mined(&self, txid: B256) -> anyhow::Result<bool> {
+        let tx = match self
+            .rpc
+            .call_wallet("gettransaction", &[json!(hex::encode(txid))])
+            .await
+        {
+            Ok(tx) => tx,
+            // A crash after signing but before relay leaves no wallet transaction.
+            // Only the exact saved transaction may be retried in this state.
+            Err(e) if is_core_error(&e.to_string(), -5, "Invalid or non-wallet transaction id") => {
+                return Ok(false);
+            }
+            Err(e) => return Err(anyhow::Error::from_boxed(e)),
+        };
+        anyhow::ensure!(
+            tx["txid"].as_str().and_then(|s| core_hash(s).ok()) == Some(txid),
+            "unexpected PoDA wallet transaction for {txid}"
+        );
+        let confirmations = tx["confirmations"]
+            .as_i64()
+            .context("missing PoDA wallet confirmations")?;
+        anyhow::ensure!(
+            confirmations >= 0,
+            "saved PoDA transaction {txid} is conflicted"
+        );
+        Ok(confirmations > 0)
+    }
+
     async fn submit_journaled(
         &self,
         id: PublicationId,
@@ -393,10 +421,10 @@ impl Core {
             }
             PublicationAction::FundOrRecover | PublicationAction::RelaySaved => {}
         }
-        let signed = loop {
+        let (signed, recovered) = loop {
             let legacy = match std::fs::read(&path) {
                 Ok(bytes) if bytes.is_empty() => true,
-                Ok(bytes) => break self.read_signed(id, &bytes)?,
+                Ok(bytes) => break (self.read_signed(id, &bytes)?, true),
                 Err(error)
                     if error.kind() == ErrorKind::NotFound
                         && action == PublicationAction::FundOrRecover =>
@@ -446,7 +474,7 @@ impl Core {
                     {
                         return Ok(true);
                     }
-                    break signed;
+                    break (signed, legacy);
                 }
                 Err(error)
                     if !legacy
@@ -459,6 +487,27 @@ impl Core {
                 Err(error) => return Err(error),
             }
         };
+        let missing_data = recovered
+            && matches!(id, PublicationId::Data(_))
+            && action == PublicationAction::FundOrRecover;
+        if missing_data {
+            let txid = signed.txid;
+            let mined = self.saved_data_mined(txid).await.with_context(|| {
+                format!("cannot reconcile saved PoDA {} transaction {txid}, preserve the journal and check Core wallet history", id.wire())
+            })?;
+            if mined {
+                // Wallet sync can observe a new block after the first lookup. Only
+                // a matching ChainLocked blob receipt can release this batch.
+                return match self.lookup(id).await? {
+                    PublicationAction::Complete => Ok(true),
+                    PublicationAction::Wait => Ok(false),
+                    _ => anyhow::bail!(
+                        "PoDA transaction {txid} already mined but Core lacks a mined receipt for {}. Preserve the journal and reconcile finalized NEVM DA membership (0x63) and batch settlement before republication",
+                        id.wire()
+                    ),
+                };
+            }
+        }
         // SYSCOIN: Core checks the stored txid and the signed output against the exact
         // sidecar before relay. Every retry uses the same signed inputs and fee.
         std::fs::File::open(&self.journal)?.sync_all()?;
@@ -503,6 +552,17 @@ impl Core {
             core_hash(result.as_str().context("missing relayed txid")?)? == signed.txid,
             "Core relayed a different transaction"
         );
+        if missing_data {
+            // Core also acknowledges an already mined txid, even if its metadata
+            // was pruned. A successful relay alone cannot resolve that ambiguity.
+            let receipt = self.rpc.call("getnevmblobdata", &[json!(id.wire())])
+                .await.map_err(anyhow::Error::from_boxed)
+                .with_context(|| format!(
+                    "missing Core PoDA {} receipt after relay of {}. Preserve the journal and reconcile Core and settlement before retrying",
+                    id.wire(), signed.txid
+                ))?;
+            receipt_state(&receipt, id)?;
+        }
         Ok(true)
     }
 }
@@ -892,6 +952,12 @@ mod tests {
             async move {
                 let txid = hex::encode(!id);
                 let result = match request["method"].as_str().unwrap() {
+                    "gettransaction" => {
+                        assert_eq!(request["params"], json!([txid]));
+                        return Json(
+                            json!({"id":1,"result":null,"error":{"code":-5,"message":"Invalid or non-wallet transaction id"}}),
+                        );
+                    }
                     "syscoinpreparenevmblob" => {
                         assert_eq!(request["params"], json!([hex::encode(expected), false]));
                         if prepares.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -961,11 +1027,18 @@ mod tests {
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let recorded = events.clone();
+        let first = B256::from_slice(&Blake2s256::digest([1]));
         let wallet = move |Json(req): Json<Value>| {
             let events = recorded.clone();
             async move {
                 let method = req["method"].as_str().unwrap();
                 let params = req["params"].as_array().unwrap();
+                if method == "gettransaction" {
+                    assert_eq!(params, &[json!(hex::encode(!first))]);
+                    return Json(
+                        json!({"id":1,"result":{"txid":!first,"confirmations":0},"error":null}),
+                    );
+                }
                 let prepare = method == "syscoinpreparenevmblob";
                 let data = params[if prepare { 0 } else { 2 }].as_str().unwrap();
                 let id = B256::from_slice(&Blake2s256::digest(hex::decode(data).unwrap()));
@@ -988,11 +1061,20 @@ mod tests {
                 Json(json!({"id":1,"result":result,"error":null}))
             }
         };
-        let read = |Json(req): Json<Value>| async move {
-            let id = req["params"][0].as_str().unwrap();
-            Json(
-                json!({"id":1,"result":null,"error":{"code":-32602,"message":format!("Could not find blob information for versionhash {id}")}}),
-            )
+        let observed = events.clone();
+        let read = move |Json(req): Json<Value>| {
+            let relayed = observed.lock().unwrap().len() >= 3;
+            async move {
+                let id = req["params"][0].as_str().unwrap();
+                if relayed && id == hex::encode(first) {
+                    return Json(
+                        json!({"id":1,"result":{"versionhash":id,"txid":!first},"error":null}),
+                    );
+                }
+                Json(
+                    json!({"id":1,"result":null,"error":{"code":-32602,"message":format!("Could not find blob information for versionhash {id}")}}),
+                )
+            }
         };
         let app = Router::new()
             .route("/", post(read))
@@ -1008,7 +1090,6 @@ mod tests {
             journal: dir.path().to_owned(),
             genesis: B256::repeat_byte(3),
         };
-        let first = B256::from_slice(&Blake2s256::digest([1]));
         let second = B256::from_slice(&Blake2s256::digest([2]));
         assert!(core("test").submit(first, &[1]).await.is_err());
         assert!(core("different-wallet").submit(second, &[2]).await.is_err());
@@ -1044,6 +1125,10 @@ mod tests {
             let calls = calls.clone();
             async move {
                 let result = match request["method"].as_str().unwrap() {
+                    "gettransaction" => {
+                        assert_eq!(request["params"], json!([hex::encode(txid)]));
+                        json!({"txid":txid,"confirmations":0})
+                    }
                     "syscoinpreparenevmblob" => {
                         assert_eq!(request["params"], json!(["09", true]));
                         if calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -1062,10 +1147,19 @@ mod tests {
                 Json(json!({"id":1,"result":result,"error":null}))
             }
         };
-        let read = move || async move {
-            Json(
-                json!({"id":1,"result":null,"error":{"code":-32602,"message":format!("Could not find blob information for versionhash {}",hex::encode(id))}}),
-            )
+        let seen = attempts.clone();
+        let read = move || {
+            let recovered = seen.load(Ordering::SeqCst) == 2;
+            async move {
+                if recovered {
+                    return Json(
+                        json!({"id":1,"result":{"versionhash":id,"txid":txid},"error":null}),
+                    );
+                }
+                Json(
+                    json!({"id":1,"result":null,"error":{"code":-32602,"message":format!("Could not find blob information for versionhash {}",hex::encode(id))}}),
+                )
+            }
         };
         let app = Router::new()
             .route("/", post(read))
@@ -1370,6 +1464,114 @@ mod tests {
                 Err((-5, "Transaction not in mempool".into()))
             },
         )
+    }
+
+    #[tokio::test]
+    async fn missing_data_after_mining_requires_reconciliation_without_relay_or_funding() {
+        let blobs = SyscoinPodaBlobs::from_pubdata(vec![3, 0, 42]).unwrap();
+        let chunk = blobs.chunks().next().unwrap();
+        let id = B256::from_slice(&Blake2s256::digest(chunk));
+        let txid = !id;
+        let genesis = B256::repeat_byte(42);
+        let signed = SignedPublication {
+            genesis,
+            wallet: "test".into(),
+            id: PublicationId::Data(id),
+            txid,
+            hex: "abcd".into(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join(format!("{}-{}", hex::encode(genesis), hex::encode(id)));
+        let bytes = serde_json::to_vec(&signed).unwrap();
+        persist(&path, &bytes, false).unwrap();
+        let connect = || RpcStep("getblockhash", json!([0]), Ok(json!(genesis)));
+        let missing = || {
+            RpcStep(
+                "getnevmblobdata",
+                json!([hex::encode(id)]),
+                Err((
+                    -32602,
+                    format!(
+                        "Could not find blob information for versionhash {}",
+                        hex::encode(id)
+                    ),
+                )),
+            )
+        };
+        let wallet = |value| RpcStep("gettransaction", json!([hex::encode(txid)]), Ok(value));
+        let mined =
+            || wallet(json!({"txid":txid,"confirmations":5,"blockhash":genesis,"blockheight":12}));
+        let relay = || {
+            RpcStep(
+                "syscoinrelaynevmblob",
+                json!(["abcd", hex::encode(txid), hex::encode(chunk)]),
+                Ok(json!(hex::encode(txid))),
+            )
+        };
+        let steps = vec![
+            // Retained metadata still wins without consulting the wallet.
+            connect(),
+            blob_step(id, txid, Some(12), true),
+            connect(),
+            missing(),
+            missing(),
+            mined(),
+            missing(),
+            connect(),
+            missing(),
+            missing(),
+            wallet(json!({"txid":id,"confirmations":0})),
+            connect(),
+            missing(),
+            missing(),
+            wallet(json!({"txid":txid,"confirmations":-1})),
+            // A crash can leave a signed journal before the wallet has seen a relay.
+            connect(),
+            missing(),
+            missing(),
+            RpcStep(
+                "gettransaction",
+                json!([hex::encode(txid)]),
+                Err((-5, "Invalid or non-wallet transaction id".into())),
+            ),
+            relay(),
+            missing(),
+            // Eviction permits only the original transaction and still requires a ChainLock.
+            connect(),
+            missing(),
+            missing(),
+            wallet(json!({"txid":txid,"confirmations":0})),
+            relay(),
+            blob_step(id, txid, None, false),
+            blob_step(id, txid, Some(12), false),
+            blob_step(id, txid, Some(12), true),
+            // A concurrent block can restore the receipt between lookup and wallet sync.
+            connect(),
+            missing(),
+            missing(),
+            mined(),
+            blob_step(id, txid, Some(12), true),
+            blob_step(id, txid, Some(12), true),
+        ];
+        let (config, remaining, server) = scripted_core(steps, dir.path(), genesis).await;
+        publish(&config, id.as_slice(), &blobs).await.unwrap();
+        for reason in [
+            "already mined",
+            "wallet transaction",
+            "conflicted",
+            "after relay",
+        ] {
+            let err = publish(&config, id.as_slice(), &blobs).await.unwrap_err();
+            assert!(format!("{err:#}").contains(reason), "{err:#}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        publish(&config, id.as_slice(), &blobs).await.unwrap();
+        publish(&config, id.as_slice(), &blobs).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(remaining.lock().unwrap().is_empty());
+        server.abort();
     }
 
     #[tokio::test]

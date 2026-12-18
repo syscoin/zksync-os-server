@@ -1635,6 +1635,7 @@ async fn run_main_node_pipeline(
             let queue = batcher::direct_queue::DirectQueue::start(
                 &worker.job_directory,
                 config.prover_api_config.max_assigned_batch_range,
+                worker.qualification_sha256,
             )
             .expect("failed to initialize direct proving queue");
             let receipts = prover_api::direct_receipts::DirectReceipts::new(
