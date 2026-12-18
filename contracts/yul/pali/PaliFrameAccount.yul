@@ -75,7 +75,7 @@ object "PaliFrameAccount" {
             }
             case 0xebaa94e4 { // decideRecovery(address,uint256,bytes32,uint96,bool)
                 onlyManagementFrame()
-                if or(iszero(eq(calldatasize(), 164)), txParam(3)) { revert(0, 0) }
+                if or(iszero(eq(calldatasize(), 164)), exceedsManagementTip()) { revert(0, 0) }
                 if iszero(eq(add(txParam(10), 1), txParam(9))) { revert(0, 0) }
                 let proposal := calldataload(68)
                 let yes := calldataload(132)
@@ -238,7 +238,7 @@ object "PaliFrameAccount" {
                     if or(iszero(eq(frameParam(2, i), 3)), iszero(eq(frameParam(0, i), shrincsVerifier()))) { revert(0, 0) }
                 }
                 if selfAction(app, 0xb912f49d, 100) {
-                    if or(iszero(eq(index, 2)), txParam(3)) { revert(0, 0) }
+                    if or(iszero(eq(index, 2)), exceedsManagementTip()) { revert(0, 0) }
                     checkReplacement(frameWord(4, app), frameWord(36, app), frameWord(68, app))
                     verifyKeys(3, rollIndex, digest)
                     leave
@@ -246,7 +246,7 @@ object "PaliFrameAccount" {
                 if selfAction(app, 0xebaa94e4, 164) {
                     let yes := frameWord(132, app)
                     checkDecision(frameWord(4, app), frameWord(36, app), frameWord(68, app), frameWord(100, app), yes)
-                    if txParam(3) { revert(0, 0) }
+                    if exceedsManagementTip() { revert(0, 0) }
                     let roles := decisionRoles(yes, eq(shr(224, frameWord(0, rollIndex)), 0x8566f537))
                     if iszero(eq(index, add(1, eq(roles, 3)))) { revert(0, 0) }
                     if and(yes, iszero(iszero(sload(5)))) { requireSingleFee() }
@@ -296,8 +296,20 @@ object "PaliFrameAccount" {
                 if iszero(staticcall(gas(), module, 0, 132, 0, 32)) { revert(0, 0) }
                 if or(iszero(eq(returndatasize(), 32)), iszero(eq(mload(0), 1))) { revert(0, 0) }
             }
+            // SYSCOIN: TXPARAM(3) is the signed price per gas. zkSYS requires zero.
+            // Only the separate NEVM build substitutes the miner tip ceiling.
+            // Inline TXPARAM here to preserve the original zkSYS CREATE2 bytecode.
+            function exceedsManagementTip() -> bad {
+                bad := verbatim_1i_1o(hex"b0", 3)
+                let nevmManagementTipCap := 0
+                if nevmManagementTipCap {
+                    if or(eq(chainid(), 57), eq(chainid(), 5700)) {
+                        bad := gt(bad, nevmManagementTipCap)
+                    }
+                }
+            }
             function requireSingleFee() {
-                if or(txParam(3), gt(txParam(4), and(shr(112, sload(6)), sub(shl(128, 1), 1)))) { revert(0, 0) }
+                if or(exceedsManagementTip(), gt(txParam(4), and(shr(112, sload(6)), sub(shl(128, 1), 1)))) { revert(0, 0) }
             }
             function selfAction(index, selector, size) -> yes {
                 if and(eq(frameParam(0, index), address()), iszero(frameParam(8, index))) {

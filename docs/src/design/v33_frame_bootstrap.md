@@ -239,3 +239,31 @@ not new EIP-8141 receipt fields. Old RocksDB rows still decode, and rows
 without an observed asset omit the asset rather than assuming SYS. The
 existing trailing metadata format is extended for new records; this is
 not a claim that older binaries can read the new records after downgrade.
+
+## Separate NEVM Guardian profile
+
+The opt-in `nevm-guardian-v1` implementation applies to new NEVM accounts.
+Generate a review manifest with `python3 contracts/frame-bootstrap.py --chain-id 57`
+or `--chain-id 5700`. Both use implementation
+`0x75dfe3e7be3b0d99ac4f611e89a6ca5e09b7a114`. This changes the proxy creation
+code and therefore the funding address even with the same salt and initial
+owner. Retain the original profile for access to prior addresses. The default
+5757 manifest and the 5757 rules below stay unchanged.
+
+A protected account pays for queueing before the second signer approves the
+payment. The installed single-key limit bounds the entire fee for that request
+and for single-key Protected recovery consent. The account also caps the
+signed tip at 10,000 wei per gas on those actions, recovery veto and frozen
+Guardian replacement. This limits the portion a single signer can direct to
+a producer and allows the current default Sysgeth miner to include the request.
+The eventual payment requires both signatures and has its own signed fee terms.
+
+Pali selects 10,000 wei per gas for these management calls. A higher base fee
+can leave too little of the total fee available for the tip. Review a fresh
+quote if the old one no longer fits and the request remains unsigned. A miner
+requiring a higher tip can exclude these calls. The cap also prevents a tip
+bump above it for a pending transaction. Check pending status before retrying.
+
+The review manifest grants no deployment authority. Verify the selected
+implementation, chain identity, complete wallet flows and recovery on the
+intended network before allowing funding or activating either host.

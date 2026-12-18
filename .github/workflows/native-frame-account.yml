@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: syscoin/pali-wallet
-          ref: 10ce9b32a568562563ccbb6fec38d1694d5adf59
+          ref: 4b09cb7f950c60ee6c9864256deeaaf107544de7
           path: reference-wallet
           persist-credentials: false
           sparse-checkout: |
@@ -69,6 +69,12 @@ jobs:
           python3 contracts/frame-bootstrap.py --solc "$SOLC" > "$RUNNER_TEMP/frame-bootstrap.json"
           test "$(jq -r '.perAccount.frameAccount.initCodePrefix' "$RUNNER_TEMP/frame-bootstrap.json")" = "$(cat "$RUNNER_TEMP/account-template.hex")"
           echo "48e001e02f5220a69521c13d53d6aa9e4f0973156cf7e612f271435d3660b76d  $RUNNER_TEMP/frame-bootstrap.json" | sha256sum --check
+          for chain in 57 5700; do
+            python3 contracts/frame-bootstrap.py --chain-id "$chain" --solc "$SOLC" > "$RUNNER_TEMP/nevm-$chain.json"
+          done
+          echo "8ef5eb77b4f86c3d8a2cdb3ac9404a3432ec7438596a0f6ef5fdab507c7d9a03  $RUNNER_TEMP/nevm-57.json" | sha256sum --check
+          echo "1692abec569e139d05e88c574bf6dafdd14e5d7257fe2b9d5c9d5b80aef6d368  $RUNNER_TEMP/nevm-5700.json" | sha256sum --check
+          node contracts/test/check-nevm-guardian.mjs "$RUNNER_TEMP" reference-wallet
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy > "$RUNNER_TEMP/native-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/native-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-node-fixture.json"
