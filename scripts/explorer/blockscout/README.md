@@ -13,7 +13,15 @@ Use a fresh database per v33 genesis. Both profiles use Ethereum JSON-RPC and th
 
 Build locally for the target architecture. Compose uses these local tags with pulling disabled.
 
-Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/93df13a7a5c2bbc9b966df5cd640864c97c3a3c0). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-93df13a7a5c2` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
+Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/b44d39d51fa316c1c0586d837db0c95aca3c062b). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-b44d39d51fa3` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
+
+### Frame fees
+
+Run the backend migrations before starting the v33 indexer and API. Upgrades need the nullable `transactions.frame_fee` column. Reindex historical Frame receipts where the original RPC data remains available. The v2 transaction list and detail views report the receipt's exact charge, asset and payer. An unknown charge stays null. Never reconstruct it by multiplying gas used by an integer average price.
+
+Before enabling public display, qualify the frontend with both native SYS and prepaid zkSYS charges, a separate fee payer, missing denomination and an unknown fee. The baseline frontend below is pinned for staging. Its build alone does not verify that it displays these fields correctly.
+
+### Frontend
 
 Build [the unmodified frontend](https://github.com/blockscout/frontend/tree/f06ca43cbb8fd68618e19e8cde710e61ffb0efbc) from its checkout.
 
