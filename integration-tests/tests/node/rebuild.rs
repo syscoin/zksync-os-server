@@ -82,7 +82,7 @@ async fn block_hash(tester: &Tester, block_number: u64) -> anyhow::Result<B256> 
 
 /// Sends a 1-wei transfer to a random address and waits for a successful receipt. Used both to
 /// advance a block and to confirm the node is alive and accepting transactions.
-async fn send_throwaway_tx(tester: &Tester) -> anyhow::Result<TransactionReceipt> {
+pub(super) async fn send_throwaway_tx(tester: &Tester) -> anyhow::Result<TransactionReceipt> {
     let sender = tester.l2_wallet.default_signer().address();
     // SYSCOIN: A restarted signer can lose its local nonce cache while its prior transfer remains on chain.
     let nonce = tester.l2_provider.get_transaction_count(sender).await?;
