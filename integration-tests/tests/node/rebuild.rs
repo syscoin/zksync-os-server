@@ -82,13 +82,17 @@ async fn block_hash(tester: &Tester, block_number: u64) -> anyhow::Result<B256> 
 
 /// Sends a 1-wei transfer to a random address and waits for a successful receipt. Used both to
 /// advance a block and to confirm the node is alive and accepting transactions.
-async fn send_throwaway_tx(tester: &Tester) -> anyhow::Result<TransactionReceipt> {
+pub(super) async fn send_throwaway_tx(tester: &Tester) -> anyhow::Result<TransactionReceipt> {
+    let sender = tester.l2_wallet.default_signer().address();
+    // SYSCOIN: A restarted signer can lose its local nonce cache while its prior transfer remains on chain.
+    let nonce = tester.l2_provider.get_transaction_count(sender).await?;
     tester
         .l2_provider
         .send_transaction(
             TransactionRequest::default()
                 .with_to(Address::random())
-                .with_value(U256::from(1u64)),
+                .with_value(U256::from(1u64))
+                .with_nonce(nonce),
         )
         .await?
         .expect_successful_receipt()
@@ -138,6 +142,18 @@ async fn wait_for_rebuild_to_reach_tip(
             .with_max_times(150),
     )
     .await
+}
+
+// SYSCOIN: RPC can answer before WAL replay restores the sender's nonce.
+// Wait for the previous L2 tip before submitting a fresh liveness probe.
+async fn confirm_tx_after_replay(tester: &Tester, tip: u64) -> anyhow::Result<()> {
+    wait_for_rebuild_to_reach_tip(tester, tip).await?;
+    let receipt = send_throwaway_tx(tester).await?;
+    anyhow::ensure!(
+        receipt.block_number.is_some_and(|number| number > tip),
+        "expected a new L2 block after replaying block {tip}"
+    );
+    Ok(())
 }
 
 fn make_reverter_config(stopped: &StoppedTester) -> anyhow::Result<SignerConfig> {
@@ -405,6 +421,7 @@ async fn block_rebuild_hash_guard_prevents_double_rebuild(
     send_throwaway_tx(&tester).await?;
 
     let original_block1_hash = block_hash(&tester, 1).await?;
+    let tip_block = tester.l2_provider.get_block_number().await?;
 
     let stopped = tester.stop().await?;
     let mut restart_config = stopped.config().clone();
@@ -429,7 +446,7 @@ async fn block_rebuild_hash_guard_prevents_double_rebuild(
     let second_restart = stopped2.start_with_config(restart_config).await?;
 
     // Confirm the node started cleanly and is accepting new transactions.
-    send_throwaway_tx(&second_restart).await?;
+    confirm_tx_after_replay(&second_restart, tip_block).await?;
 
     // Block 1 must still carry the rebuilt hash — guard fired, no re-rebuild.
     let block1_after = block_hash(&second_restart, 1).await?;
@@ -551,6 +568,7 @@ async fn danger_block_rebuild_with_l1_revert_hash_guard_prevents_double_revert(
 
     // Snapshot block 1's hash before any rebuild; this is stored as the guard value.
     let original_block1_hash = block_hash(&tester, 1).await?;
+    let tip_block = tester.l2_provider.get_block_number().await?;
 
     let stopped = tester.stop().await?;
     let reverter_signer = make_reverter_config(&stopped)?;
@@ -587,7 +605,7 @@ async fn danger_block_rebuild_with_l1_revert_hash_guard_prevents_double_revert(
     let second_restart = stopped2.start_with_config(restart_config).await?;
 
     // Confirm node is alive.
-    send_throwaway_tx(&second_restart).await?;
+    confirm_tx_after_replay(&second_restart, tip_block).await?;
 
     // The guard must have fired: L1 was not reverted, so committed_batch did not drop.
     let l1_after = fetch_l1_state(&second_restart).await?;
@@ -649,8 +667,7 @@ async fn revert_l1_commits_without_rebuild_leaves_local_blocks_intact(
 
     let reverted = stopped.start_with_config(revert_config).await?;
 
-    // Confirm the node is alive.
-    send_throwaway_tx(&reverted).await?;
+    confirm_tx_after_replay(&reverted, tip_block).await?;
 
     // Local blocks must be unchanged: tip hash identical to pre-revert snapshot.
     let tip_hash_after = block_hash(&reverted, tip_block).await?;
@@ -698,6 +715,7 @@ async fn revert_l1_commits_without_rebuild_is_idempotent_on_restart(
     // Fetch the commit tx hash of batch 1 for the revert guard.
     let batch1_commit_tx_hash = fetch_on_chain_batch_commit_tx_hash(&tester, 1).await?;
 
+    let tip_block = tester.l2_provider.get_block_number().await?;
     let stopped = tester.stop().await?;
     let reverter_signer = make_reverter_config(&stopped)?;
     let mut revert_config = stopped.config().clone();
@@ -724,8 +742,7 @@ async fn revert_l1_commits_without_rebuild_is_idempotent_on_restart(
     let stopped2 = first_reverted.stop().await?;
     let second = stopped2.start_with_config(revert_config).await?;
 
-    // Confirm the node started cleanly and is alive.
-    send_throwaway_tx(&second).await?;
+    confirm_tx_after_replay(&second, tip_block).await?;
 
     Ok(())
 }

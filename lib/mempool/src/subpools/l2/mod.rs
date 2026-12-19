@@ -144,6 +144,9 @@ pub trait L2Subpool:
 
     fn best_transactions_stream(&self) -> L2TransactionsStream {
         let pool = self.clone();
+        // SYSCOIN: Subscribe first so a transaction inserted during the best-tx snapshot still wakes the stream.
+        let pending_txs_listener =
+            self.pending_transactions_listener_for(TransactionListenerKind::All);
         L2TransactionsStream {
             current: Box::new(move |admission| {
                 pool.get(&admission.hash()).is_some() && pool.current_frame(admission)
@@ -152,8 +155,7 @@ pub trait L2Subpool:
                 last_polled_tx: None,
                 txs: self.best_transactions(),
             })),
-            pending_txs_listener: self
-                .pending_transactions_listener_for(TransactionListenerKind::All),
+            pending_txs_listener,
         }
     }
 }

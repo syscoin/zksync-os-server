@@ -127,6 +127,7 @@ fn canonical_record() -> (ReplayRecord, Bytes) {
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn streams_exact_canonical_frame_to_external_node() {
     let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
     let (record, raw) = canonical_record();
     assert!(ZksProtocolV6::can_serve(&record));
     assert!(!ZksProtocolV5::can_serve(&record));
@@ -144,7 +145,7 @@ async fn streams_exact_canonical_frame_to_external_node() {
         InMemReplay::default(),
         vec![],
         100,
-        HashSet::new(),
+        HashSet::from([main_id]),
     );
     let handle = net.spawn();
     handle.connect_peers().await;
@@ -169,6 +170,44 @@ async fn streams_exact_canonical_frame_to_external_node() {
     );
 }
 
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn external_node_rejects_untrusted_replay_peer_before_requesting_data() {
+    let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let record = dummy_record::<ZksProtocolV5>(1);
+    net.peers_mut()[0].add_zks_sub_protocol::<ZksProtocolV5>(
+        NodeRole::MainNode,
+        0,
+        [(1, record)],
+        100,
+    );
+    let mut external = net.peers_mut()[1].add_zks_sub_protocol_with_test_handles::<ZksProtocolV5>(
+        NodeRole::ExternalNode,
+        1,
+        [],
+        100,
+        HashSet::new(),
+    );
+    let peer1_id = net.peers_mut()[1].peer_id();
+    let peer1_addr = net.peers_mut()[1].local_addr();
+    let handle = net.spawn();
+    handle.peers()[0].network().add_peer(peer1_id, peer1_addr);
+
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match external.protocol_rx.recv().await {
+                Some(ProtocolEvent::Closed { peer_id }) => break peer_id,
+                Some(ProtocolEvent::Established { .. }) => panic!("untrusted replay peer admitted"),
+                Some(_) => {}
+                None => panic!("replay protocol closed without a connection event"),
+            }
+        }
+    })
+    .await
+    .expect("untrusted replay connection was not torn down");
+    assert_eq!(closed, *handle.peers()[0].peer_id());
+    assert!(external.replay_rx.try_recv().is_err());
+}
+
 #[test]
 fn canonical_record_rejects_unselected_context_and_local_archive_tags() {
     let (mut record, raw) = canonical_record();
@@ -189,10 +228,22 @@ fn canonical_record_rejects_unselected_context_and_local_archive_tags() {
     assert_eq!(wire.transactions[1], raw);
     wire.transactions[1] = original.transactions[1].storage_bytes().into();
     assert!(ReplayRecord::try_from(wire).is_err());
-    let mut wire: <ZksProtocolV6 as ZksProtocolVersionSpec>::Record = original.into();
+    let mut wire: <ZksProtocolV6 as ZksProtocolVersionSpec>::Record = original.clone().into();
     let mut system_with_trailer = wire.transactions[0].to_vec();
     system_with_trailer.push(0);
     wire.transactions[0] = system_with_trailer.into();
+    assert!(ReplayRecord::try_from(wire).is_err());
+
+    let system = SystemTxEnvelope::set_sl_chain_id(31338, 0);
+    let selector = alloy::consensus::Transaction::input(&system);
+    let mut malformed = system.encoded_2718().to_vec();
+    let offset = malformed
+        .windows(4)
+        .position(|window| window == &selector[..4])
+        .unwrap();
+    malformed[offset..offset + 4].fill(0);
+    let mut wire: <ZksProtocolV6 as ZksProtocolVersionSpec>::Record = original.into();
+    wire.transactions[0] = malformed.into();
     assert!(ReplayRecord::try_from(wire).is_err());
 }
 
@@ -267,6 +318,18 @@ trait PeerExt {
         mpsc::Receiver<ReplayRecord>,
     );
 
+    fn add_zks_sub_protocol_trusting<P: ZksProtocolVersionSpec>(
+        &mut self,
+        node_role: NodeRole,
+        starting_block: BlockNumber,
+        replays: impl IntoIterator<Item = (BlockNumber, ReplayRecord)>,
+        max_active_connections: usize,
+        trusted_peer: PeerId,
+    ) -> (
+        mpsc::UnboundedReceiver<ProtocolEvent>,
+        mpsc::Receiver<ReplayRecord>,
+    );
+
     fn add_zks_sub_protocol_with_test_handles<P: ZksProtocolVersionSpec>(
         &mut self,
         node_role: NodeRole,
@@ -297,6 +360,7 @@ trait PeerExt {
         replays: impl IntoIterator<Item = (BlockNumber, ReplayRecord)>,
         max_active_connections: usize,
         verifier_signing_key: Option<SecretString>,
+        trusted_peer: Option<PeerId>,
     ) -> TestPeerProtocolHandles;
 }
 
@@ -324,6 +388,31 @@ where
             replays,
             max_active_connections,
             HashSet::new(),
+        );
+        (protocol_rx, replay_rx)
+    }
+
+    fn add_zks_sub_protocol_trusting<P: ZksProtocolVersionSpec>(
+        &mut self,
+        node_role: NodeRole,
+        starting_block: BlockNumber,
+        replays: impl IntoIterator<Item = (BlockNumber, ReplayRecord)>,
+        max_active_connections: usize,
+        trusted_peer: PeerId,
+    ) -> (
+        mpsc::UnboundedReceiver<ProtocolEvent>,
+        mpsc::Receiver<ReplayRecord>,
+    ) {
+        let TestPeerProtocolHandles {
+            protocol_rx,
+            replay_rx,
+            ..
+        } = self.add_zks_sub_protocol_with_test_handles::<P>(
+            node_role,
+            starting_block,
+            replays,
+            max_active_connections,
+            HashSet::from([trusted_peer]),
         );
         (protocol_rx, replay_rx)
     }
@@ -392,14 +481,19 @@ where
         replays: impl IntoIterator<Item = (BlockNumber, ReplayRecord)>,
         max_active_connections: usize,
         verifier_signing_key: Option<SecretString>,
+        trusted_peer: Option<PeerId>,
     ) -> TestPeerProtocolHandles {
         let (protocol_tx, protocol_rx) = mpsc::unbounded_channel();
         let (replay_tx, replay_rx) = mpsc::channel(8);
         // Both subprotocols share one event stream, exactly as in production.
-        let zks_state =
-            HandlerSharedState::new(protocol_tx.clone(), max_active_connections, HashSet::new());
+        let trusted_peers: HashSet<PeerId> = trusted_peer.into_iter().collect();
+        let zks_state = HandlerSharedState::new(
+            protocol_tx.clone(),
+            max_active_connections,
+            trusted_peers.clone(),
+        );
         let twofa_state =
-            HandlerSharedState::new(protocol_tx, max_active_connections, HashSet::new());
+            HandlerSharedState::new(protocol_tx, max_active_connections, trusted_peers);
         let zks_2fa_registry = Arc::new(RwLock::new(HashMap::new()));
         let replays = InMemReplay::new(replays);
 
@@ -462,6 +556,7 @@ async fn send_replay_record_matching_version() {
     // Run two peers that both communicate on exactly one matching zks protocol and successfully
     // transfer one replay record from peer0 to peer1.
     let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
     let record1 = dummy_record::<ZksProtocolV5>(1);
 
     let (mut from_peer0, _) = net.peers_mut()[0].add_zks_sub_protocol::<ZksProtocolV5>(
@@ -471,11 +566,12 @@ async fn send_replay_record_matching_version() {
         100,
     );
     let (mut from_peer1, mut replay_rx_peer1) = net.peers_mut()[1]
-        .add_zks_sub_protocol::<ZksProtocolV5>(
+        .add_zks_sub_protocol_trusting::<ZksProtocolV5>(
             NodeRole::ExternalNode,
             1,
             [(1, record1.clone())],
             100,
+            main_id,
         );
 
     let handle = net.spawn();
@@ -495,6 +591,7 @@ async fn send_replay_record_matching_version() {
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn emits_replay_session_events() {
     let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
     let record1 = dummy_record::<ZksProtocolV5>(1);
 
     let (mut from_peer0, _) = net.peers_mut()[0].add_zks_sub_protocol::<ZksProtocolV5>(
@@ -503,12 +600,14 @@ async fn emits_replay_session_events() {
         [(1, record1.clone())],
         100,
     );
-    let (_, mut replay_rx_peer1) = net.peers_mut()[1].add_zks_sub_protocol::<ZksProtocolV5>(
-        NodeRole::ExternalNode,
-        1,
-        [(1, record1.clone())],
-        100,
-    );
+    let (_, mut replay_rx_peer1) = net.peers_mut()[1]
+        .add_zks_sub_protocol_trusting::<ZksProtocolV5>(
+            NodeRole::ExternalNode,
+            1,
+            [(1, record1.clone())],
+            100,
+            main_id,
+        );
 
     let handle = net.spawn();
     handle.connect_peers().await;
@@ -569,6 +668,7 @@ async fn serves_overridden_replay_records() {
     // overrides must be served the rows stored under the overridden db keys instead of the
     // canonical ones.
     let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
     let record1 = dummy_record::<ZksProtocolV5>(1);
     let canonical2 = dummy_record::<ZksProtocolV5>(2);
     let reverted2 = dummy_record::<ZksProtocolV5>(2);
@@ -594,7 +694,7 @@ async fn serves_overridden_replay_records() {
             db_key: db_key.into(),
         }],
         100,
-        HashSet::new(),
+        HashSet::from([main_id]),
     );
 
     let handle = net.spawn();
@@ -607,6 +707,7 @@ async fn serves_overridden_replay_records() {
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn batches_multiple_replay_records() {
     let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
     let record1 = dummy_record::<ZksProtocolV5>(1);
     let record2 = dummy_record::<ZksProtocolV5>(2);
 
@@ -616,12 +717,14 @@ async fn batches_multiple_replay_records() {
         [(1, record1.clone()), (2, record2.clone())],
         100,
     );
-    let (_, mut replay_rx_peer1) = net.peers_mut()[1].add_zks_sub_protocol::<ZksProtocolV5>(
-        NodeRole::ExternalNode,
-        1,
-        [(1, record1.clone()), (2, record2.clone())],
-        100,
-    );
+    let (_, mut replay_rx_peer1) = net.peers_mut()[1]
+        .add_zks_sub_protocol_trusting::<ZksProtocolV5>(
+            NodeRole::ExternalNode,
+            1,
+            [(1, record1.clone()), (2, record2.clone())],
+            100,
+            main_id,
+        );
 
     let handle = net.spawn();
     handle.connect_peers().await;
@@ -670,6 +773,7 @@ async fn send_replay_record_different_versions() {
     // Peer 0 advertises `zks/0` and `zks/5`, while peer 1 advertises only `zks/0`. They must select
     // `zks/0`, whose replay record preserves only the block number.
     let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
     let record1 = dummy_record::<ZksProtocolV5>(1);
     let (_, _) = net.peers_mut()[0].add_zks_sub_protocol::<ZksProtocolV5>(
         NodeRole::MainNode,
@@ -685,11 +789,12 @@ async fn send_replay_record_different_versions() {
     );
 
     let (mut from_peer1, mut replay_rx_peer1) = net.peers_mut()[1]
-        .add_zks_sub_protocol::<ZksProtocolV0>(
+        .add_zks_sub_protocol_trusting::<ZksProtocolV0>(
             NodeRole::ExternalNode,
             1,
             [(1, record1.clone())],
             100,
+            main_id,
         );
 
     let handle = net.spawn();
@@ -724,13 +829,15 @@ async fn canonical_peers_never_downgrade_to_legacy_replay() {
 
 async fn assert_disjoint_replay_versions<M: ZksProtocolVersionSpec, E: ZksProtocolVersionSpec>() {
     let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
 
     let (mut from_peer0, _) =
         net.peers_mut()[0].add_zks_sub_protocol::<M>(NodeRole::MainNode, 0, [], 100);
     let peer1 = &mut net.peers_mut()[1];
     let peer1_id = peer1.peer_id();
     let peer1_addr = peer1.local_addr();
-    let (mut from_peer1, _) = peer1.add_zks_sub_protocol::<E>(NodeRole::ExternalNode, 1, [], 100);
+    let (mut from_peer1, _) =
+        peer1.add_zks_sub_protocol_trusting::<E>(NodeRole::ExternalNode, 1, [], 100, main_id);
 
     let handle = net.spawn();
     // `connect_peers()` would hang here: it waits for sessions that never establish. Dial
@@ -774,6 +881,7 @@ async fn max_active_connections() {
     // successfully connected first while peer2 is expected to error out with
     // `MaxActiveConnectionsExceeded`.
     let mut net = Testnet::create_with(3, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
 
     let (mut from_peer0, _) =
         net.peers_mut()[0].add_zks_sub_protocol::<ZksProtocolV5>(NodeRole::MainNode, 1, [], 1);
@@ -781,12 +889,24 @@ async fn max_active_connections() {
     let peer1 = &mut net.peers_mut()[1];
     let peer1_id = peer1.peer_id();
     let peer1_addr = peer1.local_addr();
-    let (_, _) = peer1.add_zks_sub_protocol::<ZksProtocolV5>(NodeRole::ExternalNode, 1, [], 100);
+    let (_, _) = peer1.add_zks_sub_protocol_trusting::<ZksProtocolV5>(
+        NodeRole::ExternalNode,
+        1,
+        [],
+        100,
+        main_id,
+    );
 
     let peer2 = &mut net.peers_mut()[2];
     let peer2_id = peer2.peer_id();
     let peer2_addr = peer2.local_addr();
-    let (_, _) = peer2.add_zks_sub_protocol::<ZksProtocolV5>(NodeRole::ExternalNode, 1, [], 100);
+    let (_, _) = peer2.add_zks_sub_protocol_trusting::<ZksProtocolV5>(
+        NodeRole::ExternalNode,
+        1,
+        [],
+        100,
+        main_id,
+    );
 
     let handle = net.spawn();
 
@@ -835,7 +955,14 @@ async fn trusted_peer_bypasses_max_active_connections() {
         )
         .protocol_rx;
     let peer1_addr = net.peers_mut()[1].local_addr();
-    net.peers_mut()[1].add_zks_sub_protocol::<ZksProtocolV5>(NodeRole::ExternalNode, 1, [], 100);
+    let main_id = net.peers_mut()[0].peer_id();
+    net.peers_mut()[1].add_zks_sub_protocol_trusting::<ZksProtocolV5>(
+        NodeRole::ExternalNode,
+        1,
+        [],
+        100,
+        main_id,
+    );
 
     let handle = net.spawn();
     handle.peers()[0].network().add_peer(peer1_id, peer1_addr);
@@ -850,6 +977,7 @@ async fn zks_2fa_authorizes_verifier_and_replays() {
     // A verifier peer uses independent lanes: replay over `zks/5` and authentication over
     // `zks_2fa`. Both must make progress on the same RLPx connection.
     let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
     let record1 = dummy_record::<ZksProtocolV5>(1);
     let expected_signer = PrivateKeySigner::from_str(
         "0x7726827caac94a7f9e1b160f7ea819f172f7b6f9d2a97f992c38edeab82d4110",
@@ -863,6 +991,7 @@ async fn zks_2fa_authorizes_verifier_and_replays() {
         [(1, record1.clone())],
         100,
         None,
+        None,
     );
     let mut external = net.peers_mut()[1].add_zks_2fa_sub_protocol(
         NodeRole::ExternalNode,
@@ -870,6 +999,7 @@ async fn zks_2fa_authorizes_verifier_and_replays() {
         [(1, record1.clone())],
         100,
         Some(default_verifier_signing_key()),
+        Some(main_id),
     );
 
     let handle = net.spawn();
@@ -919,11 +1049,109 @@ async fn zks_2fa_authorizes_verifier_and_replays() {
 }
 
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn trusted_verifier_outgoing_bypasses_connection_cap() {
+    // The external node must reach its pinned serving node even when its untrusted inbound
+    // connection slots are exhausted. Replay and verification use separate subprotocols.
+    let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
+    let main_addr = net.peers_mut()[0].local_addr();
+    let record = dummy_record::<ZksProtocolV5>(1);
+    let mut main = net.peers_mut()[0].add_zks_2fa_sub_protocol(
+        NodeRole::MainNode,
+        0,
+        [(1, record.clone())],
+        100,
+        None,
+        None,
+    );
+    let mut external = net.peers_mut()[1].add_zks_2fa_sub_protocol(
+        NodeRole::ExternalNode,
+        1,
+        [(1, record.clone())],
+        0,
+        Some(default_verifier_signing_key()),
+        Some(main_id),
+    );
+    let external_id = net.peers_mut()[1].peer_id();
+    let handle = net.spawn();
+    handle.peers()[1].network().add_peer(main_id, main_addr);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut authorized = false;
+    let mut replay_requested = false;
+    while !(authorized && replay_requested) {
+        match tokio::time::timeout_at(deadline, main.protocol_rx.recv())
+            .await
+            .expect("trusted verifier did not connect with zero untrusted slots")
+        {
+            Some(ProtocolEvent::VerifierAuthorized { peer_id, .. }) => {
+                assert_eq!(peer_id, external_id);
+                authorized = true;
+            }
+            Some(ProtocolEvent::ReplayRequested { peer_id, .. }) => {
+                assert_eq!(peer_id, external_id);
+                replay_requested = true;
+            }
+            Some(ProtocolEvent::MaxActiveConnectionsExceeded { .. }) => {
+                panic!("trusted verifier consumed an untrusted connection slot")
+            }
+            Some(_) => {}
+            None => panic!("main node event stream closed"),
+        }
+    }
+    assert_eq!(
+        tokio::time::timeout_at(deadline, external.replay_rx.recv())
+            .await
+            .expect("trusted replay did not arrive"),
+        Some(record)
+    );
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn external_verifier_rejects_untrusted_peer_before_challenge_signing() {
+    let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let record = dummy_record::<ZksProtocolV5>(1);
+    let mut main = net.peers_mut()[0].add_zks_2fa_sub_protocol(
+        NodeRole::MainNode,
+        0,
+        [(1, record.clone())],
+        100,
+        None,
+        None,
+    );
+    net.peers_mut()[1].add_zks_2fa_sub_protocol(
+        NodeRole::ExternalNode,
+        1,
+        [(1, record)],
+        100,
+        Some(default_verifier_signing_key()),
+        None,
+    );
+    let peer1_id = net.peers_mut()[1].peer_id();
+    let peer1_addr = net.peers_mut()[1].local_addr();
+    let handle = net.spawn();
+    handle.peers()[0].network().add_peer(peer1_id, peer1_addr);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    while let Ok(Some(event)) = tokio::time::timeout_at(deadline, main.protocol_rx.recv()).await {
+        if matches!(
+            event,
+            ProtocolEvent::VerifierRoleRequested { .. }
+                | ProtocolEvent::VerifierChallengeSent { .. }
+                | ProtocolEvent::VerifierAuthorized { .. }
+        ) {
+            panic!("untrusted peer entered verifier authentication");
+        }
+    }
+}
+
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn zks_2fa_emits_verifier_unauthorized() {
     // A verifier EN authenticating with a signer the main node does not accept must be reported
     // as unauthorized over `zks_2fa`, while replay still proceeds over the independent `zks/5`
     // lane.
     let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
     let record1 = dummy_record::<ZksProtocolV5>(1);
 
     let mut main = net.peers_mut()[0].add_zks_2fa_sub_protocol(
@@ -932,6 +1160,7 @@ async fn zks_2fa_emits_verifier_unauthorized() {
         [(1, record1.clone())],
         100,
         None,
+        None,
     );
     let mut external = net.peers_mut()[1].add_zks_2fa_sub_protocol(
         NodeRole::ExternalNode,
@@ -939,6 +1168,7 @@ async fn zks_2fa_emits_verifier_unauthorized() {
         [(1, record1.clone())],
         100,
         Some(alternate_verifier_signing_key()),
+        Some(main_id),
     );
 
     let handle = net.spawn();
@@ -990,6 +1220,7 @@ async fn zks_2fa_emits_verifier_unauthorized() {
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn zks_2fa_forwards_verify_batch_result_to_main_node() {
     let mut net = Testnet::create_with(2, MockEthProvider::default()).await;
+    let main_id = net.peers_mut()[0].peer_id();
     let record1 = dummy_record::<ZksProtocolV5>(1);
 
     let mut main = net.peers_mut()[0].add_zks_2fa_sub_protocol(
@@ -998,6 +1229,7 @@ async fn zks_2fa_forwards_verify_batch_result_to_main_node() {
         [(1, record1.clone())],
         100,
         None,
+        None,
     );
     let external = net.peers_mut()[1].add_zks_2fa_sub_protocol(
         NodeRole::ExternalNode,
@@ -1005,6 +1237,7 @@ async fn zks_2fa_forwards_verify_batch_result_to_main_node() {
         [(1, record1.clone())],
         100,
         Some(default_verifier_signing_key()),
+        Some(main_id),
     );
 
     let handle = net.spawn();

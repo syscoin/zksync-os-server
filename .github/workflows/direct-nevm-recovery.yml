@@ -5,6 +5,7 @@ on:
     branches: [codex/v33-linux-recovery-checks]
   pull_request:
     paths:
+      - .github/scripts/install-native-deps.sh
       - 'Cargo.lock'
       - 'loadbase/Cargo.lock'
       - '.github/workflows/direct-nevm-recovery.yml'
@@ -16,9 +17,11 @@ on:
       - 'node/bin/src/local_finality/**'
       - 'node/bin/src/lib.rs'
       - 'lib/batch_verification/**'
+      - 'lib/l1_sender/**'
       - 'lib/l1_watcher/**'
       - 'lib/network/src/protocol/en.rs'
       - 'lib/rpc/src/rpc_storage.rs'
+      - 'lib/replay_archive/**'
       - 'lib/storage_api/**'
 
 permissions:
@@ -39,8 +42,7 @@ jobs:
           persist-credentials: false
       - name: Install native build dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y libclang-dev protobuf-compiler
+          bash .github/scripts/install-native-deps.sh
           rustc -Vv
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
@@ -55,7 +57,8 @@ jobs:
           echo "f669130691cf7c62e4c87736c62b1f147b87131c9768325cd60c056ccf340d7d  $ZKSYS_V33_GENESIS" | sha256sum --check
       - name: Check the assembled host lock
         run: |
-          echo "a9ce671b2e4fae1f9fd7ae3a2dcf44111b6825b6977c61aeff001a2bc1c81041  Cargo.lock" | sha256sum --check
+          # SYSCOIN: Pin the complete host lock, including the finalized-priority watcher test transport.
+          echo "1bc2fd3b2f2202bb153cc2451c5983272b037011c8a5cdd86439807f91ddb146  Cargo.lock" | sha256sum --check
           echo "a3c50de6e6a4b5050c5ccb2345ae8513766a96a3111e8b3ff21762891fd21627  loadbase/Cargo.lock" | sha256sum --check
       - name: Qualify selected recovery and local replay controls
         shell: bash
@@ -65,7 +68,10 @@ jobs:
             cargo test --locked -p "$1" --lib "$2" -- "${@:3}" | tee "$RUNNER_TEMP/test-result"
             grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/test-result"
           }
+          check zksync_os_l1_sender tests::
+          check zksync_os_l1_watcher tests::
           check zksync_os_network simultaneous_peers_advance_one_shared_replay_cursor_once
+          check zksync_os_replay_archive tests::
           check zksync_os_batch_verification v33_ --ignored
           check zksync_os_server local_finality
           check zksync_os_server batcher::direct_poda::tests

@@ -44,7 +44,7 @@ pub struct BaseTokenPriceUpdaterConfig {
     pub base_token_decimals_override: Option<u8>,
     /// Signer configuration to update base token price on L1.
     /// Must be consistent with the key set on the chain admin contract.
-    /// It's not used for chains with ETH as base token and it's expected to be set for all other chains.
+    /// Only needed when the base token differs from the settlement currency.
     /// Supports local private keys, GCP KMS keys, and Azure Key Vault keys.
     pub token_multiplier_setter_signer: Option<SignerConfig>,
     /// Max fee per gas we are willing to spend (in wei).
@@ -58,7 +58,7 @@ pub struct BaseTokenPriceUpdaterConfig {
 impl BaseTokenPriceUpdaterConfig {
     pub fn fallback_price(&self, token: APIToken) -> Option<TokenApiRatio> {
         let price_f64 = match token {
-            APIToken::ETH => self
+            APIToken::ETH | APIToken::SYS => self
                 .fallback_prices
                 .get(&Address::ZERO)
                 .or_else(|| self.fallback_prices.get(&Address::with_last_byte(0x01)))
@@ -121,6 +121,48 @@ impl BaseTokenPriceHandle {
     }
 }
 
+// SYSCOIN: Address zero and address one both identify the settlement currency.
+fn native_address(address: Address) -> bool {
+    address == Address::ZERO || address == Address::with_last_byte(1)
+}
+
+fn validate_prices(prices: &HashMap<Address, f64>) -> anyhow::Result<()> {
+    for (address, price) in prices {
+        anyhow::ensure!(
+            price.is_finite() && *price > 0.0,
+            "Invalid configured USD price for {address}"
+        );
+    }
+    Ok(())
+}
+
+fn settlement_token(l1_chain_id: u64) -> APIToken {
+    match l1_chain_id {
+        57 => APIToken::SYS,
+        _ => APIToken::ETH,
+    }
+}
+
+async fn check_token_multiplier_setter<P: Provider>(
+    chain_admin_contract: &IChainAdminOwnableInstance<P, Ethereum>,
+    configured: Option<Address>,
+) -> anyhow::Result<()> {
+    // SYSCOIN: Upstream fix. Read-only price tracking also works with a direct
+    // admin that does not implement the optional multiplier setter interface.
+    if let Some(expected) = configured {
+        let actual = chain_admin_contract
+            .tokenMultiplierSetter()
+            .call()
+            .await
+            .context("Failed to call `tokenMultiplierSetter`")?;
+        anyhow::ensure!(
+            expected == actual,
+            "Configured token multiplier setter address {expected} does not match the one set on L1 chain admin contract {actual}"
+        );
+    }
+    Ok(())
+}
+
 async fn register_operator(
     provider: &mut NodeProvider,
     signer_config: SignerConfig,
@@ -148,6 +190,11 @@ impl BaseTokenPriceUpdater {
         base_token_adjuster_config: BaseTokenPriceUpdaterConfig,
         external_price_api_client_config: ExternalPriceApiClientConfig,
     ) -> anyhow::Result<(Self, BaseTokenPriceHandle)> {
+        // SYSCOIN: Upstream fix. Validate fallback quotes before the first feed outage.
+        validate_prices(&base_token_adjuster_config.fallback_prices)?;
+        if let ExternalPriceApiClientConfig::Forced { forced } = &external_price_api_client_config {
+            validate_prices(&forced.prices)?;
+        }
         let zk_chain_l1 = l1_state.diamond_proxy_l1.clone();
         let mut l1_provider = l1_state.diamond_proxy_l1.provider().clone();
 
@@ -163,7 +210,10 @@ impl BaseTokenPriceUpdater {
             None
         };
 
+        // SYSCOIN: Use the settlement chain verified during L1 discovery, never an RPC price label.
+        let sl_token = settlement_token(l1_state.l1_chain_id);
         let base_token = Self::resolve_api_token(
+            sl_token,
             base_token_address,
             base_token_adjuster_config.base_token_addr_override,
             base_token_adjuster_config.base_token_decimals_override,
@@ -171,15 +221,12 @@ impl BaseTokenPriceUpdater {
         )
         .await?;
 
-        if base_token != APIToken::ETH && token_multiplier_setter_address.is_none() {
+        if base_token != sl_token && token_multiplier_setter_address.is_none() {
             tracing::warn!(
-                "Token multiplier setter signer is not configured, but base token is not ETH. \
+                "Token multiplier setter signer is not configured, but base token differs from the settlement currency. \
                  Base token price updater will not be able to update the base token price on L1."
             );
         }
-
-        // The settlement layer is always L1, whose base token is ETH.
-        let sl_token = APIToken::ETH;
 
         let price_api_client = match external_price_api_client_config {
             ExternalPriceApiClientConfig::Forced { forced } => {
@@ -215,18 +262,8 @@ impl BaseTokenPriceUpdater {
 
         let chain_admin_address = zk_chain_l1.get_admin().await?;
         let chain_admin_contract = IChainAdminOwnable::new(chain_admin_address, l1_provider);
-        let token_multiplier_setter_on_l1 = chain_admin_contract
-            .tokenMultiplierSetter()
-            .call()
-            .await
-            .context("Failed to call `tokenMultiplierSetter`")?;
-        if let Some(token_multiplier_setter_address) = token_multiplier_setter_address {
-            anyhow::ensure!(
-                token_multiplier_setter_address == token_multiplier_setter_on_l1,
-                "Configured token multiplier setter address {token_multiplier_setter_address} \
-                 does not match the one set on L1 chain admin contract {token_multiplier_setter_on_l1}"
-            )
-        }
+        check_token_multiplier_setter(&chain_admin_contract, token_multiplier_setter_address)
+            .await?;
 
         tracing::info!(
             ?token_multiplier_setter_address, %chain_admin_address, ?last_l1_ratio,
@@ -252,19 +289,24 @@ impl BaseTokenPriceUpdater {
     }
 
     async fn resolve_api_token(
+        native: APIToken,
         token_address: Address,
         token_address_override: Option<Address>,
         decimals_override: Option<u8>,
-        l1_provider: &NodeProvider,
+        l1_provider: &impl Provider,
     ) -> anyhow::Result<APIToken> {
-        let token_address = token_address_override.unwrap_or(token_address);
-        match token_address {
-            addr if addr == Address::ZERO || addr == Address::with_last_byte(0x01) => {
-                Ok(APIToken::ETH)
-            }
+        let addr = token_address_override.unwrap_or(token_address);
+        if native == APIToken::SYS && native_address(token_address) {
+            anyhow::ensure!(
+                native_address(addr),
+                "Cannot substitute an ERC-20 quote for native SYS"
+            );
+        }
+        match addr {
+            addr if native_address(addr) => Ok(native),
             addr if addr == ZK_L1_ADDRESS => Ok(APIToken::ZK),
             addr => {
-                let erc20 = IERC20::new(addr, l1_provider.clone());
+                let erc20 = IERC20::new(addr, l1_provider);
                 let decimals = if let Some(decimals_override) = decimals_override {
                     decimals_override
                 } else {
@@ -276,7 +318,7 @@ impl BaseTokenPriceUpdater {
                 };
 
                 Ok(APIToken::ERC20 {
-                    address: token_address,
+                    address: addr,
                     decimals,
                 })
             }
@@ -326,7 +368,7 @@ impl BaseTokenPriceUpdater {
     }
 
     async fn loop_iteration(&mut self) -> anyhow::Result<()> {
-        let tokens_to_watch = HashSet::from([self.base_token, self.sl_token, APIToken::ETH]);
+        let tokens_to_watch = HashSet::from([self.base_token, self.sl_token]);
 
         let mut token_prices = HashMap::new();
         for token in tokens_to_watch {
@@ -344,7 +386,6 @@ impl BaseTokenPriceUpdater {
 
         let base_token_ratio = token_prices.get(&self.base_token).unwrap();
         let sl_token_ratio = token_prices.get(&self.sl_token).unwrap();
-        let eth_token_ratio = token_prices.get(&APIToken::ETH).unwrap();
 
         self.token_price_sender
             .send_replace(Some(TokenPricesForFees {
@@ -352,8 +393,8 @@ impl BaseTokenPriceUpdater {
                 sl_token_usd_price: sl_token_ratio.clone(),
             }));
 
-        let eth_to_base_price = &eth_token_ratio.ratio / &base_token_ratio.ratio;
-        self.maybe_update_l1_ratio(eth_to_base_price).await?;
+        let sl_to_base_price = &sl_token_ratio.ratio / &base_token_ratio.ratio;
+        self.maybe_update_l1_ratio(sl_to_base_price).await?;
 
         Ok(())
     }
@@ -563,5 +604,86 @@ async fn validate_tx_receipt(
             "`setTokenMultiplier` transaction failed, see L1 transaction's trace for more details (tx_hash='{:?}')",
             receipt.transaction_hash
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::{primitives::Bytes, providers::ProviderBuilder, transports::mock::Asserter};
+
+    #[tokio::test]
+    async fn native_prices_follow_the_settlement_chain() {
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_mocked_client(Asserter::new());
+        for (id, expected) in [(57, APIToken::SYS), (1, APIToken::ETH)] {
+            let native = settlement_token(id);
+            assert_eq!(native, expected);
+            for sentinel in [Address::ZERO, Address::with_last_byte(1)] {
+                let token = BaseTokenPriceUpdater::resolve_api_token(
+                    native, sentinel, None, None, &provider,
+                )
+                .await
+                .unwrap();
+                assert_eq!(token, expected);
+                let custom = Address::repeat_byte(0x22);
+                let overridden = BaseTokenPriceUpdater::resolve_api_token(
+                    native,
+                    sentinel,
+                    Some(custom),
+                    Some(6),
+                    &provider,
+                )
+                .await;
+                if id == 57 {
+                    assert!(overridden.is_err());
+                } else {
+                    assert_eq!(
+                        overridden.unwrap(),
+                        APIToken::ERC20 {
+                            address: custom,
+                            decimals: 6
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn configured_quotes_must_be_positive_and_finite() {
+        for value in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(validate_prices(&HashMap::from([(Address::ZERO, value)])).is_err());
+        }
+        validate_prices(&HashMap::from([(Address::with_last_byte(1), 0.125)])).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_configured_setters_require_a_matching_admin_response() {
+        let rpc = Asserter::new();
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_mocked_client(rpc.clone());
+        let admin = IChainAdminOwnable::new(Address::repeat_byte(1), provider);
+        let signer = Address::repeat_byte(2);
+        rpc.push_success(&Bytes::new());
+        check_token_multiplier_setter(&admin, None).await.unwrap();
+        assert_eq!(rpc.read_q().len(), 1);
+        assert!(
+            check_token_multiplier_setter(&admin, Some(signer))
+                .await
+                .is_err()
+        );
+        rpc.push_success(&Address::repeat_byte(3).into_word());
+        assert!(
+            check_token_multiplier_setter(&admin, Some(signer))
+                .await
+                .is_err()
+        );
+        rpc.push_success(&signer.into_word());
+        check_token_multiplier_setter(&admin, Some(signer))
+            .await
+            .unwrap();
     }
 }

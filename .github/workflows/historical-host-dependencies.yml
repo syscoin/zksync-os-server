@@ -3,6 +3,7 @@ name: Historical host dependencies
 on:
   pull_request:
     paths:
+      - .github/scripts/install-native-deps.sh
       - Cargo.toml
       - Cargo.lock
       - lib/multivm/**
@@ -27,8 +28,7 @@ jobs:
           persist-credentials: false
       - name: Install native build dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y libclang-dev protobuf-compiler
+          bash .github/scripts/install-native-deps.sh
           rustc -Vv
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:

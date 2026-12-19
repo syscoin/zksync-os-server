@@ -97,14 +97,14 @@ pub trait ReadRpcStorage: ReadStateHistory + Clone {
         Ok(state)
     }
 
-    /// A reorg between resolving the header and acquiring the height-indexed view must
-    /// not return replacement state under the requested hash.
+    /// SYSCOIN: Recheck the height-indexed view after a reorg so a hash lookup
+    /// cannot return the replacement block's state.
     fn check_state_hash(&self, block_id: BlockId, number: BlockNumber) -> RpcStorageResult<()> {
         if let BlockId::Hash(hash) = block_id
-            && !self
+            && self
                 .repository()
                 .get_block_by_number(number)?
-                .is_some_and(|block| block.hash() == hash.block_hash)
+                .is_none_or(|block| block.hash() != hash.block_hash)
         {
             return Err(RpcStorageError::BlockNotFound(block_id));
         }

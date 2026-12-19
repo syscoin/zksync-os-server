@@ -9,7 +9,12 @@ recovered from L1 committed batch range events once block replay records are ava
 
 ## Storage Layout
 
-All nodes and process restarts write to one shared namespace. Replay records use:
+Use a separate archive root or bucket for each deployment. Only replicas of that deployment
+should share it. Different chains can share a genesis header hash. A successful object lookup
+checks presence only. During recovery the node checks each record against the chain ID in the
+selected anchor. Verify the anchor independently against the intended deployment.
+
+Replay records use the following path.
 
 ```text
 <block_number>/<block_hash>
@@ -35,7 +40,16 @@ Implementations of `ReplayArchiveStorage` must provide idempotent, append-only w
 ## Write Path
 
 The node constructs a `ReplayArchiver` from the configured backend and starts
-`ReplayArchiveComponent`.
+`ReplayArchiveComponent`. On every archive-enabled startup, the node checks the genesis hash
+and context against its replay WAL and waits for the archive to contain block zero before
+starting the sequencer. This repairs an interrupted startup even when RocksDB already contains
+genesis. Existing objects are never replaced. For older WALs without a stored genesis hash,
+the node uses the parent hash from block one. If neither source exists, startup stops with
+an archive error. Restore a verified WAL before retrying.
+
+If you enable archiving late or switch to an empty archive, copy the missing historical records
+from a verified replica before relying on recovery. Startup checks block zero only. It does not
+scan the historical chain or test the replacement operator's decryption access.
 
 `ReplayArchivingWriteReplay` writes records to replay storage and sends `(block_hash, ReplayRecord)`
 to the component through a bounded channel. The actual archive write happens asynchronously in the
@@ -57,7 +71,7 @@ If the key is missing, the archiver builds the payload and performs an atomic co
 
 - GCS uses `if_generation_match(0)`.
 - S3 uses `If-None-Match: *`.
-- The filesystem writes a complete temporary file and hard-links it to the final path.
+- Each filesystem writer creates its own temporary file exclusively, writes the complete payload and hard-links it to the final path.
 
 When several nodes race, exactly one conditional create publishes the object. The other writers
 observe that the key already exists and also return success. A restart follows the same path and
@@ -169,9 +183,16 @@ canonical chain into RocksDB from genesis upward using the node replay storage f
 
 ## CLI
 
-The recovery utility binary is `replay_archive_recovery`.
+Run `replay_archive_recovery` from the Server repository root. GCS downloads and GCP KMS
+decryption require Cargo's `--features gcp` before the `--` separator. The default build
+supports local files, S3 and age identities.
 
-Download archive objects:
+You can restart an interrupted download with the same source and output directory.
+The downloader skips files already present at each block number and hash. Use a new
+output directory when switching replicas, especially if they encrypt records with
+different keys.
+
+Download archive objects
 
 ```bash
 cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
@@ -195,7 +216,7 @@ Download archive objects from GCS using Application Default Credentials. The cal
 `storage.objects.list` and `storage.objects.get` on the bucket:
 
 ```bash
-cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
+cargo run -p zksync_os_replay_archive --features gcp --bin replay_archive_recovery -- \
   download \
   --gcs-bucket-base-url my-replay-archive \
   --output-root ./replay_archive_downloaded
@@ -206,7 +227,7 @@ identity federation, point ADC at the external-account configuration before star
 
 ```bash
 GOOGLE_APPLICATION_CREDENTIALS=./wif-credentials.json \
-cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
+cargo run -p zksync_os_replay_archive --features gcp --bin replay_archive_recovery -- \
   download \
   --gcs-bucket-base-url my-replay-archive \
   --output-root ./replay_archive_downloaded
@@ -214,15 +235,21 @@ cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
 
 For local testing, initialize local ADC with `gcloud auth application-default login`.
 
-Rebuild replay RocksDB from a KMS-encrypted archive (the primary mode for our deployments). The
-caller needs `cloudkms.cryptoKeyVersions.useToDecrypt` on the key version. ADC requires no
-credential CLI flags:
+For recovery, set `--replay-db-path` to `<general.rocks_db_path>/block_replay_wal` on the
+offline destination. The examples use the default storage root `./db/node1`. Use a fresh WAL
+directory and supply the trusted anchor number and hash. If the database rebuild
+stops partway through, start the rebuild in another empty directory. The importer
+rejects records that already exist.
+
+Rebuild replay RocksDB from a KMS-encrypted archive. The caller needs
+`cloudkms.cryptoKeyVersions.useToDecrypt` on the key version. Supply the full KMS key version
+resource name. ADC requires no credential CLI flags.
 
 ```bash
-cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
+cargo run -p zksync_os_replay_archive --features gcp --bin replay_archive_recovery -- \
   recover-rocksdb \
   --input-root ./replay_archive_downloaded \
-  --replay-db-path ./db/block_replay_wal \
+  --replay-db-path ./db/node1/block_replay_wal \
   --anchor-block-number 123 \
   --anchor-block-hash 0x... \
   --kms-key-version projects/../locations/../keyRings/../cryptoKeys/../cryptoKeyVersions/..
@@ -239,7 +266,7 @@ Rebuild replay RocksDB from an unencrypted archive:
 cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
   recover-rocksdb \
   --input-root ./replay_archive_downloaded \
-  --replay-db-path ./db/block_replay_wal \
+  --replay-db-path ./db/node1/block_replay_wal \
   --anchor-block-number 123 \
   --anchor-block-hash 0x...
 ```
@@ -250,7 +277,7 @@ For age-X25519-encrypted archives, pass the age identity file to `recover-rocksd
 cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
   recover-rocksdb \
   --input-root ./replay_archive_downloaded \
-  --replay-db-path ./db/block_replay_wal \
+  --replay-db-path ./db/node1/block_replay_wal \
   --anchor-block-number 123 \
   --anchor-block-hash 0x... \
   --identity-file ./replay-archive.key
@@ -264,13 +291,10 @@ REPLAY_ARCHIVE_AGE_SECRET_KEY='AGE-SECRET-KEY-...' \
 cargo run -p zksync_os_replay_archive --bin replay_archive_recovery -- \
   recover-rocksdb \
   --input-root ./replay_archive_downloaded \
-  --replay-db-path ./db/block_replay_wal \
+  --replay-db-path ./db/node1/block_replay_wal \
   --anchor-block-number 123 \
   --anchor-block-hash 0x...
 ```
-
-`--replay-db-path` must point to the `block_replay_wal` RocksDB directory, not the parent node
-storage directory.
 
 ## Node Configuration
 
@@ -313,7 +337,7 @@ configured credentials file, `endpoint` overrides S3 API endpoint for S3-compati
 providers, and `region` is used as the first region provider before falling back to the SDK
 defaults and then `auto`.
 
-GCS archive with GCP KMS encryption (the primary mode for our deployments):
+Build the node with `--features gcp` to use GCS or GCP KMS. This example uses both.
 
 ```yaml
 replay_archive:

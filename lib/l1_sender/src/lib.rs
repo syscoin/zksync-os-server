@@ -3,6 +3,7 @@ pub mod config;
 mod metrics;
 pub mod pipeline_component;
 mod pipelined;
+mod proof_recovery;
 pub mod upgrade_gatekeeper;
 
 use crate::commands::{L1SenderCommand, SendToL1};
@@ -67,6 +68,43 @@ const METHOD_NOT_FOUND_CODE: i64 = -32601;
 /// Future that resolves into a (fallible) transaction receipt.
 type TransactionReceiptFuture = BoxFuture<'static, anyhow::Result<TransactionReceipt>>;
 type PendingTx<Input> = (TransactionReceiptFuture, Input, Instant);
+
+async fn receipt_for_tx(
+    provider: &impl Provider,
+    tx_hash: B256,
+) -> anyhow::Result<Option<TransactionReceipt>> {
+    let receipt = provider
+        .get_transaction_receipt(tx_hash)
+        .await
+        .with_context(|| format!("fetch L1 receipt for {tx_hash}"))?;
+    if let Some(receipt) = &receipt {
+        anyhow::ensure!(
+            receipt.transaction_hash == tx_hash,
+            "L1 receipt transaction hash mismatch: expected {tx_hash}, got {}",
+            receipt.transaction_hash
+        );
+    }
+    Ok(receipt)
+}
+
+// SYSCOIN: Upstream fix. Only a different hash at the requested height proves an orphan.
+async fn canonical_block_hash(
+    provider: &zksync_os_provider::NodeProvider,
+    number: u64,
+) -> anyhow::Result<Option<B256>> {
+    let height = BlockNumberOrTag::Number(number);
+    let header = if provider.capabilities().get_header {
+        provider.get_header_by_number(height).await?
+    } else {
+        provider
+            .get_block_by_number(height)
+            .await?
+            .map(|block| block.header)
+    };
+    Ok(header
+        .filter(|header| header.inner.number == number)
+        .map(|header| header.hash))
+}
 
 const OPERATOR_METRICS_POLL_INTERVAL: Duration = Duration::from_secs(60);
 /// Per-tx gas limit used when `eth_simulateV1` cannot produce a usable estimate.
@@ -206,6 +244,12 @@ fn build_l1_simulation_request(
     req
 }
 
+// These commands always send zero value. A replacement may change fees, but an
+// identical selector and payload at another contract cannot settle this batch.
+fn matches_l1_call(tx: &impl ConsensusTransaction, to: Address, calldata: &Bytes) -> bool {
+    tx.to() == Some(to) && tx.value().is_zero() && tx.input() == calldata
+}
+
 /// Process responsible for sending transactions to L1.
 /// Handles one type of l1 command (e.g. Commit or Prove).
 /// Keeps up to `command_limit` transactions in flight, forwarding each command to the output
@@ -312,16 +356,9 @@ where
         } else {
             let confirmed_nonce =
                 confirmed_nonce.expect("stop-and-wait recovery must capture the nonce baseline");
-            match self
-                .recover_in_flight_txs(&mut inbound, &state_reporter, confirmed_nonce)
-                .await
-            {
-                Ok(paired) => paired,
-                Err(err) => {
-                    tracing::warn!("Error during in-flight transaction recovery: {err}");
-                    vec![]
-                }
-            }
+            // A later lookup can fail after earlier commands have already been dequeued.
+            self.recover_in_flight_txs(&mut inbound, &outbound, &state_reporter, confirmed_nonce)
+                .await?
         };
 
         // Wait for any recovered in-flight transactions to be mined before accepting
@@ -331,7 +368,7 @@ where
             let pending_txs: Vec<PendingTx<Input>> = recovered
                 .into_iter()
                 .map(|(tx_hash, cmd)| {
-                    let fut = self.wait_for_confirmed_receipt(tx_hash);
+                    let fut = self.wait_for_confirmed_receipt(vec![tx_hash]);
                     (fut, cmd, Instant::now())
                 })
                 .collect();
@@ -451,7 +488,7 @@ where
                     let pending_tx = self.send_tx_with_retries(tx_request, &range).await?;
                     let submitted_at = Instant::now();
                     let tx_hash = *pending_tx.tx_hash();
-                    let receipt_fut = self.wait_for_confirmed_receipt(tx_hash);
+                    let receipt_fut = self.wait_for_confirmed_receipt(vec![tx_hash]);
                     tracing::info!(
                         "{command_name}: L1 transaction submitted for {range}. Hash: {tx_hash:?} Waiting for inclusion...",
                     );
@@ -743,7 +780,7 @@ where
         }
     }
 
-    /// Checks whether a transaction with this request's calldata already sits at its nonce —
+    /// Checks whether a transaction matching this call already sits at its nonce —
     /// on chain or in the pool — and returns a pending-transaction handle for it if so. Used
     /// to disambiguate nonce/already-known send rejections. Returns `None` (never an error)
     /// when the provider cannot answer; the caller falls back to its retry policy.
@@ -753,12 +790,13 @@ where
     ) -> Option<alloy::providers::PendingTransactionBuilder<alloy::network::Ethereum>> {
         let from = tx_request.from?;
         let nonce = tx_request.nonce?;
+        let calldata = tx_request.input.input()?;
         match self
             .provider
             .get_transaction_by_sender_nonce(from, nonce)
             .await
         {
-            Ok(Some(tx)) if Some(ConsensusTransaction::input(&tx)) == tx_request.input.input() => {
+            Ok(Some(tx)) if matches_l1_call(&tx, self.to_address, calldata) => {
                 Some(alloy::providers::PendingTransactionBuilder::new(
                     self.provider.root().clone(),
                     tx.tx_hash(),
@@ -827,13 +865,28 @@ where
         Ok(())
     }
 
-    pub(crate) fn wait_for_confirmed_receipt(&self, tx_hash: B256) -> TransactionReceiptFuture {
+    pub(crate) fn wait_for_confirmed_receipt(
+        &self,
+        tx_hashes: Vec<B256>,
+    ) -> TransactionReceiptFuture {
+        self.confirm_receipt(tx_hashes, self.config.pipelining_enabled)
+    }
+
+    fn confirm_receipt(
+        &self,
+        tx_hashes: Vec<B256>,
+        observed_inclusion: bool,
+    ) -> TransactionReceiptFuture {
         let provider = self.provider.clone();
         let required_confirmations = self.config.required_confirmations;
         let timeout = self.config.transaction_timeout;
         let poll_interval = self.config.poll_interval;
+        // SYSCOIN: An observed proof event establishes inclusion even on serial restart.
+        let watch_disappearance = observed_inclusion && !timeout.is_zero();
         async move {
             let started_at = Instant::now();
+            let mut empty_polls = 0;
+            let mut absent_since = None;
             let mut next_warning_at = if timeout.is_zero() {
                 None
             } else {
@@ -841,31 +894,58 @@ where
             };
 
             loop {
-                let latest_block = provider.get_block_number().await.map_err(|err| {
-                tracing::warn!(
-                    "Failed to fetch latest L1 block while waiting for transaction confirmation \
-                 for tx {tx_hash}: {err}",
-                );
-                anyhow::Error::from(err)
-            })?;
-                let receipt = match provider.get_transaction_receipt(tx_hash).await {
-                    Ok(receipt) => receipt,
-                    Err(err) => {
-                        tracing::warn!(
-                            "Failed to fetch transaction receipt while waiting for confirmation \
-                     for tx {tx_hash}: {err}",
-                        );
-                        return Err(err.into());
-                    }
-                };
-                if let Some(receipt) = receipt.as_ref() {
-                    let receipt_block_number = receipt
+                let mut has_unresolved_receipt = false;
+                for &tx_hash in &tx_hashes {
+                    let Some(receipt) = receipt_for_tx(&provider, tx_hash).await? else {
+                        continue;
+                    };
+                    let number = receipt
                         .block_number
                         .context("transaction receipt missing block number")?;
-                    let confirmed_at = receipt_block_number
-                        .saturating_add(required_confirmations.saturating_sub(1));
-                    if latest_block >= confirmed_at {
-                        return Ok(receipt.clone());
+                    let hash = receipt
+                        .block_hash
+                        .context("transaction receipt missing block hash")?;
+                    let confirmed_at = number
+                        .checked_add(required_confirmations.saturating_sub(1))
+                        .context("L1 confirmation height overflow")?;
+                    // SYSCOIN: Upstream fix. A stale receipt must not reset the absence timer.
+                    // Bracket a fresh depth check with canonical headers. Empty polls need no tip read.
+                    if let Some(first) = canonical_block_hash(&provider, number).await? {
+                        if first != hash {
+                            continue;
+                        }
+                        if provider.get_block_number().await? >= confirmed_at
+                            && let Some(second) = canonical_block_hash(&provider, number).await?
+                        {
+                            if second == hash {
+                                return Ok(receipt);
+                            }
+                            continue;
+                        }
+                    }
+                    // A missing header or insufficient depth cannot establish disappearance.
+                    has_unresolved_receipt = true;
+                }
+
+                if has_unresolved_receipt {
+                    empty_polls = 0;
+                    absent_since = None;
+                } else if watch_disappearance {
+                    empty_polls += 1;
+                    if empty_polls == pipelined::EVICTION_PROBE_EVERY {
+                        empty_polls = 0;
+                        if pipelined::all_candidates_absent(&provider, &tx_hashes, true).await? {
+                            // The submitter has advanced past this nonce. Only restart recovery
+                            // can rebuild the submission window against a fresh settlement snapshot.
+                            let now = Instant::now();
+                            let since = *absent_since.get_or_insert(now);
+                            anyhow::ensure!(
+                                now.duration_since(since) < timeout,
+                                "L1 transaction disappeared after inclusion. No canonical receipt or live candidate among {tx_hashes:?} for {timeout:?}, restart required for nonce recovery"
+                            );
+                        } else {
+                            absent_since = None;
+                        }
                     }
                 }
 
@@ -873,16 +953,11 @@ where
                 if let Some(warning_at) = next_warning_at
                     && elapsed >= warning_at
                 {
-                    let receipt_block_number =
-                        receipt.as_ref().and_then(|receipt| receipt.block_number);
-                    let confirmed_at = receipt_block_number
-                        .map(|block| block + required_confirmations.saturating_sub(1));
                     tracing::warn!(
-                        "Still waiting for L1 transaction confirmation for tx {tx_hash}. \
-                 required_confirmations={required_confirmations}, \
-                 waited_secs={}, latest_l1_block={latest_block}, \
-                 receipt_block_number={receipt_block_number:?}, confirmed_at={confirmed_at:?}",
-                        elapsed.as_secs_f64(),
+                        ?tx_hashes,
+                        required_confirmations,
+                        waited_secs = elapsed.as_secs_f64(),
+                        "Still waiting for L1 transaction confirmation",
                     );
                     next_warning_at = Some(warning_at + timeout);
                 }
@@ -908,6 +983,7 @@ where
     async fn recover_in_flight_txs(
         &self,
         inbound: &mut PeekableReceiver<L1SenderCommand<Input>>,
+        outbound: &mpsc::Sender<SignedBatchEnvelope<FriProof>>,
         state_reporter: &ComponentStateReporter,
         latest_nonce: u64,
     ) -> anyhow::Result<Vec<(alloy::primitives::B256, Input)>> {
@@ -934,23 +1010,6 @@ where
             "Detected in-flight L1 transactions on startup, attempting recovery",
         );
 
-        // Probe whether the provider supports `eth_getTransactionBySenderAndNonce` before
-        // iterating over all pending nonces.
-        if let Err(TransportError::ErrorResp(ref e)) = self
-            .provider
-            .get_transaction_by_sender_nonce(operator_address, latest_nonce)
-            .await
-        {
-            if e.code == METHOD_NOT_FOUND_CODE {
-                tracing::warn!(
-                    command_name,
-                    "eth_getTransactionBySenderAndNonce is not supported by current provider.",
-                );
-                return Ok(vec![]);
-            }
-            anyhow::bail!("Error while probing eth_getTransactionBySenderAndNonce support: {e}");
-        }
-
         // For each pending nonce, fetch the in-flight tx then peek at the next queued command.
         // If the command's calldata matches what is on-chain, consume and pair it. On the first
         // mismatch, stop — the unmatched command stays in `inbound` and will be re-sent by the
@@ -962,6 +1021,26 @@ where
                 .get_transaction_by_sender_nonce(operator_address, nonce)
                 .await
             {
+                // Only the first lookup can safely fall back without losing a paired command.
+                Err(TransportError::ErrorResp(e))
+                    if nonce == latest_nonce && e.code == METHOD_NOT_FOUND_CODE =>
+                {
+                    tracing::warn!(
+                        command_name,
+                        "eth_getTransactionBySenderAndNonce is not supported by current provider.",
+                    );
+                    if Input::COMPONENT_ID == zksync_os_pipeline::ComponentId::L1SenderProve {
+                        self.reconcile_without_nonce_lookup(
+                            operator_address,
+                            latest_nonce,
+                            inbound,
+                            outbound,
+                            state_reporter,
+                        )
+                        .await?;
+                    }
+                    return Ok(vec![]);
+                }
                 Err(err) => {
                     anyhow::bail!("Failed to fetch in-flight transaction at nonce {nonce}: {err}");
                 }
@@ -983,7 +1062,11 @@ where
                     let L1SenderCommand::SendToL1(cmd) = raw_cmd else {
                         return false;
                     };
-                    cmd.solidity_call(&operator_address) == *tx.input()
+                    crate::matches_l1_call(
+                        &tx,
+                        self.to_address,
+                        &cmd.solidity_call(&operator_address),
+                    )
                 })
                 .await;
 
@@ -993,7 +1076,7 @@ where
                     tracing::warn!(
                         command_name,
                         nonce,
-                        "In-flight transaction calldata does not match the next queued command. \
+                        "In-flight transaction does not match the next queued command. \
                      Stopping recovery at nonce {nonce}.",
                     );
                     break;
@@ -1533,18 +1616,39 @@ impl L1SenderFeeConfig {
 
 #[cfg(test)]
 mod tests {
+    mod proof_restart;
+
     use super::*;
     use crate::commands::commit::CommitCommand;
     use crate::config::L1SenderConfig;
+    use alloy::consensus::{Receipt, ReceiptEnvelope, ReceiptWithBloom};
     use alloy::network::EthereumWallet;
     use alloy::primitives::U64;
     use alloy::providers::ProviderBuilder;
     use alloy::rpc::json_rpc::ErrorPayload;
-    use alloy::rpc::types::{Block, Header};
+    use alloy::rpc::types::{Block, Header, Transaction};
     use alloy::transports::mock::Asserter;
     use zksync_os_operator_signer::HostSigningKey;
     use zksync_os_operator_signer::SignerConfig;
     use zksync_os_provider::NodeProvider;
+
+    #[test]
+    fn recovery_matches_the_call_even_when_fees_change() {
+        let to = Address::with_last_byte(1);
+        let data = Bytes::from_static(b"proof");
+        let mut tx = alloy::consensus::TxLegacy {
+            to: to.into(),
+            input: data.clone(),
+            ..Default::default()
+        };
+        assert!(matches_l1_call(&tx, to, &data));
+        tx.gas_price = 2;
+        assert!(matches_l1_call(&tx, to, &data));
+        assert!(!matches_l1_call(&tx, Address::with_last_byte(2), &data));
+        assert!(!matches_l1_call(&tx, to, &Bytes::new()));
+        tx.value = U256::from(1);
+        assert!(!matches_l1_call(&tx, to, &data));
+    }
 
     fn mocked_header() -> Header {
         let block: Block = Block::default();
@@ -1569,13 +1673,12 @@ mod tests {
             .expect("mocked provider construction should succeed")
     }
 
-    #[tokio::test]
-    async fn captures_confirmed_nonce_before_waiting_for_first_command() {
-        let asserter = Asserter::new();
-        let provider = mocked_node_provider(&asserter).await;
-        asserter.push_success(&U64::from(7));
+    fn mocked_sender(provider: NodeProvider) -> L1Sender<CommitCommand> {
+        mocked_sender_for(provider)
+    }
 
-        let sender = L1Sender::<CommitCommand> {
+    fn mocked_sender_for<C>(provider: NodeProvider) -> L1Sender<C> {
+        L1Sender {
             provider,
             config: L1SenderConfig {
                 operator_signer: SignerConfig::Local(
@@ -1602,7 +1705,435 @@ mod tests {
             to_address: Address::ZERO,
             commit_submitted_tx: None,
             l1_block_number: 42,
+        }
+    }
+
+    fn receipt(tx: B256, block: B256) -> TransactionReceipt {
+        TransactionReceipt {
+            inner: ReceiptEnvelope::Eip1559(ReceiptWithBloom {
+                receipt: Receipt {
+                    status: true.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            transaction_hash: tx,
+            transaction_index: Some(0),
+            block_hash: Some(block),
+            block_number: Some(10),
+            gas_used: 21_000,
+            effective_gas_price: 1,
+            blob_gas_used: None,
+            blob_gas_price: None,
+            from: Address::ZERO,
+            to: Some(Address::ZERO),
+            contract_address: None,
+        }
+    }
+
+    fn canonical_block(hash: B256) -> Header {
+        let mut header = mocked_header();
+        header.hash = hash;
+        header.inner.number = 10;
+        header
+    }
+
+    fn push_confirmed(asserter: &Asserter, tx: B256, hash: B256) {
+        asserter.push_success(&receipt(tx, hash));
+        asserter.push_success(&canonical_block(hash));
+        asserter.push_success(&U64::from(11));
+        asserter.push_success(&canonical_block(hash));
+    }
+
+    fn push_empty_receipt_polls(a: &Asserter, candidates: usize) {
+        for _ in 0..pipelined::EVICTION_PROBE_EVERY {
+            for _ in 0..candidates {
+                a.push_success(&None::<TransactionReceipt>);
+            }
+        }
+    }
+
+    fn push_absent_probe(a: &Asserter, candidates: usize) {
+        push_empty_receipt_polls(a, candidates);
+        for _ in 0..candidates {
+            a.push_success(&None::<Transaction>);
+        }
+    }
+
+    #[tokio::test]
+    async fn pipelined_confirmation_requires_restart_after_sustained_absence() {
+        let a = Asserter::new();
+        let mut sender = mocked_sender(mocked_node_provider(&a).await);
+        sender.config.transaction_timeout = Duration::from_millis(1);
+        push_absent_probe(&a, 2);
+        push_absent_probe(&a, 2);
+        let error = sender
+            .wait_for_confirmed_receipt(vec![B256::with_last_byte(1), B256::with_last_byte(2)])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("restart required for nonce recovery")
+        );
+        assert!(a.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pipelined_confirmation_tolerates_brief_absence() {
+        let a = Asserter::new();
+        let mut sender = mocked_sender(mocked_node_provider(&a).await);
+        sender.config.transaction_timeout = Duration::from_secs(600);
+        let tx = B256::with_last_byte(1);
+        push_absent_probe(&a, 1);
+        push_absent_probe(&a, 1);
+        push_confirmed(&a, tx, B256::with_last_byte(2));
+        let confirmed = sender.wait_for_confirmed_receipt(vec![tx]).await.unwrap();
+        assert_eq!(confirmed.transaction_hash, tx);
+        assert!(a.read_q().is_empty());
+    }
+
+    fn pending_transaction() -> Transaction {
+        pending_eip1559(Default::default(), Address::ZERO)
+    }
+
+    fn pending_eip1559(tx: alloy::consensus::TxEip1559, from: Address) -> Transaction {
+        use alloy::consensus::{SignableTransaction, TxEnvelope, transaction::Recovered};
+        use alloy::primitives::Signature;
+
+        Transaction::from_transaction(
+            Recovered::new_unchecked(
+                TxEnvelope::Eip1559(tx.into_signed(Signature::test_signature())),
+                from,
+            ),
+            Default::default(),
+        )
+    }
+
+    fn commit_command(number: u64) -> CommitCommand {
+        use zksync_os_batch_types::PendingBatchInfo;
+        use zksync_os_batch_types::batcher_model::{BatchEnvelope, BatchMetadata};
+        use zksync_os_contract_interface::l1_discovery::BatchVerificationSL;
+        use zksync_os_contract_interface::models::{CommitBatchInfo, DACommitmentScheme};
+        use zksync_os_types::{ProtocolSemanticVersion, PubdataMode};
+
+        let info = |batch_number| PendingBatchInfo {
+            commit_info: CommitBatchInfo {
+                batch_number,
+                new_state_commitment: B256::ZERO,
+                number_of_layer1_txs: 0,
+                number_of_layer2_txs: 0,
+                priority_operations_hash: B256::ZERO,
+                dependency_roots_rolling_hash: B256::ZERO,
+                l2_to_l1_logs_root_hash: B256::ZERO,
+                l2_da_commitment_scheme: DACommitmentScheme::SyscoinPoDA,
+                da_commitment: B256::ZERO,
+                first_block_timestamp: 0,
+                first_block_number: Some(batch_number),
+                last_block_timestamp: 0,
+                last_block_number: Some(batch_number),
+                chain_id: 5757,
+                operator_da_input: Vec::new(),
+                sl_chain_id: 57,
+            },
+            protocol_version: ProtocolSemanticVersion::new(0, 33, 2),
+            upgrade_tx_hash: None,
         };
+        let batch = BatchMetadata {
+            previous_stored_batch_info: info(number - 1).into_stored(),
+            batch_info: info(number),
+            chain_address: Address::ZERO,
+            blob_sidecar: None,
+            first_block_number: number,
+            last_block_number: number,
+            last_block_hash: None,
+            pubdata_mode: PubdataMode::Calldata,
+            tx_count: 0,
+            computational_native_used: None,
+            logs: vec![],
+            messages: vec![],
+            multichain_root: B256::ZERO,
+            set_sl_chain_id_migration_number: None,
+        };
+        let input = BatchEnvelope::new(batch, FriProof::Fake).with_signatures(Default::default());
+        CommitCommand::try_new(&BatchVerificationSL::Disabled, input).unwrap()
+    }
+
+    #[tokio::test]
+    async fn serial_recovery_falls_back_if_the_first_lookup_is_unsupported() {
+        let a = Asserter::new();
+        let sender = mocked_sender(mocked_node_provider(&a).await);
+        a.push_success(&U64::from(1));
+        a.push_failure(ErrorPayload {
+            code: METHOD_NOT_FOUND_CODE,
+            message: "unsupported".into(),
+            data: None,
+        });
+        let (input, rx) = mpsc::channel(1);
+        input
+            .try_send(L1SenderCommand::SendToL1(commit_command(1)))
+            .unwrap();
+        drop(input);
+        let mut inbound = PeekableReceiver::new(rx);
+        let (reporter, _) = ComponentStateReporter::new("serial_fallback_test");
+        let paired = sender
+            .recover_in_flight_txs(&mut inbound, &mpsc::channel(1).0, &reporter, 0)
+            .await
+            .unwrap();
+        assert!(paired.is_empty());
+        assert!(inbound.recv().await.is_some());
+        assert!(a.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn serial_recovery_stops_after_a_matched_command_and_failed_lookup() {
+        let a = Asserter::new();
+        let mut sender = mocked_sender(mocked_node_provider(&a).await);
+        sender.config.pipelining_enabled = false;
+        let operator = sender.operator_address().await.unwrap();
+        let first = commit_command(1);
+        let tx = pending_eip1559(
+            alloy::consensus::TxEip1559 {
+                to: sender.to_address.into(),
+                input: first.solidity_call(&operator),
+                ..Default::default()
+            },
+            operator,
+        );
+        a.push_success(&U64::ZERO);
+        a.push_success(&U64::from(2));
+        a.push_success(&tx);
+        a.push_failure(ErrorPayload {
+            code: -32000,
+            message: "second lookup failed".into(),
+            data: None,
+        });
+
+        let (input, rx) = mpsc::channel(2);
+        for cmd in [first, commit_command(2)] {
+            input.try_send(L1SenderCommand::SendToL1(cmd)).unwrap();
+        }
+        drop(input);
+        let (output, mut forwarded) = mpsc::channel(2);
+        let (reporter, state) = ComponentStateReporter::new("serial_recovery_test");
+        let error = sender
+            .run_l1_sender(PeekableReceiver::new(rx), output, reporter)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("in-flight transaction at nonce 1")
+        );
+        assert_eq!(
+            state.borrow().picked.as_ref().unwrap().batch_number,
+            Some(1)
+        );
+        assert!(forwarded.recv().await.is_none());
+        assert!(a.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn orphan_receipt_cannot_keep_a_disappeared_candidate_alive() {
+        for stale_tx_index in [false, true] {
+            let a = Asserter::new();
+            let mut sender = mocked_sender(mocked_node_provider(&a).await);
+            sender.config.transaction_timeout = Duration::from_millis(1);
+            let orphan = B256::with_last_byte(2);
+            let canonical = B256::with_last_byte(3);
+            let mut indexed = pending_transaction();
+            let tx = indexed.tx_hash();
+            indexed.block_number = Some(10);
+            indexed.block_hash = Some(orphan);
+            for _ in 0..2 {
+                for _ in 0..pipelined::EVICTION_PROBE_EVERY {
+                    a.push_success(&receipt(tx, orphan));
+                    a.push_success(&canonical_block(canonical));
+                }
+                if stale_tx_index {
+                    a.push_success(&indexed);
+                    a.push_success(&canonical_block(canonical));
+                } else {
+                    a.push_success(&None::<Transaction>);
+                }
+            }
+            let error = sender
+                .wait_for_confirmed_receipt(vec![tx])
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("restart required for nonce recovery")
+            );
+            assert!(a.read_q().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn canonical_or_unavailable_mined_transaction_is_not_absent() {
+        let a = Asserter::new();
+        let provider = mocked_node_provider(&a).await;
+        let mut tx = pending_transaction();
+        let hash = B256::with_last_byte(2);
+        tx.block_number = Some(10);
+        tx.block_hash = Some(hash);
+        for header in [Some(canonical_block(hash)), None] {
+            a.push_success(&tx);
+            a.push_success(&header);
+            assert!(
+                !pipelined::all_candidates_absent(&provider, &[tx.tx_hash()], true)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(a.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_header_cannot_prove_an_orphan_after_an_absent_probe() {
+        let a = Asserter::new();
+        let mut sender = mocked_sender(mocked_node_provider(&a).await);
+        sender.config.transaction_timeout = Duration::from_millis(1);
+        let tx = B256::with_last_byte(1);
+        let hash = B256::with_last_byte(2);
+        push_absent_probe(&a, 1);
+        a.push_success(&receipt(tx, hash));
+        a.push_success(&None::<Header>);
+        push_absent_probe(&a, 1);
+        push_confirmed(&a, tx, hash);
+        let confirmed = sender.wait_for_confirmed_receipt(vec![tx]).await.unwrap();
+        assert_eq!(confirmed.block_hash, Some(hash));
+        assert!(a.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pipelined_confirmation_resets_absence_on_receipt_or_pooled_alternate() {
+        let a = Asserter::new();
+        let mut sender = mocked_sender(mocked_node_provider(&a).await);
+        sender.config.transaction_timeout = Duration::from_millis(1);
+        let original = B256::with_last_byte(1);
+        let alternate = pending_transaction();
+        let replacement = alternate.tx_hash();
+        push_absent_probe(&a, 2);
+        // A receipt that has lost confirmation depth is still evidence of presence.
+        a.push_success(&receipt(original, B256::with_last_byte(2)));
+        a.push_success(&canonical_block(B256::with_last_byte(2)));
+        a.push_success(&U64::from(9));
+        a.push_success(&None::<TransactionReceipt>);
+        push_absent_probe(&a, 2);
+        push_empty_receipt_polls(&a, 2);
+        a.push_success(&None::<Transaction>);
+        a.push_success(&alternate);
+        push_absent_probe(&a, 2);
+        a.push_success(&None::<TransactionReceipt>);
+        push_confirmed(&a, replacement, B256::with_last_byte(3));
+        let confirmed = sender
+            .wait_for_confirmed_receipt(vec![original, replacement])
+            .await
+            .unwrap();
+        assert_eq!(confirmed.transaction_hash, replacement);
+        assert!(a.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_and_non_pipelined_confirmation_skip_disappearance_probes() {
+        for (pipelined, timeout) in [(true, Duration::ZERO), (false, Duration::from_millis(1))] {
+            let a = Asserter::new();
+            let mut sender = mocked_sender(mocked_node_provider(&a).await);
+            sender.config.pipelining_enabled = pipelined;
+            sender.config.transaction_timeout = timeout;
+            let tx = B256::with_last_byte(1);
+            push_empty_receipt_polls(&a, 1);
+            push_empty_receipt_polls(&a, 1);
+            push_confirmed(&a, tx, B256::with_last_byte(2));
+            let confirmed = sender.wait_for_confirmed_receipt(vec![tx]).await.unwrap();
+            assert_eq!(confirmed.transaction_hash, tx);
+            assert!(a.read_q().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmation_accepts_canonical_replacement_instead_of_orphan() {
+        let a = Asserter::new();
+        let sender = mocked_sender(mocked_node_provider(&a).await);
+        let original = B256::with_last_byte(1);
+        let replacement = B256::with_last_byte(2);
+        let canonical = B256::with_last_byte(3);
+        a.push_success(&receipt(original, B256::with_last_byte(4)));
+        a.push_success(&canonical_block(canonical));
+        push_confirmed(&a, replacement, canonical);
+        let confirmed = sender
+            .wait_for_confirmed_receipt(vec![original, replacement])
+            .await
+            .unwrap();
+        assert_eq!(confirmed.transaction_hash, replacement);
+        assert!(a.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmation_retries_missing_header_and_fork_switch_during_depth_check() {
+        let a = Asserter::new();
+        let sender = mocked_sender(mocked_node_provider(&a).await);
+        let tx = B256::with_last_byte(1);
+        let old = B256::with_last_byte(2);
+        let new = B256::with_last_byte(3);
+        a.push_success(&receipt(tx, old));
+        a.push_success(&None::<Header>);
+        a.push_success(&receipt(tx, old));
+        a.push_success(&canonical_block(old));
+        a.push_success(&U64::from(11));
+        a.push_success(&canonical_block(new));
+        push_confirmed(&a, tx, new);
+        let confirmed = sender.wait_for_confirmed_receipt(vec![tx]).await.unwrap();
+        assert_eq!(confirmed.block_hash, Some(new));
+        assert!(a.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmation_waits_for_depth_when_inclusion_block_survives() {
+        let a = Asserter::new();
+        let mut sender = mocked_sender(mocked_node_provider(&a).await);
+        sender.config.required_confirmations = 2;
+        let tx = B256::with_last_byte(1);
+        let hash = B256::with_last_byte(2);
+        a.push_success(&receipt(tx, hash));
+        a.push_success(&canonical_block(hash));
+        a.push_success(&U64::from(10));
+        push_confirmed(&a, tx, hash);
+        let confirmed = sender.wait_for_confirmed_receipt(vec![tx]).await.unwrap();
+        assert_eq!(confirmed.transaction_hash, tx);
+        assert!(a.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmation_rejects_unrelated_receipt_or_missing_block_hash() {
+        let a = Asserter::new();
+        let sender = mocked_sender(mocked_node_provider(&a).await);
+        let tx = B256::with_last_byte(1);
+        let other = B256::with_last_byte(2);
+        a.push_success(&receipt(other, B256::with_last_byte(3)));
+        let error = sender
+            .wait_for_confirmed_receipt(vec![tx])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("transaction hash mismatch"));
+        let mut incomplete = receipt(tx, B256::with_last_byte(3));
+        incomplete.block_hash = None;
+        a.push_success(&incomplete);
+        let error = sender
+            .wait_for_confirmed_receipt(vec![tx])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("missing block hash"));
+    }
+
+    #[tokio::test]
+    async fn captures_confirmed_nonce_before_waiting_for_first_command() {
+        let asserter = Asserter::new();
+        let provider = mocked_node_provider(&asserter).await;
+        asserter.push_success(&U64::from(7));
+        let sender = mocked_sender(provider);
         let (_input_tx, input_rx) = mpsc::channel(1);
         let (output_tx, _output_rx) = mpsc::channel(1);
         let (state_reporter, _state_rx) = ComponentStateReporter::new("nonce_baseline_test");

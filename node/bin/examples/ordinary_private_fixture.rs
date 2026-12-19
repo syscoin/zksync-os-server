@@ -233,11 +233,11 @@ fn canonical_genesis(
     let bytes = std::fs::read(path)?;
     let digest = B256::from_slice(&Sha256::digest(&bytes));
     let reference = matches!(digest,
-        value if value == b256!("98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef")
-              || value == b256!("b2cc63b0b21cf636bdc6aa4b42684a31372caa57f1385316d5f17d4ab5ec4fe8"));
+        value if value == b256!("5a0a1658a81bf64d09e2ef1f72d69e8457b31252ae16261400e2d2a87ef14ad4")
+              || value == b256!("1cc6f657110100d2073e02d24d8bc978a2c5f3936f0e725643c6aa7c56191b80"));
     let priced = matches!(digest,
-        value if value == b256!("087d97da2daa6ae6d94373ca1d2c2b56cf41acbc4c16ceccb86e6f0f53e5d903")
-              || value == b256!("e548260418c564f6756b88465d1dd4f8b25501ba40caf78332506c1b791477f7"));
+        value if value == b256!("caa4143d8665196be94803b7d7a09153639e3df37fd8a17793bb941e7e8aedeb")
+              || value == b256!("e9f38c9c5d2f8a92efd111c604f9b57c82c9726a7dfc6f2899055d74fd6098ad"));
     ensure!(
         (reference && !direct) || (priced && !reference_fees),
         "unrecognized frame fixture for the fee profile"
@@ -625,7 +625,6 @@ async fn main() -> Result<()> {
             "expected the complete sealed priced history"
         );
     }
-    let mut state = state;
     for height in 1..=replay.latest_record() {
         let r = replay
             .get_replay_record_by_key(height, None)

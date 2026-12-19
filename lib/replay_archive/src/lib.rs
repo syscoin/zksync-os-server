@@ -2,7 +2,7 @@ use alloy::primitives::{BlockHash, BlockNumber};
 use async_trait::async_trait;
 use std::fmt;
 use std::sync::Arc;
-use zksync_os_storage_api::ReplayRecord;
+use zksync_os_storage_api::{BlockContext, ReadReplay, ReplayRecord};
 
 mod age_encrypted;
 mod component;
@@ -174,6 +174,34 @@ where
     storage
         .put_object_if_absent(block_number, block_hash, object)
         .await
+}
+
+/// SYSCOIN: Recovery follows parents to block zero, which is outside the batch gate.
+/// A restart can find a durable genesis in the WAL even if the archive never received it.
+pub async fn ensure_archived_genesis(
+    archive: &dyn ReplayArchiver,
+    replay: &impl ReadReplay,
+    genesis_hash: BlockHash,
+    genesis_context: &BlockContext,
+) -> anyhow::Result<()> {
+    // WALs predating the canonical hash column carry the parent hash in block one.
+    let stored = replay.canonical_hash(0).or_else(|| {
+        replay
+            .get_context(1)
+            .map(|next| BlockHash::from(next.block_hashes.0[255]))
+    });
+    anyhow::ensure!(
+        stored == Some(genesis_hash),
+        "missing or mismatched WAL genesis hash"
+    );
+    let genesis = replay
+        .get_replay_record(0)
+        .ok_or_else(|| anyhow::anyhow!("missing WAL genesis record"))?;
+    anyhow::ensure!(
+        genesis.block_context == *genesis_context && genesis_context.block_number == 0,
+        "mismatched WAL genesis context"
+    );
+    archive.ensure_replay_record(genesis_hash, genesis).await
 }
 
 /// Archive for replay records over the shared flat layout.

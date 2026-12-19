@@ -9,7 +9,7 @@ import tempfile
 import tomllib
 
 OS_URL = "https://github.com/syscoin/zksync-os"
-CANDIDATE_REV = "b5878cf67e4cf614ab96c7f3419f379cb8142cd6"
+CANDIDATE_REV = "062f5ae9e9629b8177c3b6e0d07fef5336d92215"
 CANDIDATE_SOURCE = f"git+{OS_URL}?rev={CANDIDATE_REV}#{CANDIDATE_REV}"
 ALIASES = {
     "zk_os_api_0_5_6": "zksync_os_api",
@@ -79,12 +79,16 @@ def main() -> None:
         def run(*args):
             subprocess.run(cargo + ["test", "--locked", *args], cwd=root, env=env, check=True)
 
+        env.update(RUST_MIN_STACK=str(64 << 20),
+                   PALI_FRAME_FIXTURE=str(root / "lib/multivm/tests/fixtures/pali-5757-prepaid.bin"))
         run("-p", "zksync_os_multivm", "-p", "zksync_os_server", "-p", "zksync_os_mempool",
-            "-p", "zksync_os_network", "--features", MULTIVM_FEATURE, "--lib", "--",
+            "-p", "zksync_os_network", "--features", MULTIVM_FEATURE, "--lib", "--", "--include-ignored",
             "frame_fee_admission", "replay_profile_tests", "frame_holds",
-            "canonical_replays_only_advance_the_registered_chain")
+            "canonical_replays_only_advance_the_registered_chain",
+            "batcher::direct_poda::tests", "batcher::direct_range::tests",
+            "prover_api::direct_receipts::tests", "direct_finality_tests")
         run("-p", "zksync_os_rpc", "--features", MULTIVM_FEATURE,
-            "--lib", "estimate_tank", "--", "--ignored", "--test-threads=1")
+            "--lib", "--", "--include-ignored", "--test-threads=1", "estimate_tank", "sandbox::")
         run("-p", "zksync_os_network", "--test", "e2e",
             "canonical_record_rejects_unselected_context_and_local_archive_tags")
 

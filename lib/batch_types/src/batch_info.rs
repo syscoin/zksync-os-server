@@ -586,6 +586,62 @@ mod tests {
         assert!(blob_sidecar.is_none());
     }
 
+    // SYSCOIN: exercise the outer call observed by the watcher, independently of its ABI.
+    #[test]
+    fn v33_priority_settlement_preserves_the_single_commit() {
+        use alloy::primitives::{Address, Bytes, U256, hex};
+        use alloy::sol_types::SolValue;
+        use zksync_os_contract_interface::calldata::{CommitCalldata, encode_commit_batch_data};
+
+        let v33 = ProtocolSemanticVersion::new(0, 33, 2);
+        let previous = PendingBatchInfo::build_from_canonical_output(
+            41,
+            PubdataMode::Calldata,
+            &ProtocolSemanticVersion::new(0, 32, 0),
+            canonical_batch_data(PubdataMode::Calldata),
+        )
+        .unwrap()
+        .0
+        .into_stored();
+        let mut data = canonical_batch_data(PubdataMode::Calldata);
+        data.pubdata = hex!("0300deadbeef").to_vec();
+        data.da_commitment = alloy::primitives::b256!(
+            "3097774689eb3efba66805c9d9e5ae1b21b98d662434c126da0bd2d5d5bf2d4b"
+        );
+        let (pending, _) =
+            PendingBatchInfo::build_from_syscoin_poda_output(42, &v33, data).unwrap();
+        let commit = encode_commit_batch_data(&previous, pending.commit_info.clone(), v33.minor);
+        let diamond = Address::repeat_byte(0x44);
+        let settlement = |from: U256, to: U256, body: &[u8]| {
+            // Era PermissionlessValidator.settleBatchesSharedBridge(address,uint256,uint256,bytes,bytes,bytes).
+            let args = (
+                diamond,
+                from,
+                to,
+                Bytes::copy_from_slice(body),
+                Bytes::from(vec![0x51; 33]),
+                Bytes::from(vec![0x61; 9]),
+            )
+                .abi_encode_params();
+            [&hex!("08e4d8d3")[..], &args].concat()
+        };
+        let n = U256::from(42);
+        let call = settlement(n, n, &commit);
+        let decoded = CommitCalldata::decode(&call).unwrap();
+        assert_eq!(decoded.chain_address, diamond);
+        assert_eq!((decoded.process_from, decoded.process_to), (42, 42));
+        assert_eq!(decoded.stored_batch_info.batch_number, 41);
+        assert_eq!(decoded.commit_batch_info, pending.commit_info);
+        assert!(CommitCalldata::decode(&settlement(n, n, &[])).is_err());
+        assert!(CommitCalldata::decode(&settlement(n, n, &[0xff])).is_err());
+        assert!(CommitCalldata::decode(&settlement(n, U256::MAX, &commit)).is_err());
+        assert!(CommitCalldata::decode(&settlement(n, n + U256::ONE, &commit)).is_err());
+        assert!(
+            CommitCalldata::decode(&settlement(n + U256::ONE, n + U256::ONE, &commit)).is_err()
+        );
+        assert!(CommitCalldata::decode(&call[..64]).is_err());
+    }
+
     #[test]
     fn v33_poda_vector_round_trips_through_nevm_commit_calldata() {
         use alloy::primitives::{Address, U256, b256, hex};

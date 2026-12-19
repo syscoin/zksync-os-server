@@ -301,11 +301,13 @@ pub async fn find_l1_execute_block_by_batch_number(
     .await
 }
 
-/// Finds the first L1 block where MessageRoot's counter reached `next_interop_root_id`.
-///
-/// The input is the next root the chain has not imported. For example, cursor 42 resolves to the
-/// block that advanced the counter to 42. A zero cursor has no on-chain anchor yet and resolves to
-/// block 0.
+// MessageRoot increments before emitting. The persisted cursor names the next
+// root, which can still be in the future when we restart at the tip.
+fn interop_cursor_reached(last_emitted: u64, next_to_import: u64) -> bool {
+    last_emitted >= next_to_import.saturating_sub(1)
+}
+
+/// Resume at the last imported root's block. A fresh chain starts at block zero.
 pub async fn find_l1_block_by_interop_root_id(
     bridgehub: Bridgehub<NodeProvider>,
     next_interop_root_id: u64,
@@ -323,7 +325,7 @@ pub async fn find_l1_block_by_interop_root_id(
         let message_root = message_root.clone();
         async move {
             let res = message_root.interop_root_log_id(block.into()).await?;
-            Ok(res >= next_interop_root_id)
+            Ok(interop_cursor_reached(res, next_interop_root_id))
         }
     })
     .await
@@ -352,8 +354,14 @@ pub async fn fetch_stored_batch_data(
     else {
         return Ok(None);
     };
-    let committed =
-        fetch_committed_batch_data(zk_chain, tx_hash, l1_block_number, batch_number).await?;
+    let committed = fetch_committed_batch_data(
+        zk_chain,
+        tx_hash,
+        l1_block_number,
+        commit_block.hash,
+        batch_number,
+    )
+    .await?;
     if committed.commit_info.first_block_number.is_some()
         || committed.commit_info.last_block_number.is_some()
     {
@@ -435,7 +443,7 @@ pub async fn reported_executed_batch(
     let (report, tx) = find_commit_log(&chain, commit_read_block(&chain, &header), batch)
         .await?
         .context("no surviving commit for executed batch")?;
-    let committed = fetch_committed_batch_data(&chain, tx, height, batch).await?;
+    let committed = fetch_committed_batch_data(&chain, tx, height, header.hash, batch).await?;
     require_poda_finality(strict, committed.commit_info.l2_da_commitment_scheme)?;
     if !strict {
         // The batch used the network's previous DA scheme. Its existing finality policy applies.
@@ -707,13 +715,20 @@ pub async fn fetch_committed_batch_data(
     zk_chain: &ZkChain<NodeProvider>,
     tx_hash: TxHash,
     l1_block_number: BlockNumber,
+    l1_block_hash: B256,
     batch_number: u64,
 ) -> Result<CommittedBatchInfo, L1WatcherError> {
     // The commit transaction (which carries the `CommitBatchInfo` calldata) and the `BlockCommit`
     // event (which carries the commitment) are independent given the batch number, so we fetch
     // them concurrently. Both can transiently lag right after the commit is observed when hitting
     // a load-balanced RPC, so each is retried.
-    let tx_fut = fetch_commit_batch_info(zk_chain, tx_hash, l1_block_number, batch_number);
+    let tx_fut = fetch_commit_batch_info(
+        zk_chain,
+        tx_hash,
+        l1_block_number,
+        l1_block_hash,
+        batch_number,
+    );
 
     // The batch commitment is emitted in the `BlockCommit` event (indexed by batch number) of the
     // commit transaction. Reading it from L1 directly is safe and accurate, unlike deriving it from
@@ -721,33 +736,13 @@ pub async fn fetch_committed_batch_data(
     // rather than the state at the moment this batch was committed. Filtering on the indexed
     // `batchNumber` topic isolates this batch's event directly (a single commit tx covers a range
     // of L2 blocks, and an L1 block may contain commits for several batches).
-    let log_fut = async {
-        (|| async {
-            zk_chain
-                .provider()
-                .get_logs(
-                    &Filter::new()
-                        .address(*zk_chain.address())
-                        .event_signature(IExecutor::BlockCommit::SIGNATURE_HASH)
-                        .topic1(U256::from(batch_number))
-                        .from_block(l1_block_number)
-                        .to_block(l1_block_number),
-                )
-                .await
-                .map_err(|e| L1WatcherError::Other(e.into()))?
-                .into_iter()
-                // Each same-block re-commit can have its own BlockCommit event.
-                .filter(|log| !log.removed && log.transaction_hash == Some(tx_hash) && log.block_number == Some(l1_block_number) && log.log_index.is_some() && log.address() == *zk_chain.address())
-                .max_by_key(|log| log.log_index)
-                .ok_or_else(|| {
-                    L1WatcherError::Other(anyhow::anyhow!(
-                        "`BlockCommit` event for batch {batch_number} not found in L1 block {l1_block_number}"
-                    ))
-                })
-        })
-        .retry(COMMIT_DATA_RETRY_POLICY)
-        .await
-    };
+    let log_fut = fetch_block_commit_log(
+        zk_chain,
+        tx_hash,
+        l1_block_number,
+        l1_block_hash,
+        batch_number,
+    );
 
     let (commit_batch_info, log) = tokio::try_join!(tx_fut, log_fut)?;
 
@@ -765,6 +760,45 @@ pub async fn fetch_committed_batch_data(
     })
 }
 
+async fn fetch_block_commit_log(
+    zk_chain: &ZkChain<NodeProvider>,
+    tx_hash: TxHash,
+    l1_block_number: BlockNumber,
+    l1_block_hash: B256,
+    batch_number: u64,
+) -> Result<RpcLog, L1WatcherError> {
+    // SYSCOIN: A cached numeric range can still describe the old branch after the report is
+    // read from the new branch. Fetch the nested event from that report's exact block instead.
+    let filter = Filter::new()
+        .address(*zk_chain.address())
+        .event_signature(IExecutor::BlockCommit::SIGNATURE_HASH)
+        .topic1(U256::from(batch_number))
+        .at_block_hash(l1_block_hash);
+    (|| async {
+        zk_chain
+            .provider()
+            .uncached_mined_logs(&filter)
+            .await
+            .map_err(|e| L1WatcherError::Other(e.into()))?
+            .into_iter()
+            // Each same-block re-commit can have its own BlockCommit event.
+            .filter(|log| {
+                log.transaction_hash == Some(tx_hash)
+                    && log.block_number == Some(l1_block_number)
+                    && log.block_hash == Some(l1_block_hash)
+                    && log.log_index.is_some()
+            })
+            .max_by_key(|log| log.log_index)
+            .ok_or_else(|| {
+                L1WatcherError::Other(anyhow::anyhow!(
+                    "`BlockCommit` event for batch {batch_number} from commit tx {tx_hash} not found in L1 block {l1_block_number} ({l1_block_hash})"
+                ))
+            })
+    })
+    .retry(COMMIT_DATA_RETRY_POLICY)
+    .await
+}
+
 /// Fetches the commit transaction of batch `batch_number` and decodes the `CommitBatchInfo` its
 /// calldata carries. Retries if the transaction is pending (exists but has no block number yet)
 /// or not yet visible.
@@ -772,6 +806,7 @@ pub(crate) async fn fetch_commit_batch_info(
     zk_chain: &ZkChain<NodeProvider>,
     tx_hash: TxHash,
     l1_block_number: BlockNumber,
+    l1_block_hash: B256,
     batch_number: u64,
 ) -> Result<CommitBatchInfo, L1WatcherError> {
     let tx = (|| async {
@@ -783,9 +818,12 @@ pub(crate) async fn fetch_commit_batch_info(
             .ok_or_else(|| {
                 L1WatcherError::Other(anyhow::anyhow!("commit tx {tx_hash} not found"))
             })?;
-        if tx.tx_hash() != tx_hash || tx.block_number != Some(l1_block_number) {
+        if tx.tx_hash() != tx_hash
+            || tx.block_number != Some(l1_block_number)
+            || tx.block_hash != Some(l1_block_hash)
+        {
             return Err(L1WatcherError::Other(anyhow::anyhow!(
-                "commit tx {tx_hash} is not mined in the reported block {l1_block_number}"
+                "commit tx {tx_hash} is not mined in the reported block {l1_block_number} ({l1_block_hash})"
             )));
         }
         Ok::<_, L1WatcherError>(tx)
@@ -794,8 +832,17 @@ pub(crate) async fn fetch_commit_batch_info(
     .await?;
 
     let CommitCalldata {
-        commit_batch_info, ..
+        chain_address,
+        commit_batch_info,
+        ..
     } = CommitCalldata::decode(tx.input()).map_err(L1WatcherError::Other)?;
+    // SYSCOIN: the outer transaction can target a validator that serves many chains.
+    if chain_address != *zk_chain.address() {
+        return Err(L1WatcherError::Other(anyhow::anyhow!(
+            "commit tx {tx_hash} encodes chain {chain_address} but {} was expected",
+            zk_chain.address()
+        )));
+    }
     if commit_batch_info.batch_number != batch_number {
         return Err(L1WatcherError::Other(anyhow::anyhow!(
             "commit tx {tx_hash} encodes batch {} but batch {batch_number} was expected",
@@ -811,6 +858,68 @@ mod tests {
         Address, B256, BlockId, IExecutor, ReportCommittedBatchRangeZKsyncOS, RpcLog, SolEvent,
         U256, find_first_true_block, live_commit_height, surviving_commit_log,
     };
+
+    #[tokio::test]
+    async fn nested_commit_ignores_old_branch_at_the_same_height_and_tx() {
+        use super::fetch_block_commit_log;
+        use alloy::network::EthereumWallet;
+        use alloy::providers::ProviderBuilder;
+        use alloy::transports::mock::Asserter;
+        use zksync_os_contract_interface::ZkChain;
+        use zksync_os_provider::NodeProvider;
+
+        let calls = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(calls.clone()),
+        )
+        .await
+        .unwrap();
+        let emitter = Address::repeat_byte(7);
+        let chain = ZkChain::new(emitter, provider);
+        let tx = B256::repeat_byte(8);
+        let old_hash = B256::repeat_byte(9);
+        let new_hash = B256::repeat_byte(10);
+        let event = |hash, commitment| RpcLog {
+            inner: alloy::primitives::Log {
+                address: emitter,
+                data: IExecutor::BlockCommit {
+                    batchNumber: U256::from(3),
+                    batchHash: B256::ZERO,
+                    commitment,
+                }
+                .encode_log_data(),
+            },
+            block_number: Some(42),
+            block_hash: Some(hash),
+            transaction_hash: Some(tx),
+            log_index: Some(1),
+            ..RpcLog::default()
+        };
+        let old = event(old_hash, B256::repeat_byte(11));
+        let current = event(new_hash, B256::repeat_byte(12));
+        calls.push_success(&vec![old]);
+        calls.push_success(&vec![current.clone()]);
+
+        let matched = fetch_block_commit_log(&chain, tx, 42, new_hash, 3)
+            .await
+            .unwrap();
+        assert_eq!(matched, current);
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[test]
+    fn interop_restart_does_not_require_a_future_root() {
+        use super::interop_cursor_reached;
+        assert!(interop_cursor_reached(0, 0));
+        assert!(interop_cursor_reached(0, 1));
+        assert!(!interop_cursor_reached(1, 3));
+        assert!(interop_cursor_reached(2, 3));
+        assert!(interop_cursor_reached(3, 3));
+    }
+
     #[test]
     fn same_block_commit_revert_and_recommit_selects_only_the_surviving_range() {
         let block_hash = B256::repeat_byte(1);

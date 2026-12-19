@@ -158,9 +158,7 @@ async fn gas_rate_limiter_closes_gate_and_recovers() -> Result<()> {
         .await?;
 
     // Send transfers until the gate closes. Admission alone never drains the bank — only a
-    // sealed block's executed gas does — so how many sends land before the first rejection
-    // depends on block-sealing timing, not a fixed count: keep sending until one is rejected,
-    // bounded by a deadline as the only safety net.
+    // sealed block's executed gas does. The first rejection depends on sealing time.
     let first_nonce = provider.get_transaction_count(limited).pending().await?;
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut sent = 0u64;
@@ -179,7 +177,17 @@ async fn gas_rate_limiter_closes_gate_and_recovers() -> Result<()> {
         )
         .await
         {
-            Ok(_) => sent += 1,
+            Ok(pending) => {
+                sent += 1;
+                // SYSCOIN: ten transfers cost 210k gas, enough to drain the 100k bank
+                // while staying below the pool's 16 slots per sender. Mining the last
+                // nonce also confirms the earlier transactions in this group.
+                if sent.is_multiple_of(10) {
+                    tokio::time::timeout_at(deadline, pending.expect_successful_receipt())
+                        .await
+                        .expect("transfer burst was not mined before the gate deadline")?;
+                }
+            }
             Err(err) => {
                 expect_gas_rate_limit_error(&err, "while closing the gate");
                 break;

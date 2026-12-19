@@ -4,16 +4,22 @@
 //! `eth_getTransactionBySenderAndNonce`.
 
 use alloy::consensus::Transaction as ConsensusTransaction;
+use alloy::eips::BlockId;
 use alloy::network::TransactionBuilder;
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use alloy::providers::ext::AnvilApi;
-use alloy::rpc::types::TransactionRequest;
+use alloy::rpc::types::{Filter, TransactionRequest};
+use alloy::sol_types::SolEvent;
+use anyhow::Context;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use zksync_os_alloy_ext::provider::ZksyncApi;
+use zksync_os_contract_interface::IExecutor::{BlockCommit, BlockExecution};
+use zksync_os_contract_interface::l1_discovery::L1State;
 use zksync_os_integration_tests::assert_traits::{DEFAULT_TIMEOUT, POLL_INTERVAL, ReceiptAssert};
 use zksync_os_integration_tests::l1_helpers::{fetch_l1_state, wait_for_l1_state};
 use zksync_os_integration_tests::provider::ZksyncTestingProvider;
@@ -84,8 +90,8 @@ async fn resume_l1_mining(l1: &NodeProvider) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Waits until the commit operator has exactly `expected` transactions pooled on L1.
-async fn wait_for_pooled_commits(
+/// Waits until the operator has exactly `expected` transactions pooled on L1.
+async fn wait_for_pooled_txs(
     l1: &NodeProvider,
     operator: Address,
     expected: u64,
@@ -98,7 +104,7 @@ async fn wait_for_pooled_commits(
         }
         anyhow::ensure!(
             Instant::now() < deadline,
-            "timed out waiting for {expected} pooled commit txs; have {}",
+            "timed out waiting for {expected} pooled operator txs; have {}",
             pending - latest,
         );
         tokio::time::sleep(POLL_INTERVAL).await;
@@ -272,7 +278,7 @@ async fn inclusion_stall_bounds_in_flight_window_and_recovers(
     send_l2_txs(&tester, 30).await?;
 
     // The window must fill to the cap...
-    wait_for_pooled_commits(&l1, operator, WINDOW).await?;
+    wait_for_pooled_txs(&l1, operator, WINDOW).await?;
     // ...and never exceed it while inclusion is stalled.
     for _ in 0..15 {
         let (latest, pending) = operator_nonces(&l1, operator).await?;
@@ -332,7 +338,7 @@ async fn restart_mid_window_settles_in_flight_batches_exactly_once(
     // they are still pending.
     stop_l1_mining(&l1).await?;
     send_l2_txs(&tester, 24).await?;
-    wait_for_pooled_commits(&l1, operator, WINDOW).await?;
+    wait_for_pooled_txs(&l1, operator, WINDOW).await?;
     let stopped = tester.stop().await?;
 
     // Resume mining while the node is starting: the pooled commits mine mid-startup, after
@@ -364,6 +370,251 @@ async fn restart_mid_window_settles_in_flight_batches_exactly_once(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OfflineStage {
+    Commit,
+    ExecuteBeforeFinality,
+    ExecuteFinalized,
+}
+
+/// A successful event alone would miss a second submission that reverted. The caller also
+/// accounts for every operator nonce between the initial deposit and the post-restart batch.
+async fn settlement_receipt(
+    l1: &NodeProvider,
+    baseline: &L1State,
+    batch: u64,
+    signature: B256,
+    operator: Address,
+) -> anyhow::Result<B256> {
+    let filter = Filter::new()
+        .address(baseline.diamond_proxy_address())
+        .event_signature(signature)
+        .topic1(U256::from(batch))
+        .from_block(baseline.l1_block_number + 1)
+        .to_block(l1.get_block_number().await?);
+    let logs = l1.uncached_mined_logs(&filter).await?;
+    let [event] = logs.as_slice() else {
+        anyhow::bail!("expected one event {signature} for batch {batch}, got {logs:?}");
+    };
+    let hash = event.transaction_hash.context("missing settlement hash")?;
+    let receipt = l1
+        .get_transaction_receipt(hash)
+        .await?
+        .context("missing settlement receipt")?;
+    let height = receipt.block_number.context("unmined settlement")?;
+    let block = l1
+        .get_block_by_number(height.into())
+        .await?
+        .context("missing settlement block")?;
+    assert!(receipt.status());
+    assert_eq!(receipt.from, operator);
+    assert_eq!(receipt.block_hash, Some(block.header.hash));
+    assert_eq!(receipt.transaction_hash, hash);
+    assert_eq!(event.block_hash, receipt.block_hash);
+    assert!(
+        receipt
+            .logs()
+            .iter()
+            .any(|log| log.log_index == event.log_index && log.inner == event.inner)
+    );
+    Ok(hash)
+}
+
+async fn restart_after_offline_settlement(
+    env: TestEnvironment,
+    stage: OfflineStage,
+) -> anyhow::Result<()> {
+    // Anvil uses a ten-slot test epoch and finalizes after two epochs.
+    const FINALITY_BLOCKS: u64 = 25;
+
+    let mut config = env.default_config().await?;
+    fast_batches_config(&mut config);
+    let confirmations = config.l1_sender_config.required_confirmations;
+    let tester = env.launch(config).await?;
+    let l1 = tester.l1_provider().clone();
+    let chain_id = tester.l2_provider.get_chain_id().await?;
+    let bridgehub = tester.l2_zk_provider.get_bridgehub_contract().await?;
+    let sender = &tester.config().l1_sender_config;
+    let commit = commit_operator_address(tester.config()).await?;
+    let prove = sender.operator_prove_sk.as_ref().unwrap().address().await?;
+    let execute = sender
+        .operator_execute_sk
+        .as_ref()
+        .unwrap()
+        .address()
+        .await?;
+
+    // Isolate one transfer per batch, after the fixture's initial deposit has settled.
+    let deposit = tester.l2_provider.get_block_number().await?;
+    tester
+        .l2_zk_provider
+        .wait_finalized_with_timeout(deposit, DEFAULT_TIMEOUT)
+        .await?;
+    stop_l1_mining(&l1).await?;
+    let baseline = fetch_l1_state(&tester).await?;
+    assert_eq!(
+        baseline.last_committed_batch,
+        baseline.last_finalized_executed_batch
+    );
+    let batch = baseline.last_committed_batch + 1;
+    let mut nonces = Vec::new();
+    for operator in [commit, prove, execute] {
+        let (latest, pending) = operator_nonces(&l1, operator).await?;
+        assert_eq!(latest, pending);
+        nonces.push((operator, latest));
+    }
+
+    let transfer = super::rebuild::send_throwaway_tx(&tester).await?;
+    let block = transfer.block_number.context("missing L2 transfer block")?;
+    wait_for_pooled_txs(&l1, commit, 1).await?;
+    if stage != OfflineStage::Commit {
+        // Drive the real senders one stage at a time, leaving execution in the pool.
+        l1.anvil_mine(Some(confirmations), None).await?;
+        wait_for_pooled_txs(&l1, prove, 1).await?;
+        l1.anvil_mine(Some(confirmations), None).await?;
+        wait_for_pooled_txs(&l1, execute, 1).await?;
+    }
+
+    let stopped = tester.stop().await?;
+    let l1 = stopped.l1_provider();
+    let before = L1State::fetch(l1.clone(), bridgehub, chain_id).await?;
+    let precommitted = if stage == OfflineStage::Commit {
+        batch - 1
+    } else {
+        batch
+    };
+    assert_eq!(before.last_committed_batch, precommitted);
+    assert_eq!(before.last_proved_batch, precommitted);
+    assert_eq!(before.last_executed_batch, batch - 1);
+    let (signature, operator) = match stage {
+        OfflineStage::Commit => (BlockCommit::SIGNATURE_HASH, commit),
+        OfflineStage::ExecuteBeforeFinality | OfflineStage::ExecuteFinalized => {
+            (BlockExecution::SIGNATURE_HASH, execute)
+        }
+    };
+    let (latest, pending) = operator_nonces(l1, operator).await?;
+    assert_eq!(
+        pending,
+        latest + 1,
+        "the transaction must outlive the server"
+    );
+
+    // Freeze the L1 height again through startup so the node has to reconstruct
+    // both frontiers from the history already present when it boots.
+    let depth = if stage == OfflineStage::ExecuteBeforeFinality {
+        1
+    } else {
+        FINALITY_BLOCKS
+    };
+    l1.anvil_mine(Some(depth), None).await?;
+    let offline = L1State::fetch(l1.clone(), bridgehub, chain_id).await?;
+    assert_eq!(offline.last_committed_batch, batch);
+    assert_eq!(offline.last_proved_batch, precommitted);
+    assert_eq!(offline.last_executed_batch, precommitted);
+    let (finalized_batch, expected_finalized) = if stage == OfflineStage::ExecuteFinalized {
+        (batch, block)
+    } else {
+        (batch - 1, deposit)
+    };
+    assert_eq!(offline.last_finalized_executed_batch, finalized_batch);
+    assert_eq!(operator_nonces(l1, operator).await?, (pending, pending));
+    let hash = settlement_receipt(l1, &baseline, batch, signature, operator).await?;
+    println!(
+        "offline {stage:?} batch {batch} transaction {hash}, L1 {} -> {}, executed {precommitted}, finalized {finalized_batch}",
+        before.l1_block_number, offline.l1_block_number
+    );
+
+    let restarted = stopped.start().await?;
+    tokio::time::timeout(
+        DEFAULT_TIMEOUT,
+        restarted.l2_zk_provider.wait_for_block(block),
+    )
+    .await??;
+    let l2 = &restarted.l2_provider;
+    assert_eq!(
+        restarted
+            .l2_zk_provider
+            .get_block_number_by_id(BlockId::safe())
+            .await?,
+        Some(block)
+    );
+    assert_eq!(
+        restarted
+            .l2_zk_provider
+            .get_block_number_by_id(BlockId::finalized())
+            .await?,
+        Some(expected_finalized)
+    );
+    let replayed = l2
+        .get_transaction_receipt(transfer.transaction_hash)
+        .await?
+        .context("missing transfer after WAL replay")?;
+    assert_eq!(replayed.block_hash, transfer.block_hash);
+
+    let l1 = restarted.l1_provider();
+    resume_l1_mining(l1).await?;
+    wait_for_l1_state(&restarted, "replayed batch executed", |state| {
+        state.last_executed_batch >= batch
+    })
+    .await?;
+    let next = super::rebuild::send_throwaway_tx(&restarted).await?;
+    let next_block = next.block_number.context("missing next transfer block")?;
+    wait_for_l1_state(&restarted, "new batch executed", |state| {
+        state.last_executed_batch > batch
+    })
+    .await?;
+    l1.anvil_mine(Some(FINALITY_BLOCKS), None).await?;
+    restarted
+        .l2_zk_provider
+        .wait_finalized_with_timeout(next_block, DEFAULT_TIMEOUT)
+        .await?;
+    let settled = fetch_l1_state(&restarted).await?;
+    assert_eq!(settled.last_committed_batch, batch + 1);
+    assert_eq!(settled.last_proved_batch, batch + 1);
+    assert_eq!(settled.last_executed_batch, batch + 1);
+    assert_eq!(settled.last_finalized_executed_batch, batch + 1);
+    for number in [batch, batch + 1] {
+        for (event, signer) in [
+            (BlockCommit::SIGNATURE_HASH, commit),
+            (BlockExecution::SIGNATURE_HASH, execute),
+        ] {
+            let mined = settlement_receipt(l1, &baseline, number, event, signer).await?;
+            if number == batch && event == signature {
+                assert_eq!(mined, hash);
+            }
+        }
+    }
+    for (operator, nonce) in nonces {
+        assert_eq!(operator_nonces(l1, operator).await?, (nonce + 2, nonce + 2));
+    }
+    println!(
+        "after {stage:?} restart, safe L2 {block}, finalized L2 {expected_finalized}, new finalized batch {} through L2 {next_block}",
+        batch + 1
+    );
+    assert!(!restarted.has_crashed());
+    Ok(())
+}
+
+#[test_multisetup([CURRENT_TO_L1])]
+#[test_runtime(flavor = "multi_thread")]
+async fn restart_after_offline_commit(env: TestEnvironment) -> anyhow::Result<()> {
+    restart_after_offline_settlement(env, OfflineStage::Commit).await
+}
+
+#[test_multisetup([CURRENT_TO_L1])]
+#[test_runtime(flavor = "multi_thread")]
+async fn restart_after_offline_execution_before_finality(
+    env: TestEnvironment,
+) -> anyhow::Result<()> {
+    restart_after_offline_settlement(env, OfflineStage::ExecuteBeforeFinality).await
+}
+
+#[test_multisetup([CURRENT_TO_L1])]
+#[test_runtime(flavor = "multi_thread")]
+async fn restart_after_offline_finalized_execution(env: TestEnvironment) -> anyhow::Result<()> {
+    restart_after_offline_settlement(env, OfflineStage::ExecuteFinalized).await
+}
+
 /// The operator escape hatch for transactions dropped from the L1 mempool: a base-fee spike
 /// evicts the pooled (cap-priced) commit txs from anvil's pool; a restart with
 /// `force_transaction_resubmission` must resubmit the queued commands from the confirmed
@@ -391,7 +642,7 @@ async fn force_resubmission_resends_dropped_transactions(
 
     stop_l1_mining(&l1).await?;
     send_l2_txs(&tester, 24).await?;
-    wait_for_pooled_commits(&l1, operator, WINDOW).await?;
+    wait_for_pooled_txs(&l1, operator, WINDOW).await?;
     let (latest_before, _) = operator_nonces(&l1, operator).await?;
     let stopped = tester.stop().await?;
 

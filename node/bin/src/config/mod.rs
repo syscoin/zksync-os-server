@@ -1296,10 +1296,11 @@ pub struct L1SenderConfig {
     #[config(default_t = 1 * TimeUnit::Seconds)]
     pub poll_interval: Duration,
 
-    /// Maximum time to wait for an L1 transaction to be included.
-    ///
-    /// Normally 15-30 seconds is sufficient for normal-priority transactions; 60-120s covers most
-    /// lower-gas-price cases. 600 seconds is a conservative default that handles heavy congestion.
+    // SYSCOIN: The pipelined sender cannot resubmit a nonce retired at first inclusion.
+    /// Warning interval while waiting for L1 inclusion or confirmation.
+    /// In pipelined mode, restart is required if all candidates for a previously
+    /// mined transaction disappear from the chain and pool for this long.
+    /// A pending transaction can still wait indefinitely. Zero disables both checks.
     #[config(default_t = 600 * TimeUnit::Seconds)]
     pub transaction_timeout: Duration,
 
@@ -1526,7 +1527,8 @@ pub struct ProverInputGeneratorConfig {
 pub struct DirectGkrWorkerConfig {
     /// Existing private directory on the host serving GKR worker inputs.
     pub job_directory: std::path::PathBuf,
-    /// Private directory containing atomic worker result directories.
+    /// Private directory of atomic worker results containing receipt.json and proof.nc4.
+    /// The receipt hashes the exact NC4 file. The proof identity remains native-ext6-nc1.
     pub result_directory: std::path::PathBuf,
     /// Independently approved SHA-256 of the native release qualification.
     pub qualification_sha256: alloy::primitives::B256,
@@ -1989,7 +1991,7 @@ pub struct BaseTokenPriceUpdaterConfig {
     pub base_token_decimals_override: Option<u8>,
     /// Signer to update base token price on L1.
     /// Must be consistent with the key set on the chain admin contract.
-    /// Not used for chains with ETH as base token; expected to be set for all other chains.
+    /// Leave unset when the base token is the settlement currency, including SYS on NEVM.
     /// Accepts either a hex private key string or a GCP KMS resource object.
     #[config(secret, alias = "token_multiplier_setter_pk", with = SignerConfigDeserializer)]
     pub token_multiplier_setter_sk: Option<SignerConfig>,

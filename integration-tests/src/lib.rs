@@ -533,10 +533,11 @@ impl Tester {
 
         if let Some(ephemeral_state) = &config.general_config.ephemeral_state {
             tracing::info!("Loading ephemeral state from {}", ephemeral_state.display());
+            // SYSCOIN: Starting with an empty database would mask a failed snapshot restore.
             zksync_os_server::util::unpack_ephemeral_state(
                 ephemeral_state,
                 &config.general_config.rocks_db_path,
-            );
+            )?;
         }
         let node_role = config.general_config.node_role;
         let log_state = log_state.unwrap_or_else(|| NodeLogState::fresh(node_role));
