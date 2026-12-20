@@ -232,6 +232,12 @@ original attempt index and canonical hash. This identifies the payer, asset,
 reserve, base, tip and refund even when the application also changes the
 credit balance. Server checks the hash and payer before attaching metadata.
 
+For a no-blob Frame, the transaction's `gasPrice` and receipt's
+`effectiveGasPrice` report the execution price returned by `GASPRICE`.
+It is the smaller of `baseFee + tip` and `floor(maxFee / maxGas)`.
+The final charge uses the gas actually consumed and can exceed
+`gasUsed * effectiveGasPrice`. With a zero tip the product is exact.
+
 RPC receipts include the exact charge `frameFeePaid` and, when the VM
 observed it, `frameFeeAsset`: `{"kind":"nativeSys"}` or
 `{"kind":"prepaidZkSys","tank":"0x…"}`. These are optional JSON metadata,

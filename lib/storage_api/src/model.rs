@@ -1,3 +1,4 @@
+use alloy::consensus::Transaction;
 use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy::rlp::{RlpDecodable, RlpEncodable};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,19 @@ pub struct TxMeta {
 }
 
 impl TxMeta {
+    /// SYSCOIN: older Frame rows stored floor(paid / gasUsed). With no blobs,
+    /// paid = min(maxFee, (base + tip) * gasUsed). Since gasUsed <= maxGas,
+    /// clamping that average to floor(maxFee / maxGas) recovers GASPRICE.
+    /// New rows already have this price. Neither case needs a header lookup.
+    pub fn rpc_gas_price(&self, tx: &ZkTransaction) -> u128 {
+        if let ZkEnvelope::L2(zksync_os_types::L2Envelope::Frame(frame)) = tx.inner.inner()
+            && frame.is_general()
+        {
+            return self.effective_gas_price.min(frame.max_fee_per_gas());
+        }
+        self.effective_gas_price
+    }
+
     pub fn frame_fee_paid(&self) -> Option<U256> {
         self.frame_fee_bytes
             .as_ref()
@@ -54,9 +68,6 @@ impl TxMeta {
     fn set_frame_fee_paid(&mut self, paid: U256) {
         // Fixed width distinguishes an explicit zero from absent trailing metadata.
         self.frame_fee_bytes = Some(Bytes::copy_from_slice(&paid.to_be_bytes::<32>()));
-        if let Some(average) = paid.checked_div(U256::from(self.gas_used)) {
-            self.effective_gas_price = average.saturating_to();
-        }
     }
 
     pub fn set_frame_fee(&mut self, tx: &ZkTransaction, base_fee: Option<u64>) {
@@ -377,7 +388,7 @@ mod fee_metadata_tests {
             block_number: 4,
             block_timestamp: 9,
             tx_index_in_block: 1,
-            effective_gas_price: 200,
+            effective_gas_price: 1,
             number_of_logs_before_this_tx: 0,
             gas_used: 3,
             contract_address: None,
@@ -389,16 +400,16 @@ mod fee_metadata_tests {
             tx_hash: B256::with_last_byte(2),
             payer: Address::new([0x77; 20]),
             asset: FrameFeeAsset::PrepaidZkSys { tank },
-            reserved: U256::from(19),
-            base: U256::from(10),
-            tip: U256::from(1),
-            refund: U256::from(8),
+            reserved: U256::from(11),
+            base: U256::from(3),
+            tip: U256::from(8),
+            refund: U256::ZERO,
         };
         meta.set_observed_frame_fee(fee).unwrap();
         let encoded = alloy::rlp::encode(&meta);
         let decoded = TxMeta::decode(&mut encoded.as_slice()).unwrap();
         assert_eq!(decoded.frame_fee_paid(), Some(U256::from(11)));
-        assert_eq!(decoded.effective_gas_price, 3);
+        assert_eq!(decoded.effective_gas_price, 1);
         assert_eq!(
             decoded.frame_fee_asset(),
             Some(FrameFeeAsset::PrepaidZkSys { tank })

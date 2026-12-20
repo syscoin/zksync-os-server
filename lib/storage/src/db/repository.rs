@@ -470,7 +470,7 @@ mod frame_receipt_tests {
             block_number: 1,
             block_timestamp: 10,
             tx_index_in_block: 0,
-            effective_gas_price: 0,
+            effective_gas_price: 10,
             number_of_logs_before_this_tx: 0,
             gas_used: 10,
             contract_address: None,
@@ -484,10 +484,10 @@ mod frame_receipt_tests {
             tx_hash: key_a,
             payer: frame.as_receipt().unwrap().frames.as_ref().unwrap().payer,
             asset,
-            reserved: U256::from(140),
+            reserved: U256::from(113),
             base: U256::from(100),
             tip: U256::from(13),
-            refund: U256::from(27),
+            refund: U256::ZERO,
         })
         .unwrap();
         {
@@ -521,6 +521,7 @@ mod frame_receipt_tests {
         assert_eq!(restored.l2_to_l1_logs(), &[bridge_log]);
         let meta = repo.get_transaction_meta(key_a).unwrap().unwrap();
         assert_eq!(meta.frame_fee_paid(), Some(U256::from(113)));
+        assert_eq!(meta.effective_gas_price, 10);
         assert_eq!(meta.frame_fee_asset(), Some(asset));
         assert_eq!(repo.get_transaction_receipt(key_b).unwrap().unwrap(), prior);
     }

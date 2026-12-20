@@ -193,7 +193,7 @@ pub(crate) fn register(
                 "from": stored.tx.signer(),
                 "to": stored.tx.to(),
                 "gasUsed": U256::from(meta.gas_used),
-                "effectiveGasPrice": U256::from(meta.effective_gas_price),
+                "effectiveGasPrice": U256::from(meta.rpc_gas_price(&stored.tx)),
             }))
         },
     )?;
