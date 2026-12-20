@@ -938,6 +938,7 @@ where
 {
     tokio::pin!(wait);
     let mut timestamp_ready = false;
+    let mut retry_delay = Duration::from_millis(200).min(recheck_interval);
     loop {
         match check().await? {
             UpgradeScheduleStatus::Superseded(timestamp) => {
@@ -948,7 +949,10 @@ where
             UpgradeScheduleStatus::Current | UpgradeScheduleStatus::Inconclusive => {}
         }
         if timestamp_ready {
-            tokio::time::sleep(recheck_interval).await;
+            // SYSCOIN: Once due, a head change during the final schedule read must not
+            // leave the sequencer on the old version for a full future-upgrade interval.
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = (retry_delay * 2).min(recheck_interval);
             continue;
         }
         tokio::select! {
@@ -1659,6 +1663,72 @@ mod tests {
             UpgradeScheduleStatus::Inconclusive
         );
         assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn due_upgrade_rechecks_a_moving_confirmed_head_promptly() {
+        for (next_timestamp, expected) in [(120, true), (600, false)] {
+            let calls = Asserter::new();
+            let provider = mocked_provider(calls.clone()).await;
+            let watcher = schedule_test_watcher(provider.clone());
+            let anchor = (100, B256::repeat_byte(10));
+            let request = scheduled_request(120);
+
+            // SYSCOIN: Only the final check races the next L1 block. The new confirmed
+            // block can either preserve the schedule or postpone it.
+            queue_confirmed_schedule(&calls, 102, anchor.1, 120);
+            queue_confirmed_schedule_with(
+                &calls,
+                102,
+                anchor.1,
+                120,
+                103,
+                Address::repeat_byte(3),
+                test_cut_hash(),
+            );
+            queue_confirmed_schedule(&calls, 103, B256::repeat_byte(11), next_timestamp);
+
+            let start = tokio::time::Instant::now();
+            let current = wait_for_current_upgrade(
+                UPGRADE_WAIT_RECHECK_INTERVAL,
+                std::future::ready(()),
+                || watcher.schedule_status(&provider, &request, anchor, test_cut_hash()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(current, expected);
+            assert!(calls.read_q().is_empty());
+            let elapsed = start.elapsed();
+            assert!(
+                !elapsed.is_zero() && elapsed < Duration::from_secs(1),
+                "due upgrade rechecked after {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn due_upgrade_backs_off_without_admitting_an_uncertain_schedule() {
+        let start = tokio::time::Instant::now();
+        let mut checks = Vec::new();
+        let current = wait_for_current_upgrade(
+            UPGRADE_WAIT_RECHECK_INTERVAL,
+            std::future::ready(()),
+            || {
+                checks.push(start.elapsed());
+                std::future::ready(Ok(if checks.len() < 12 {
+                    UpgradeScheduleStatus::Inconclusive
+                } else {
+                    UpgradeScheduleStatus::Superseded(U256::from(600))
+                }))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!current);
+        assert_eq!(checks.len(), 12);
+        assert_eq!(checks[2] - checks[1], Duration::from_millis(200));
+        assert_eq!(checks[3] - checks[2], Duration::from_millis(400));
+        assert_eq!(checks[11] - checks[10], UPGRADE_WAIT_RECHECK_INTERVAL);
     }
 
     #[tokio::test]
