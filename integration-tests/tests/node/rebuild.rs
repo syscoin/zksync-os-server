@@ -545,7 +545,7 @@ async fn rebuild_after_l1_revert_starts_successfully(env: TestEnvironment) -> an
 ///   4. Wait for the node to commit a new batch on L1 (rebuild complete).
 ///   5. Second restart with the exact same config.
 ///      `from_block_hash = original_hash` no longer matches block 1's rebuilt hash → skip revert.
-///   6. Assert `last_committed_batch` did not drop back to 0 on the second startup.
+///   6. Verify only the first restart changed batch 1's L1 commit transaction.
 #[test_multisetup([CURRENT_TO_L1])]
 #[test_runtime(flavor = "multi_thread")]
 async fn danger_block_rebuild_with_l1_revert_hash_guard_prevents_double_revert(
@@ -568,6 +568,7 @@ async fn danger_block_rebuild_with_l1_revert_hash_guard_prevents_double_revert(
 
     // Snapshot block 1's hash before any rebuild; this is stored as the guard value.
     let original_block1_hash = block_hash(&tester, 1).await?;
+    let original_commit = fetch_on_chain_batch_commit_tx_hash(&tester, 1).await?;
     let tip_block = tester.l2_provider.get_block_number().await?;
 
     let stopped = tester.stop().await?;
@@ -599,6 +600,11 @@ async fn danger_block_rebuild_with_l1_revert_hash_guard_prevents_double_revert(
     )
     .await?;
     let committed_before = state_before_second_restart.last_committed_batch;
+    let rebuilt_commit = fetch_on_chain_batch_commit_tx_hash(&first_restart, 1).await?;
+    assert_ne!(
+        original_commit, rebuilt_commit,
+        "batch 1 was not recommitted on the first restart"
+    );
 
     // Second restart: same config, but block 1's hash has changed → guard fires, revert skipped.
     let stopped2 = first_restart.stop().await?;
@@ -607,7 +613,13 @@ async fn danger_block_rebuild_with_l1_revert_hash_guard_prevents_double_revert(
     // Confirm node is alive.
     confirm_tx_after_replay(&second_restart, tip_block).await?;
 
-    // The guard must have fired: L1 was not reverted, so committed_batch did not drop.
+    // SYSCOIN: A revert followed by a recommit can restore the count but changes the L1 tx.
+    let second_commit = fetch_on_chain_batch_commit_tx_hash(&second_restart, 1).await?;
+    assert_eq!(
+        rebuilt_commit, second_commit,
+        "batch 1 was recommitted on the second restart"
+    );
+
     let l1_after = fetch_l1_state(&second_restart).await?;
     assert!(
         l1_after.last_committed_batch >= committed_before,
