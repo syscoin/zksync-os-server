@@ -13,11 +13,13 @@ Use a fresh database per v33 genesis. Both profiles use Ethereum JSON-RPC and th
 
 Build locally for the target architecture. Compose uses these local tags with pulling disabled.
 
-Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/ead74eceacadec417cf388134a31579b1d4ab433). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-ead74eceacad` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
+Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/f462c9e8608dbc96a522a5160b6b997cd12f7567). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-f462c9e8608d` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
 
 ### Frame fees
 
-Run the backend migrations before starting the v33 indexer and API. Upgrades need the nullable `transactions.frame_fee` column. Reindex historical Frame receipts where the original RPC data remains available. The v2 transaction list and detail views report the receipt's exact charge, asset and payer. An unknown charge stays null. Never reconstruct it by multiplying gas used by an integer average price.
+Run the backend migrations before starting the v33 indexer and API. Upgrades need the nullable `transactions.frame_fee` column. Reindex historical Frame receipts where the original RPC data remains available. The v2 transaction list and detail views report the receipt's exact charge, asset and payer. An unknown transaction charge stays null.
+
+The block list and detail views sum the recorded Frame charges in base units for both native SYS and prepaid zkSYS. For transactions without a recorded charge, the block total follows Server and uses gas used times effective gas price. That fallback can lose the rounding remainder. Use the individual receipt for the actual fee and payment asset.
 
 Before enabling public display, qualify the frontend with both native SYS and prepaid zkSYS charges, a separate fee payer, missing denomination and an unknown fee. The baseline frontend below is pinned for staging. Its build alone does not verify that it displays these fields correctly.
 
