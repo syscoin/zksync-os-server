@@ -13,7 +13,7 @@ Use a fresh database per v33 genesis. Both profiles use Ethereum JSON-RPC and th
 
 Build locally for the target architecture. Compose uses these local tags with pulling disabled.
 
-Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/f462c9e8608dbc96a522a5160b6b997cd12f7567). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-f462c9e8608d` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
+Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/7bd4385d0d3a322f5fdaf6ed411325b358193ac5). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-7bd4385d0d3a` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
 
 ### Frame fees
 
@@ -21,18 +21,11 @@ Run the backend migrations before starting the v33 indexer and API. Upgrades nee
 
 The block list and detail views sum the recorded Frame charges in base units for both native SYS and prepaid zkSYS. For transactions without a recorded charge, the block total follows Server and uses gas used times effective gas price. That fallback can lose the rounding remainder. Use the individual receipt for the actual fee and payment asset.
 
-Before enabling public display, qualify the frontend with both native SYS and prepaid zkSYS charges, a separate fee payer, missing denomination and an unknown fee. The baseline frontend below is pinned for staging. Its build alone does not verify that it displays these fields correctly.
-
 ### Frontend
 
-Build [the unmodified frontend](https://github.com/blockscout/frontend/tree/f06ca43cbb8fd68618e19e8cde710e61ffb0efbc) from its checkout.
+Run `./build-frontend.sh` with the same private repository access. It applies the fee display changes from the pinned backend revision to [Blockscout frontend v2.13.1](https://github.com/blockscout/frontend/tree/f06ca43cbb8fd68618e19e8cde710e61ffb0efbc) and verifies the complete Git tree before building. Keep the modified frontend private for staging. Confirm rights under the [upstream license](https://github.com/blockscout/frontend/blob/f06ca43cbb8fd68618e19e8cde710e61ffb0efbc/LICENSE) before distributing it or enabling public access.
 
-```sh
-git clone --branch v2.13.1 --depth 1 https://github.com/blockscout/frontend.git
-test "$(git -C frontend rev-parse HEAD)" = f06ca43cbb8fd68618e19e8cde710e61ffb0efbc &&
-docker build --build-arg GIT_TAG=v2.13.1 --build-arg GIT_COMMIT_SHA="$(git -C frontend rev-parse HEAD)" \
-  -t local/blockscout-frontend:2.13.1-f06ca43 frontend
-```
+Both profiles set `NEXT_PUBLIC_NETWORK_MULTIPLE_GAS_CURRENCIES=true` so the table heading allows each row to show its payment asset. Verify native SYS or TSYS, prepaid zkSYS with its gas tank, a separate payer and an unknown asset on the staging instance. Confirm a missing charge displays as unavailable and a known zero remains visible. Leave wallet submissions disabled during these checks.
 
 Keep the linked Blockscout attribution and notices visible. The branding assets load from the container filesystem before DNS or TLS cutover. The Solidity compiler list uses Linux amd64 binaries.
 

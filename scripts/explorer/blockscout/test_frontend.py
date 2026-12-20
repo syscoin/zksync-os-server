@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,6 +30,21 @@ def frontend(profile, project_id=None):
     return config["services"]["frontend"]
 
 
+def pin(component, name):
+    source = (HERE / f"build-{component}.sh").read_text()
+    return re.search(rf"^{name}=([0-9a-f]{{40}})$", source, re.MULTILINE).group(1)
+
+
+class ExplorerBuildTests(unittest.TestCase):
+    def test_images_share_the_fee_contract(self):
+        backend = pin("backend", "revision")
+        self.assertEqual(pin("frontend", "revision"), backend)
+        tree = pin("frontend", "tree")
+        compose = (HERE / "compose.yaml").read_text()
+        self.assertIn(f"local/zksys-blockscout:12.1.0-v33-{backend[:12]}", compose)
+        self.assertIn(f"local/zksys-frontend:2.13.1-{tree[:12]}", compose)
+
+
 @unittest.skipUnless(shutil.which("docker"), "needs Docker Compose")
 class FrontendTests(unittest.TestCase):
     @classmethod
@@ -41,6 +57,7 @@ class FrontendTests(unittest.TestCase):
             with self.subTest(profile=profile):
                 env = frontend(profile)["environment"]
                 self.assertEqual(env["NEXT_PUBLIC_NETWORK_ID"], chain)
+                self.assertEqual(env["NEXT_PUBLIC_NETWORK_MULTIPLE_GAS_CURRENCIES"], "true")
                 self.assertEqual(env["NEXT_PUBLIC_NETWORK_NAME"], name)
                 self.assertEqual(env["NEXT_PUBLIC_NETWORK_CURRENCY_NAME"], symbol)
                 self.assertEqual(env["NEXT_PUBLIC_NETWORK_CURRENCY_SYMBOL"], symbol)

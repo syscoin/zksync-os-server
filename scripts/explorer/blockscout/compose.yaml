@@ -38,7 +38,7 @@ services:
       retries: 12
 
   backend:
-    image: local/zksys-blockscout:12.1.0-v33-f462c9e8608d
+    image: local/zksys-blockscout:12.1.0-v33-7bd4385d0d3a
     pull_policy: never
     restart: unless-stopped
     stop_grace_period: 5m
@@ -95,7 +95,7 @@ services:
       SMART_CONTRACT_VERIFIER__SOURCIFY__ENABLED: "false"
 
   frontend:
-    image: local/blockscout-frontend:2.13.1-f06ca43
+    image: local/zksys-frontend:2.13.1-0ec6e10fcb6d
     pull_policy: never
     restart: unless-stopped
     volumes:
@@ -114,6 +114,7 @@ services:
       NEXT_PUBLIC_NETWORK_CURRENCY_NAME: ${ZKSYS_SYMBOL}
       NEXT_PUBLIC_NETWORK_CURRENCY_SYMBOL: ${ZKSYS_SYMBOL}
       NEXT_PUBLIC_NETWORK_CURRENCY_DECIMALS: "18"
+      NEXT_PUBLIC_NETWORK_MULTIPLE_GAS_CURRENCIES: "true"
       # Keep writes off until this deployment has qualified Pali Frame signing.
       NEXT_PUBLIC_WALLET_CONNECT_PROJECT_ID: "${ZKSYS_WALLET_CONNECT_PROJECT_ID:-}"
       # Feature the verified Pali Wallet listing; do not exclude other wallets.
