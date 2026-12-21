@@ -318,6 +318,8 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone> PipelineCompon
 
 #[cfg(test)]
 mod tests {
+    mod syscoin;
+
     use super::*;
     use crate::tests::DummyFinality;
     use crate::verify_batch_wire::encode_verify_batch_request;

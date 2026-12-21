@@ -17703,6 +17703,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "blake2",
+ "forward_system 0.1.0 (git+https://github.com/syscoin/zksync-os?rev=062f5ae9e9629b8177c3b6e0d07fef5336d92215)",
  "secrecy",
  "semver 1.0.26",
  "serde_json",
