@@ -3,17 +3,70 @@
 
 use crate::types::ZkApiTransaction;
 use alloy::eips::eip1898::LenientBlockNumberOrTag;
-use alloy::primitives::{Address, BlockHash, Bytes, TxHash};
+use alloy::primitives::{Address, BlockHash, Bytes, TxHash, U256};
 use alloy::rpc::types::Header;
 use alloy::rpc::types::trace::otterscan::{
-    BlockDetails, ContractCreator, InternalOperation, OtsBlockTransactions, TraceEntry,
-    TransactionsWithReceipts,
+    ContractCreator, InternalOperation, OtsBlock, TraceEntry,
 };
 // In client-only mode the `rpc` macro replaces `RpcResult` return types with
 // `Result<_, ClientError>`, leaving this import unused.
 #[cfg(feature = "server")]
 use jsonrpsee::core::RpcResult;
 use jsonrpsee::proc_macros::rpc;
+use serde::{Deserialize, Serialize};
+use zksync_os_types::FrameFeeAsset;
+
+// SYSCOIN: Keep Otterscan's existing JSON fields. The execution price
+// alone does not determine the amount or asset charged for a Frame.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtsTransactionReceipt {
+    #[serde(flatten)]
+    pub receipt: alloy::rpc::types::trace::otterscan::OtsTransactionReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payer: Option<Address>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_fee_paid: Option<U256>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_fee_asset: Option<FrameFeeAsset>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OtsBlockTransactions {
+    pub fullblock: OtsBlock<ZkApiTransaction>,
+    pub receipts: Vec<OtsTransactionReceipt>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransactionsWithReceipts {
+    pub txs: Vec<ZkApiTransaction>,
+    pub receipts: Vec<OtsTransactionReceipt>,
+    pub first_page: bool,
+    pub last_page: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OtsFeeTotal {
+    /// Historical Frames may lack an observed fee asset.
+    pub asset: Option<FrameFeeAsset>,
+    pub total_fees: U256,
+    pub transaction_count: usize,
+    pub estimated_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockDetails {
+    /// totalFees remains the compatibility sum even across unlike assets.
+    #[serde(flatten)]
+    pub details: alloy::rpc::types::trace::otterscan::BlockDetails,
+    #[serde(default)]
+    pub total_fees_by_asset: Vec<OtsFeeTotal>,
+    #[serde(default)]
+    pub estimated_fee_count: usize,
+}
 
 #[cfg_attr(not(feature = "server"), rpc(client, namespace = "ots"))]
 #[cfg_attr(feature = "server", rpc(server, client, namespace = "ots"))]
@@ -75,7 +128,7 @@ pub trait OtsApi {
         block_number: LenientBlockNumberOrTag,
         page_number: usize,
         page_size: usize,
-    ) -> RpcResult<OtsBlockTransactions<ZkApiTransaction>>;
+    ) -> RpcResult<OtsBlockTransactions>;
 
     /// Gets paginated inbound/outbound transaction calls for a certain address.
     #[method(name = "searchTransactionsBefore", blocking)]
@@ -84,7 +137,7 @@ pub trait OtsApi {
         address: Address,
         block_number: LenientBlockNumberOrTag,
         page_size: usize,
-    ) -> RpcResult<TransactionsWithReceipts<ZkApiTransaction>>;
+    ) -> RpcResult<TransactionsWithReceipts>;
 
     /// Gets paginated inbound/outbound transaction calls for a certain address.
     #[method(name = "searchTransactionsAfter", blocking)]
@@ -93,7 +146,7 @@ pub trait OtsApi {
         address: Address,
         block_number: LenientBlockNumberOrTag,
         page_size: usize,
-    ) -> RpcResult<TransactionsWithReceipts<ZkApiTransaction>>;
+    ) -> RpcResult<TransactionsWithReceipts>;
 
     /// Gets the transaction hash for a certain sender address, given its nonce.
     #[method(name = "getTransactionBySenderAndNonce")]

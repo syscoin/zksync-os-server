@@ -246,6 +246,21 @@ without an observed asset omit the asset rather than assuming SYS. The
 existing trailing metadata format is extended for new records; this is
 not a claim that older binaries can read the new records after downgrade.
 
+### Otterscan fee reporting
+
+`ots_getBlockTransactions`, `ots_searchTransactionsBefore` and
+`ots_searchTransactionsAfter` preserve `payer`, `frameFeePaid` and
+`frameFeeAsset` on the receipt when available. Zero is a recorded payment.
+An absent amount is unknown.
+
+Both Otterscan block detail methods retain `totalFees` for compatibility.
+It sums base units across assets. Use `totalFeesByAsset` for accounting.
+Each entry carries `asset`, `totalFees`, `transactionCount` and
+`estimatedCount`. A null asset means the unit is unknown. Each prepaid tank
+has its own entry. `estimatedFeeCount` counts historical gas-product estimates
+across all entries. A missing transaction body with no recorded charge
+also counts as an estimate in the unknown group.
+
 ## Separate NEVM Guardian profile
 
 The opt-in `nevm-guardian-v1` implementation applies to new NEVM accounts.

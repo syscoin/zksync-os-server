@@ -534,6 +534,33 @@ mod tests {
                 let t = build_api_tx(tx.clone(), Some(&meta));
                 assert_eq!(r.effective_gas_price, 1);
                 assert_eq!(t.effective_gas_price, Some(1));
+                // The same stored charge must survive both Otterscan projections.
+                for include_logs in [true, false] {
+                    use crate::ots_impl::otterscan_receipt;
+                    use zksync_os_rpc_api::ots::OtsTransactionReceipt;
+                    use zksync_os_types::FrameFeeAsset;
+                    let mut observed = meta.clone();
+                    let asset = FrameFeeAsset::PrepaidZkSys { tank: tx.signer() };
+                    observed.frame_fee_asset_bytes = Some(asset.metadata_bytes());
+                    let view = otterscan_receipt(
+                        build_api_receipt(*tx.hash(), receipt.clone(), &tx, &observed),
+                        123,
+                        include_logs,
+                    );
+                    let wire = serde_json::to_value(&view).unwrap();
+                    assert_eq!(wire["timestamp"], "0x7b");
+                    assert_eq!(wire["effectiveGasPrice"], "0x1");
+                    assert_eq!(wire["frameFeePaid"], format!("{paid:#x}"));
+                    assert_eq!(wire["frameFeeAsset"], serde_json::to_value(asset).unwrap());
+                    assert_eq!(wire["payer"], "0x82b6b71ec3c93c4b2d2ae4ff6e99c5fbf920b724");
+                    assert_eq!(wire["logs"].is_array(), include_logs);
+                    assert_eq!(wire["logsBloom"].is_string(), include_logs);
+                    let decoded: OtsTransactionReceipt = serde_json::from_value(wire).unwrap();
+                    assert_eq!(decoded.receipt, view.receipt);
+                    assert_eq!(decoded.frame_fee_asset, Some(asset));
+                    assert_eq!(decoded.frame_fee_paid, Some(U256::from(paid)));
+                    assert_eq!(decoded.payer, view.payer);
+                }
                 let json = serde_json::to_value(r).unwrap();
                 assert_eq!(json["effectiveGasPrice"], "0x1");
                 assert_eq!(json["frameFeePaid"], format!("{paid:#x}"));

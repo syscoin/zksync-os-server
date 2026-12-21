@@ -13,13 +13,15 @@ Use a fresh database per v33 genesis. Both profiles use Ethereum JSON-RPC and th
 
 Build locally for the target architecture. Compose uses these local tags with pulling disabled.
 
-Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/7bd4385d0d3a322f5fdaf6ed411325b358193ac5). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-7bd4385d0d3a` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
+Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/c1c77e0b034d39b2eaa52cb6b5ef18caf108866b). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-c1c77e0b034d` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
 
 ### Frame fees
 
 Run the backend migrations before starting the v33 indexer and API. Upgrades need the nullable `transactions.frame_fee` column. Reindex historical Frame receipts where the original RPC data remains available. The v2 transaction list and detail views report the receipt's exact charge, asset and payer. An unknown transaction charge stays null.
 
-The block list and detail views sum the recorded Frame charges in base units for both native SYS and prepaid zkSYS. For transactions without a recorded charge, the block total follows Server and uses gas used times effective gas price. That fallback can lose the rounding remainder. Use the individual receipt for the actual fee and payment asset.
+Read `transaction_fees_by_asset` on the block list and detail endpoints. Each entry separates native SYS, a specific prepaid tank or unknown units. Check `estimated_fee_count` before reconciling a block. The compatibility field `transaction_fees` sums base units across assets and can include a gas-price estimate for historical Frames.
+
+For a native no-blob Frame the API subtracts base fee times gas used from the recorded charge to obtain the priority fee. A mixed or incomplete block leaves the native breakdown unavailable. Confirm the selected backend and frontend image revisions together before using the fee views.
 
 ### Frontend
 
