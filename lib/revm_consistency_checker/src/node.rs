@@ -1,4 +1,4 @@
-use crate::helpers::{zk_spec_version, zk_tx_into_revm_tx};
+use crate::helpers::{UnsupportedFrame, zk_spec_version, zk_tx_into_revm_tx};
 use crate::metrics::PUSH_METRICS;
 use crate::revm_state_provider::RevmStateProvider;
 use crate::storage_diff_comp::CompareReport;
@@ -113,6 +113,7 @@ where
     ) -> anyhow::Result<()> {
         // Remember unsupported execution versions to log only one warning for it.
         let mut warned_unsupported_versions: HashSet<u32> = HashSet::new();
+        let mut warned_unsupported_frame = false;
 
         loop {
             state_reporter.enter_state(GenericComponentState::Idle);
@@ -254,13 +255,23 @@ where
                         self.handle_report(block_output, &replay_record, &compare_report)?;
                     }
                     Err(err) => {
-                        // Tx conversion failed (e.g. malformed envelope) — skip
-                        // the whole block rather than blocking the pipeline.
+                        // SYSCOIN: Comparing a partial replay to full block writes would
+                        // report false divergences and could blacklist valid signers.
                         PUSH_METRICS.revm_blocks_skipped.inc();
-                        tracing::warn!(
-                            block_number = replay_record.block_context.block_number,
-                            "Skipping REVM consistency check for block: {err:#}"
-                        );
+                        let block_number = replay_record.block_context.block_number;
+                        let unsupported_frame = err.is::<UnsupportedFrame>();
+                        if unsupported_frame && warned_unsupported_frame {
+                            tracing::debug!(
+                                block_number,
+                                "Skipping REVM consistency check for block: {err:#}"
+                            );
+                        } else {
+                            warned_unsupported_frame |= unsupported_frame;
+                            tracing::warn!(
+                                block_number,
+                                "Skipping REVM consistency check for block: {err:#}"
+                            );
+                        }
                     }
                 }
             }

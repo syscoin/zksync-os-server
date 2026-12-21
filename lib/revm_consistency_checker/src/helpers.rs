@@ -9,6 +9,11 @@ use zksync_os_revm::transaction::abstraction::ZKsyncTxBuilder;
 use zksync_os_revm::{ZKsyncTx, ZkSpecId};
 use zksync_os_types::{ExecutionVersion, ZkTransaction};
 
+// SYSCOIN: A canonical Frame exposes an Alloy compatibility view, not a single EVM call.
+#[derive(Debug, thiserror::Error)]
+#[error("REVM cannot replay a canonical Frame with a single TxEnv")]
+pub(crate) struct UnsupportedFrame;
+
 /// Get unpadded code from full bytecode with artifacts.
 pub fn get_unpadded_code(full_bytecode: &[u8], account: &AccountProperties) -> Bytecode {
     Bytecode::new_legacy(Bytes::copy_from_slice(
@@ -57,6 +62,11 @@ pub fn zk_tx_into_revm_tx(
             None,
             block_gas_limit,
         ),
+        zksync_os_types::ZkEnvelope::L2(zksync_os_types::L2Envelope::Frame(frame))
+            if frame.is_general() =>
+        {
+            return Err(UnsupportedFrame.into());
+        }
         zksync_os_types::ZkEnvelope::L2(l2_tx) => {
             let gas_price = l2_tx.max_fee_per_gas();
             let priority_fee = l2_tx.max_priority_fee_per_gas();
@@ -162,5 +172,68 @@ pub fn zk_spec_version(execution_version: ExecutionVersion) -> Option<ZkSpecId> 
         ExecutionVersion::V4 | ExecutionVersion::V5 => Some(ZkSpecId::AtlasV2),
         ExecutionVersion::V6 | ExecutionVersion::V7 => Some(ZkSpecId::AtlasV3),
         ExecutionVersion::V8 => Some(ZkSpecId::AtlasV4),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::consensus::{SignableTransaction, TxEip1559};
+    use alloy::primitives::{Address, Signature};
+    use zksync_os_types::{FrameEnvelope, L2Envelope, ZkEnvelope};
+
+    #[test]
+    fn general_frame_cannot_be_replayed_as_an_empty_self_call() {
+        let raw = alloy::hex::decode(
+            include_str!("../../types/tests/fixtures/eip8141-proxy-install.hex").trim(),
+        )
+        .unwrap();
+        let frame = FrameEnvelope::parse_general(raw.into()).unwrap();
+        let tx = ZkEnvelope::L2(L2Envelope::Frame(frame))
+            .try_into_recovered()
+            .unwrap();
+        let error = zk_tx_into_revm_tx(&tx, 800_000, true, 100_000_000, Some(U256::from(57)))
+            .expect_err("a single TxEnv cannot express the installation and its calls");
+        assert!(error.is::<UnsupportedFrame>());
+    }
+
+    #[test]
+    fn private_single_call_frame_keeps_its_call_projection() {
+        let raw = alloy::hex::decode(
+            include_str!("../../types/tests/fixtures/private-payment-birth.hex").trim(),
+        )
+        .unwrap();
+        let frame = FrameEnvelope::parse(&raw).unwrap();
+        let to = frame.rpc_to().unwrap();
+        let input = frame.input().clone();
+        let tx = ZkEnvelope::L2(L2Envelope::Frame(frame))
+            .try_into_recovered()
+            .unwrap();
+        let replay = zk_tx_into_revm_tx(&tx, 30_000, true, 100_000_000, None).unwrap();
+        assert_eq!(replay.base.kind, TxKind::Call(to));
+        assert_eq!(replay.base.data, input);
+    }
+
+    #[test]
+    fn ordinary_l2_call_keeps_its_recipient_and_data() {
+        let to = TxKind::Call(Address::repeat_byte(0x42));
+        let input = Bytes::from_static(&[1, 2, 3]);
+        let call = TxEip1559 {
+            chain_id: 5757,
+            to,
+            gas_limit: 100_000,
+            max_fee_per_gas: 10,
+            input: input.clone(),
+            ..Default::default()
+        };
+        let tx = ZkEnvelope::L2(L2Envelope::Eip1559(
+            call.into_signed(Signature::test_signature()),
+        ))
+        .try_into_recovered()
+        .unwrap();
+        let replay =
+            zk_tx_into_revm_tx(&tx, 30_000, true, 100_000_000, Some(U256::from(57))).unwrap();
+        assert_eq!(replay.base.kind, to);
+        assert_eq!(replay.base.data, input);
     }
 }

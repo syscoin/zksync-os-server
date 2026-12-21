@@ -22,6 +22,10 @@ on:
       - 'lib/network/src/protocol/en.rs'
       - 'lib/rpc/src/rpc_storage.rs'
       - 'lib/replay_archive/**'
+      - 'lib/revm_consistency_checker/**'
+      - 'lib/types/tests/fixtures/eip8141-proxy-install.hex'
+      - 'lib/types/tests/fixtures/private-payment-birth.hex'
+      - 'lib/types/src/transaction/frame.rs'
       - 'lib/storage_api/**'
 
 permissions:
@@ -72,6 +76,7 @@ jobs:
           check zksync_os_l1_watcher tests::
           check zksync_os_network simultaneous_peers_advance_one_shared_replay_cursor_once
           check zksync_os_replay_archive tests::
+          check zksync_os_revm_consistency_checker tests::
           check zksync_os_batch_verification v33_ --ignored
           echo "8f9777759c12a8410299de96a239f4da09772136c3022c6e6a7abada99013c16  lib/batch_verification/src/verifier/fixtures/syscoin-5757/genesis.json" | sha256sum --check
           check zksync_os_batch_verification registered_v33_reopens_5757
