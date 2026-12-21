@@ -81,6 +81,18 @@ jobs:
           check zksync_os_server prover_api::direct_receipts::tests
           check zksync_os_server direct_finality_tests
           check zksync_os_server replay_profile_tests
+      - name: Spend registered 5757 deposits using the release Frame implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          # SYSCOIN: Service and priority requests alone also execute on the default host.
+          export ZKSYS_REGISTERED_WITNESS_DIRECTORY="$RUNNER_TEMP/registered-5757"
+          cargo test --locked -p zksync_os_batch_verification --lib \
+            --features zk_os_forward_system_0_5_6/zksys-5757 \
+            registered_5757_spends -- --ignored | tee "$RUNNER_TEMP/registered-result"
+          grep -Eq '^test result: ok\. 1 passed;' "$RUNNER_TEMP/registered-result"
+          cd "$ZKSYS_REGISTERED_WITNESS_DIRECTORY"
+          sha256sum --check "$GITHUB_WORKSPACE/lib/batch_verification/src/verifier/fixtures/syscoin-5757/guest-statements.sha256"
       - name: Exercise five historical scalar implementations
         run: python3 .github/scripts/check-historical-recovery.py
       - name: Check the standalone load generator signer

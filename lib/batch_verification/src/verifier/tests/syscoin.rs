@@ -5,7 +5,16 @@ use zksync_os_contract_interface::{
     IL1GenesisUpgrade::GenesisUpgrade, IMailbox::NewPriorityRequest,
 };
 use zksync_os_storage_api::ViewState;
-use zksync_os_types::{L1PriorityEnvelope, L1UpgradeEnvelope};
+use zksync_os_types::{
+    FrameEnvelope, L1PriorityEnvelope, L1UpgradeEnvelope, L2Envelope, ZkEnvelope,
+};
+
+const PAYER: Address = address!("a1c91592efdfa6be5ca898ad13874ee9dd0cca3b");
+const WITHDRAWER: Address = address!("0d30e985610674a195dc4c3ef9acce011cc18d38");
+const PAYMENT: u64 = 12_345;
+const CREDIT: u64 = 2_000_000_000_000_000_000;
+const BASE_FEE: u64 = 1_000;
+const WITHDRAWAL: u64 = 1_000_000_000_000_000_000;
 
 const DIAMOND: Address = address!("d24bff6d38ab1cdfa562757eee7f79444edb8c86");
 const L2: u64 = 5757;
@@ -54,6 +63,11 @@ fn forward(record: &ReplayRecord, view: &mut MemoryStateView) -> (B256, Vec<Tree
         )
         .unwrap();
     assert_eq!(output.tx_results.len(), record.transactions.len());
+    if let [tx] = record.transactions.as_slice()
+        && let ZkEnvelope::L2(L2Envelope::Frame(frame)) = tx.envelope()
+    {
+        check_spend(tx, frame, &output);
+    }
     for result in output.tx_results {
         assert!(matches!(
             result.unwrap().execution_result,
@@ -91,10 +105,47 @@ fn run(
     .unwrap()
 }
 
+// SYSCOIN: Only the feature-enabled test may export inputs. Refuse to mix a
+// partial or earlier sequence with this run's guest comparison.
+fn save_witness(dir: Option<&std::path::Path>, batch: &zksync_os_native_pig::NativeBatchRunOutput) {
+    let Some(root) = dir else { return };
+    let path = root.join(batch.first_block_number.to_string());
+    std::fs::create_dir(&path).unwrap();
+    let bytes = batch
+        .prover_input
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect::<Vec<_>>();
+    std::fs::write(path.join("words.le32"), bytes).unwrap();
+    std::fs::write(
+        path.join("public-input.bin"),
+        batch.batch_public_input_hash.0,
+    )
+    .unwrap();
+}
+
 // SYSCOIN: Keep the generic development chain test separate. These are real events
 // from an isolated registration on Anvil, using the release genesis and chain IDs.
 #[tokio::test]
 async fn registered_v33_reopens_5757_history_and_replays_the_nevm_deposit() {
+    replay_deposit(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires --features zk_os_forward_system_0_5_6/zksys-5757"]
+async fn registered_5757_spends_and_withdraws_reopened_credit() {
+    replay_deposit(true).await;
+}
+
+async fn replay_deposit(spend: bool) {
+    let directory = if spend {
+        std::env::var_os("ZKSYS_REGISTERED_WITNESS_DIRECTORY").map(PathBuf::from)
+    } else {
+        None
+    };
+    if let Some(path) = &directory {
+        std::fs::create_dir(path).unwrap();
+    }
     let registration = event("upgrade.json");
     assert_eq!(
         registration.transaction_hash,
@@ -142,6 +193,7 @@ async fn registered_v33_reopens_5757_history_and_replays_the_nevm_deposit() {
     let (first, _) = initial
         .seal_syscoin_poda_batch(&previous, 1, 1..=1, &protocol, L2, L1)
         .unwrap();
+    save_witness(directory.as_deref(), &initial);
     let previous = first.into_stored();
     let service = dir.path().join("block-1.json");
     std::fs::write(&service, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -150,8 +202,7 @@ async fn registered_v33_reopens_5757_history_and_replays_the_nevm_deposit() {
     let mut tree = open();
     tree.extend(&entries).unwrap();
     state.block_range = 1..=1;
-    let recipient = address!("a1c91592efdfa6be5ca898ad13874ee9dd0cca3b");
-    assert_eq!(state.view.balance(recipient), U256::ZERO);
+    assert_eq!(state.view.balance(PAYER), U256::ZERO);
 
     // Service transactions must occupy their own block before admitting deposits.
     record.block_context.block_number = 2;
@@ -175,12 +226,9 @@ async fn registered_v33_reopens_5757_history_and_replays_the_nevm_deposit() {
             );
             assert_eq!(
                 request.transaction.to,
-                U256::from_be_slice(recipient.as_slice())
+                U256::from_be_slice(PAYER.as_slice())
             );
-            assert_eq!(
-                request.transaction.value,
-                U256::from(2_000_000_000_000_000_000u64)
-            );
+            assert_eq!(request.transaction.value, U256::from(CREDIT));
             assert_eq!(
                 request.transaction.reserved[0],
                 U256::from(2_001_125_000_000_000_000u64)
@@ -215,13 +263,13 @@ async fn registered_v33_reopens_5757_history_and_replays_the_nevm_deposit() {
 
     // Both restarts must start from the same parent. Rebuild the view from the
     // archived service block so a stale in-memory balance cannot mask a replay error.
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let mut restored = MemoryStateHistory::from_genesis_state(&genesis);
         let first_record: ReplayRecord =
             serde_json::from_slice(&std::fs::read(&service).unwrap()).unwrap();
         assert_eq!(forward(&first_record, &mut restored.view).0, hash);
         restored.block_range = 1..=1;
-        assert_eq!(restored.view.balance(recipient), U256::ZERO);
+        assert_eq!(restored.view.balance(PAYER), U256::ZERO);
         let replayed: ReplayRecord =
             serde_json::from_slice(&std::fs::read(&replay).unwrap()).unwrap();
         let reopened = run(&replayed, open(), &restored);
@@ -256,10 +304,217 @@ async fn registered_v33_reopens_5757_history_and_replays_the_nevm_deposit() {
                 .is_err()
         );
 
-        forward(&replayed, &mut restored.view);
+        let (deposit_hash, writes) = forward(&replayed, &mut restored.view);
+        assert_eq!(restored.view.balance(PAYER), U256::from(CREDIT));
+
+        if spend && attempt == 1 {
+            save_witness(directory.as_deref(), &reopened);
+            open().extend(&writes).unwrap();
+            spend_credit(
+                restored,
+                replayed,
+                &path,
+                deposit_hash,
+                pending.clone().into_stored(),
+                &protocol,
+                directory.as_deref(),
+            );
+        }
+    }
+}
+
+fn check_spend(
+    tx: &ZkTransaction,
+    frame: &FrameEnvelope,
+    block: &zk_os_forward_system_0_5_6::run::output::BlockOutput,
+) {
+    let [(index, id, fee)] = block.frame_fee_payments.as_slice() else {
+        panic!("expected a single Frame charge");
+    };
+    assert_eq!(*index, 0);
+    assert_eq!(id, tx.hash());
+    assert_eq!(Address::from(fee.payer().to_be_bytes::<20>()), tx.signer());
+    let receipt = block.tx_results[0].as_ref().unwrap();
+    assert_eq!(
+        frame.charged_fee(BASE_FEE, receipt.gas_used),
+        Some(fee.base() + fee.tip())
+    );
+    let (gas, tip) = if tx.signer() == PAYER {
+        (791_507, 5_000)
+    } else {
+        (1_034_203, 0)
+    };
+    assert_eq!(receipt.gas_used, gas);
+    assert_eq!(fee.tip(), U256::from(tip) * U256::from(receipt.gas_used));
+    assert_eq!(fee.base() + fee.tip() + fee.refund(), fee.reserved());
+    assert_eq!(
+        fee.base(),
+        U256::from(receipt.gas_used) * U256::from(BASE_FEE)
+    );
+    if tx.signer() == PAYER {
+        assert_eq!(tx.value(), U256::from(PAYMENT));
+        assert!(receipt.l2_to_l1_logs.is_empty());
+        return;
+    }
+    assert_eq!(tx.signer(), WITHDRAWER);
+    assert_eq!(tx.value(), U256::from(WITHDRAWAL));
+    let [message] = receipt.l2_to_l1_logs.as_slice() else {
+        panic!("expected a single L2 to L1 withdrawal");
+    };
+    assert_eq!(message.log.tx_number_in_block, 0);
+    assert_eq!(
+        message.log.sender,
+        address!("0000000000000000000000000000000000008008")
+    );
+    assert_eq!(
+        message.log.key,
+        address!("000000000000000000000000000000000001000d").into_word()
+    );
+    assert_eq!(
+        message.log.value,
+        keccak256(message.preimage.as_ref().unwrap())
+    );
+    assert_eq!(
+        message.log.value,
+        b256!("108a14693df26b18664bb53f29f026465aadd1b83e3563d22dea91f82d66c228")
+    );
+}
+
+fn signed_frame(name: &str, sender: Address, id: B256) -> ZkTransaction {
+    let signed = std::fs::read_to_string(fixture(name)).unwrap();
+    let frame = FrameEnvelope::parse_general(signed.trim().parse().unwrap()).unwrap();
+    let tx = ZkEnvelope::L2(L2Envelope::Frame(frame))
+        .try_into_recovered()
+        .unwrap();
+    assert_eq!(tx.signer(), sender);
+    assert_eq!(*tx.hash(), id);
+    tx
+}
+
+fn priority(id: u64, origin: B256, to: Address, value: u64) -> ZkTransaction {
+    let log = event(&format!("priority-{id}.json"));
+    assert_eq!(log.transaction_hash, Some(origin));
+    assert_eq!(log.block_number, Some(158 + id));
+    let request = NewPriorityRequest::decode_log(&log.inner).unwrap().data;
+    assert_eq!(request.transaction.to, U256::from_be_slice(to.as_slice()));
+    assert_eq!(request.transaction.value, U256::from(value));
+    assert_eq!(request.txId, U256::from(id));
+    assert_eq!(
+        request.transaction.reserved[0],
+        request.transaction.value + request.transaction.maxFeePerGas * request.transaction.gasLimit
+    );
+    assert!(request.factoryDeps.is_empty());
+    let hash = request.txHash;
+    let entry = L1PriorityEnvelope::try_from(request).unwrap();
+    assert_eq!(entry.priority_id(), id);
+    assert_eq!(*entry.hash(), hash);
+    ZkTransaction::from(entry)
+}
+
+// The two independent first-use signatures belong to different deterministic
+// test wallets. Fund each from its own priority request, never a state override.
+fn spend_credit(
+    mut state: MemoryStateHistory,
+    mut record: ReplayRecord,
+    path: &std::path::Path,
+    mut previous_hash: B256,
+    mut parent: StoredBatchInfo,
+    protocol: &ProtocolSemanticVersion,
+    directory: Option<&std::path::Path>,
+) {
+    let implementation = address!("a0dd91464fa6603deb78245996041a6decdad8fb");
+    let receiver = address!("aaaa000000000000000000000000000000000070");
+    assert!(state.view.get_account(implementation).is_none());
+    assert_eq!(state.view.balance(receiver), U256::ZERO);
+    assert_eq!(state.view.balance(WITHDRAWER), U256::ZERO);
+    let deploy = priority(
+        4,
+        b256!("bc6e999ce31e6ec391b506ff27ff4deb067866cc8b5bfcf6be6db9902d013be3"),
+        address!("4e59b44847b379578588920ca78fbf26c0b4956c"),
+        0,
+    );
+    let payment = signed_frame(
+        "payment.hex",
+        PAYER,
+        b256!("cd694101f6f3e2c68e337c7f0507b835e34f0f7208ca05dacfd90c137a3a0ac6"),
+    );
+    let funding = priority(
+        5,
+        b256!("7c7e2333cac28fe6170f173fcc0ea5af777c41fbb783125afc7e84942acc6586"),
+        WITHDRAWER,
+        CREDIT,
+    );
+    let withdrawal = signed_frame(
+        "withdrawal.hex",
+        WITHDRAWER,
+        b256!("c0950f66014e7f97887cbfa82d2d47aac662dc507d41e2fe68ad9355da177197"),
+    );
+    let open = || MerkleTree::new(RocksDBWrapper::new(path).unwrap()).unwrap();
+    for tx in [deploy, payment, funding, withdrawal] {
+        let n = record.block_context.block_number + 1;
+        record.previous_block_timestamp = record.block_context.timestamp;
+        record.block_context.block_number = n;
+        record.block_context.timestamp += 5;
+        record.block_context.block_hashes = record.block_context.block_hashes.push(previous_hash);
+        record.block_context.eip1559_basefee = U256::from(BASE_FEE);
+        let priority = matches!(tx.envelope(), ZkEnvelope::L1(_));
+        record.transactions = vec![tx];
+        state.block_range = (n - 1)..=(n - 1);
+        let replay: ReplayRecord =
+            serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
         assert_eq!(
-            restored.view.balance(recipient),
-            U256::from(2_000_000_000_000_000_000u64)
+            replay.transactions[0].storage_bytes(),
+            record.transactions[0].storage_bytes()
         );
+        let input = run(&replay, open(), &state);
+        if priority {
+            assert_eq!(
+                input.priority_operations_hash,
+                keccak256([keccak256([]).0, record.transactions[0].hash().0].concat())
+            );
+        }
+        assert_eq!((input.chain_id, input.sl_chain_id), (L2, L1));
+        assert_eq!(input.number_of_layer1_txs, u64::from(priority));
+        assert_eq!(input.number_of_layer2_txs, u64::from(!priority));
+        let (sealed, _) = input
+            .seal_syscoin_poda_batch(&parent, n, n..=n, protocol, L2, L1)
+            .unwrap();
+        save_witness(directory, &input);
+        parent = sealed.into_stored();
+        let (block_hash, writes) = forward(&replay, &mut state.view);
+        previous_hash = block_hash;
+        open().extend(&writes).unwrap();
+        match n {
+            3 => {
+                assert_eq!(
+                    state
+                        .view
+                        .get_account(implementation)
+                        .unwrap()
+                        .observable_bytecode_hash
+                        .as_u8_array(),
+                    b256!("26d57fbb680f28dfd35f2521feb693d0a31491719ce0b78082239c2c1b59d9f6").0
+                );
+                assert_eq!(state.view.balance(PAYER), U256::from(CREDIT));
+            }
+            4 => {
+                assert_eq!(state.view.balance(receiver), U256::from(PAYMENT));
+                assert_eq!(state.view.nonce(PAYER), Some(2));
+                assert_eq!(
+                    state.view.balance(PAYER),
+                    U256::from(CREDIT - PAYMENT - 791_507 * (BASE_FEE + 5_000))
+                );
+                assert_eq!(state.view.balance(WITHDRAWER), U256::ZERO);
+            }
+            5 => assert_eq!(state.view.balance(WITHDRAWER), U256::from(CREDIT)),
+            6 => {
+                assert_eq!(state.view.nonce(WITHDRAWER), Some(2));
+                assert_eq!(
+                    state.view.balance(WITHDRAWER),
+                    U256::from(CREDIT - WITHDRAWAL - 1_034_203 * BASE_FEE)
+                );
+            }
+            _ => unreachable!(),
+        }
     }
 }
