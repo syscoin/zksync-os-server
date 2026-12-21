@@ -2,7 +2,7 @@ use super::*;
 use alloy::primitives::b256;
 use alloy::sol_types::SolEvent;
 use zksync_os_contract_interface::{
-    IL1GenesisUpgrade::GenesisUpgrade, IMailbox::NewPriorityRequest,
+    IL1GenesisUpgrade::GenesisUpgrade, IMailbox::NewPriorityRequest, L2CanonicalTransaction,
 };
 use zksync_os_storage_api::ViewState;
 use zksync_os_types::{
@@ -12,7 +12,13 @@ use zksync_os_types::{
 const PAYER: Address = address!("a1c91592efdfa6be5ca898ad13874ee9dd0cca3b");
 const WITHDRAWER: Address = address!("0d30e985610674a195dc4c3ef9acce011cc18d38");
 const PAYMENT: u64 = 12_345;
-const CREDIT: u64 = 2_000_000_000_000_000_000;
+const PRINCIPAL: u64 = 2_000_000_000_000_000_000;
+const DEPOSIT_GAS_LIMIT: u64 = 2_500_000;
+const DEPOSIT_GAS_USED: u64 = 348_000;
+const DEPOSIT_GAS_PRICE: u64 = 375_000_000;
+// SYSCOIN: The UI sends unused priority gas to the L2 recipient. Only
+// the executed portion is charged against the prepaid amount.
+const CREDIT: u64 = PRINCIPAL + (DEPOSIT_GAS_LIMIT - DEPOSIT_GAS_USED) * DEPOSIT_GAS_PRICE;
 const BASE_FEE: u64 = 1_000;
 const WITHDRAWAL: u64 = 1_000_000_000_000_000_000;
 
@@ -68,9 +74,13 @@ fn forward(record: &ReplayRecord, view: &mut MemoryStateView) -> (B256, Vec<Tree
     {
         check_spend(tx, frame, &output);
     }
-    for result in output.tx_results {
+    for (tx, result) in record.transactions.iter().zip(output.tx_results) {
+        let receipt = result.unwrap();
+        if matches!(tx.envelope(), ZkEnvelope::L1(_)) && tx.value() == U256::from(PRINCIPAL) {
+            assert_eq!(receipt.gas_used, DEPOSIT_GAS_USED);
+        }
         assert!(matches!(
-            result.unwrap().execution_result,
+            receipt.execution_result,
             ExecutionResult::Success(_)
         ));
     }
@@ -221,18 +231,10 @@ async fn replay_deposit(spend: bool) {
             assert_eq!(
                 log.transaction_hash,
                 Some(b256!(
-                    "9f264a62998b3068cc77fdc6f8c4eeca7bff3529b5a17c84e833f8c95ec8f973"
+                    "37cedfbdd086ed51f761633c30ac903d760d6c8ef10640a1405bdcc0db9dff7e"
                 ))
             );
-            assert_eq!(
-                request.transaction.to,
-                U256::from_be_slice(PAYER.as_slice())
-            );
-            assert_eq!(request.transaction.value, U256::from(CREDIT));
-            assert_eq!(
-                request.transaction.reserved[0],
-                U256::from(2_001_125_000_000_000_000u64)
-            );
+            check_deposit(&request.transaction, PAYER);
         } else {
             assert_eq!(request.transaction.value, U256::ZERO);
         }
@@ -256,7 +258,7 @@ async fn replay_deposit(spend: bool) {
 
     assert_eq!(
         original.batch_public_input_hash,
-        b256!("d0d0065537e27d4b6a3e98e8f6f9e6b6c2a42c238c709ee6949a3d030af7b4c0")
+        b256!("27255cfe343c50d9482f4c514276095fa6495c2f4d07744a2bca526aa997433a")
     );
     drop(state);
     drop(record);
@@ -391,6 +393,21 @@ fn signed_frame(name: &str, sender: Address, id: B256) -> ZkTransaction {
     tx
 }
 
+fn check_deposit(tx: &L2CanonicalTransaction, recipient: Address) {
+    let destination = U256::from_be_slice(recipient.as_slice());
+    assert_eq!(tx.to, destination);
+    assert_eq!(tx.value, U256::from(PRINCIPAL));
+    assert!(tx.data.is_empty());
+    assert_eq!(tx.gasLimit, U256::from(DEPOSIT_GAS_LIMIT));
+    assert_eq!(tx.gasPerPubdataByteLimit, U256::from(800));
+    assert_eq!(tx.maxFeePerGas, U256::from(DEPOSIT_GAS_PRICE));
+    assert_eq!(
+        tx.reserved[0],
+        U256::from(PRINCIPAL + DEPOSIT_GAS_LIMIT * DEPOSIT_GAS_PRICE)
+    );
+    assert_eq!(tx.reserved[1], destination);
+}
+
 fn priority(id: u64, origin: B256, to: Address, value: u64) -> ZkTransaction {
     let log = event(&format!("priority-{id}.json"));
     assert_eq!(log.transaction_hash, Some(origin));
@@ -398,6 +415,9 @@ fn priority(id: u64, origin: B256, to: Address, value: u64) -> ZkTransaction {
     let request = NewPriorityRequest::decode_log(&log.inner).unwrap().data;
     assert_eq!(request.transaction.to, U256::from_be_slice(to.as_slice()));
     assert_eq!(request.transaction.value, U256::from(value));
+    if id == 5 {
+        check_deposit(&request.transaction, to);
+    }
     assert_eq!(request.txId, U256::from(id));
     assert_eq!(
         request.transaction.reserved[0],
@@ -440,9 +460,9 @@ fn spend_credit(
     );
     let funding = priority(
         5,
-        b256!("7c7e2333cac28fe6170f173fcc0ea5af777c41fbb783125afc7e84942acc6586"),
+        b256!("627d37085988bc29da9e8afcd6b65ccd289891812c91ef446ee8130f39b26752"),
         WITHDRAWER,
-        CREDIT,
+        PRINCIPAL,
     );
     let withdrawal = signed_frame(
         "withdrawal.hex",

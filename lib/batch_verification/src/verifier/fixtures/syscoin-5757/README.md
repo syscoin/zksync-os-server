@@ -7,22 +7,31 @@ The public NEVM genesis check in the node remains mandatory.
 
 ## Reproduce the inputs
 
-Use Syscoin Era contracts at `70f0cf3eb0577b99e77a6d1d14607af5cb2513b7`.
+Use Syscoin Era contracts at `0f16ce3e602b13c69a86c12a8edef85902f7d9b3`.
 Follow `tools/zksync-os-genesis-gen/qualification/README.md` with
 `--syscoin-direct-5757`. The unmodified genesis file has SHA-256
 `8f9777759c12a8410299de96a239f4da09772136c3022c6e6a7abada99013c16`.
 The selected 5757-v33.2 profile has SHA-256
-`f0fd462b7b34f013edd5ccdad4e7ad92728de6fb787be8e7627dbd97a83766e2`.
+`701d60562c8984b1d8fc64fdfee965e5931d4ec7496267928ec83f77d272cff9`.
 
 The upgrade and first three zero-value requests come from the isolated
 `l1-contracts/test/gkr-settlement/registration.py` rehearsal. For the fourth
 request the local test payer called Bridgehub `requestL2TransactionDirect`
 to transfer 2 SYS to the reference Pali sender, with empty calldata, no factory
-dependencies, 3,000,000 L2 gas and 800 gas per pubdata byte. At 10 gwei on the
-parent, the base cost added 0.001125 SYS. The first five captures are unmodified
-log objects from this run. A new deployment can produce different hashes and
-addresses. Check the registration and the matching transaction receipts before
-refreshing these files.
+dependencies, 2,500,000 L2 gas and 800 gas per pubdata byte. Both funded requests
+use the L2 recipient as the refund address. On the local parent, the UI generated
+the same calldata and value through both wallet interfaces. An unlocked Anvil
+account submitted those bytes as a legacy transaction at 10 gwei. This checks
+the Bridgehub call. NEVM Frame submission still requires a separate test.
+
+Each deposit prepaid 0.0009375 SYS at 375,000,000 wei per unit of L2 gas.
+Each request used 348,000 gas. The 0.000807 SYS refund and the 2 SYS
+principal together credited 2.000807 SYS. The transaction value on the parent
+was 2.0009375 SYS before the separate parent execution fee.
+
+All logs are from the same registration. A new deployment can produce different
+hashes and addresses. Check the registration and the matching transaction
+receipts before refreshing these files.
 
 ## Replay
 
@@ -45,10 +54,10 @@ from the recorded priority requests on the same registered diamond.
 | Batch | Input | Required result |
 | --- | --- | --- |
 | 1 | Genesis upgrade and settlement-chain setup | Parent 57 |
-| 2 | Requests 0 through 3 | Payment account credited 2 SYS |
+| 2 | Requests 0 through 3 | Payment account credited 2.000807 SYS |
 | 3 | Request 4 to the deterministic deployment factory | Reference implementation deployed at `0xa0dd91464fa6603deb78245996041a6decdad8fb` |
 | 4 | `payment.hex` | Recipient credited 12,345 wei, payer charged 4,749,042,000 wei |
-| 5 | Request 5 | Withdrawal account credited 2 SYS |
+| 5 | Request 5 | Withdrawal account credited 2.000807 SYS |
 | 6 | `withdrawal.hex` | One 1 SYS withdrawal message for chain 57 and a fee of 1,034,203,000 wei |
 
 Request 4 uses the 5757 bootstrap deployment calldata, a zero salt,
