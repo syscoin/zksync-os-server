@@ -13,13 +13,13 @@ Use a fresh database per v33 genesis. Both profiles use Ethereum JSON-RPC and th
 
 Build locally for the target architecture. Compose uses these local tags with pulling disabled.
 
-Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/9befd509a6505068d117fd0b1cd84b50e2e7b15a). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-9befd509a650` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
+Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/cdece2a96894df11ba9baa23ca2e1801058e8a08). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-cdece2a96894` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
 
 ### Frame fees
 
 Run the backend migrations before starting the v33 indexer and API. Upgrades need the nullable `transactions.frame_fee` column. Reindex historical Frame receipts where the original RPC data remains available. The v2 transaction list and detail views report the receipt's exact charge, asset and payer. An unknown transaction charge stays null.
 
-State changes count native payments from the retained system transfer logs in each canonical receipt. Reindex the logs as well as the fee fields when upgrading an existing staging database. Check that a payment appears once even when a trace repeats it, and that an earlier successful payment remains visible when a later Frame fails. Reconcile native balances against the actual fee payer. Prepaid tank charges use separate units.
+State changes count native payments from the retained system transfer logs in each canonical receipt. When upgrading a staging database, reindex the logs, fee fields and native balances for all receipt participants, including third-party payers. While a historical balance is loading, check the amount of the change and leave the absolute balances unknown. Check that a payment appears once even when a trace repeats it, and that an earlier successful payment remains visible when a later Frame fails. Reconcile native balances against the actual fee payer. Prepaid tank charges use separate units.
 
 Read `transaction_fees_by_asset` on the block list and detail endpoints. Each entry separates native SYS, a specific prepaid tank or unknown units. Check `estimated_fee_count` before reconciling a block. The compatibility field `transaction_fees` sums base units across assets and can include a gas-price estimate for historical Frames.
 

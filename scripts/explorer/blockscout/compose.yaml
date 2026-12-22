@@ -38,7 +38,7 @@ services:
       retries: 12
 
   backend:
-    image: local/zksys-blockscout:12.1.0-v33-9befd509a650
+    image: local/zksys-blockscout:12.1.0-v33-cdece2a96894
     pull_policy: never
     restart: unless-stopped
     stop_grace_period: 5m
