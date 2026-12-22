@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 interface MessageVm {
     function envBytes(string calldata key) external returns (bytes memory);
+    function envUint(string calldata key) external returns (uint256);
     function chainId(uint256) external;
     function etch(address, bytes calldata) external;
     function store(address, bytes32, bytes32) external;
@@ -13,13 +14,13 @@ interface MessageAccount {
 }
 
 contract PaliFrameMessageTest {
-    MessageVm private constant vm = MessageVm(address(uint160(uint256(keccak256("hevm cheat code")))));
-    MessageAccount private constant account = MessageAccount(0x5555555555555555555555555555555555555555);
-    bytes4 private constant MAGIC = MessageAccount.isValidSignature.selector;
+    MessageVm internal constant vm = MessageVm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    MessageAccount internal constant account = MessageAccount(0x5555555555555555555555555555555555555555);
+    bytes4 internal constant MAGIC = MessageAccount.isValidSignature.selector;
     bytes32 private digest;
     bytes private envelope;
 
-    function setUp() public {
+    function setUp() public virtual {
         bytes memory init = vm.envBytes("FRAME_IMPLEMENTATION_INIT");
         address implementation;
         assembly ("memory-safe") {
@@ -60,7 +61,35 @@ contract PaliFrameMessageTest {
         vm.store(address(account), bytes32(uint256(5)), bytes32(uint256(1)));
         require(account.isValidSignature(digest, envelope) != MAGIC, "two keys required");
         vm.store(address(account), bytes32(uint256(5)), bytes32(0));
-        vm.chainId(57);
+        vm.chainId(block.chainid == 57 ? 5757 : 57);
         require(account.isValidSignature(digest, envelope) != MAGIC, "wrong chain");
+    }
+}
+
+// The offline wallet fixture supplies the original 5757 smoke test. The
+// reference runner also executes those policy checks on each compiled profile.
+contract PaliFrameMessageParityTest is PaliFrameMessageTest {
+    struct Vector {
+        string label;
+        bytes32 root;
+        bytes32 digest;
+        bytes envelope;
+        bool valid;
+    }
+
+    function setUp() public override {
+        super.setUp();
+        vm.chainId(vm.envUint("FRAME_MESSAGE_CHAIN"));
+    }
+
+    function testWasmParity() public {
+        Vector[] memory vectors = abi.decode(vm.envBytes("FRAME_MESSAGE_CASES"), (Vector[]));
+        require(vectors.length != 0, "missing reference vectors");
+        for (uint256 i; i < vectors.length; ++i) {
+            Vector memory v = vectors[i];
+            vm.store(address(account), bytes32(0), v.root);
+            bytes4 result = account.isValidSignature{gas: 3_000_000}(v.digest, v.envelope);
+            require(result == (v.valid ? MAGIC : bytes4(0xffffffff)), v.label);
+        }
     }
 }

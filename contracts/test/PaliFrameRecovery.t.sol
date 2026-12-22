@@ -299,3 +299,74 @@ contract PaliFrameRecoveryTestQuorum is RecoveryFixture {
         checkState(2, next, T + 2 * (S + R));
     }
 }
+
+contract PaliFrameRecoveryTestFreshness is RecoveryFixture {
+    // Model the state left by ordinary transactions while the module waits.
+    // Keep the actual proxy, quorum, delay and recover callback in this test.
+    function advance(uint64 owner, uint64 approver) private {
+        put(0, keccak256(abi.encode("live owner", owner)));
+        put(1, bytes32((uint256(1) << 128) | owner));
+        if (approver != 0) {
+            put(5, keccak256(abi.encode("live approver", approver)));
+            uint256 config = uint256(vm.load(address(account), bytes32(uint256(6))));
+            put(6, bytes32((config & ~uint256(type(uint64).max)) | approver));
+        }
+    }
+
+    function stale(uint64 owner, uint64 approver) private {
+        start(approver != 0, false, 1);
+        bytes32 request = vote(ALICE, SALT);
+        uint96 ready = T + R + account.protectionDelay();
+        advance(owner, approver);
+        bytes32 ownerRoot = account.ownerCommitment();
+        bytes32 approvalRoot = account.approvalCommitment();
+        vm.warp(ready);
+        vm.expectRevert();
+        policy.execute(request);
+        checkState(1, request, ready);
+        require(account.ownerRotation() == owner && account.ownerCommitment() == ownerRoot);
+        require(account.approvalRotation() == approver && account.approvalCommitment() == approvalRoot);
+        require(policy.decisionAllowed(1, request, ready, false));
+    }
+
+    function testRejectEqualOwnerEvenWithAnotherCommitment() public {
+        stale(7, 0);
+    }
+
+    function testRejectOldOwnerWithCurrentApprover() public {
+        stale(8, 4);
+    }
+
+    function testRejectEqualApproverEvenWithAnotherCommitment() public {
+        stale(6, 5);
+    }
+
+    function testRejectOldApproverWithCurrentOwner() public {
+        stale(6, 6);
+    }
+
+    function testStaleRequestCanBeReplacedAfterExpiry() public {
+        stale(8, 6);
+        vm.warp(T + S + R + W);
+        bytes32 owner = keccak256("fresh owner");
+        bytes32 approver = keccak256("fresh approver");
+        vm.prank(ALICE);
+        policy.vote(owner, 10, approver, 8, 1, SALT);
+        bytes32 next = policy.proposalId(owner, 10, approver, 8, 1, SALT);
+        vm.warp(block.timestamp + S + R);
+        policy.execute(next);
+        require(account.ownerRotation() == 10 && account.ownerCommitment() == owner);
+        require(account.approvalRotation() == 8 && account.approvalCommitment() == approver);
+        require(account.recoveryEpoch() == 2 && account.recoveryModule() == address(policy));
+    }
+
+    function testInterveningRotationsBelowBothTargetsRemainRecoverable() public {
+        start(true, false, 1);
+        bytes32 request = vote(ALICE, SALT);
+        advance(6, 4);
+        vm.warp(T + S + R);
+        policy.execute(request);
+        require(account.ownerCommitment() == NEXT && account.ownerRotation() == 7);
+        require(account.approvalCommitment() == SECOND && account.approvalRotation() == 5);
+    }
+}

@@ -165,6 +165,9 @@ object "PaliFrameAccount" {
                 let spent := freezeUntil()
                 if gt(spent, timestamp()) { spent := timestamp() }
                 if or(iszero(lt(epoch, 0xffffffffffffffff)), iszero(lt(second, 0xffffffffffffffff))) { revert(0, 0) }
+                // During the recovery delay either role can rotate, including
+                // the key consenting in this transaction. Never rewind a derivation.
+                if iszero(gt(epoch, rotation())) { revert(0, 0) }
                 requireFresh(owner)
                 switch sload(5)
                 case 0 {
@@ -174,6 +177,7 @@ object "PaliFrameAccount" {
                 }
                 default {
                     // A recovery must keep both roles and the active protection policy.
+                    if iszero(gt(second, approvalRotation())) { revert(0, 0) }
                     requireFresh(approval)
                     if eq(approval, owner) { revert(0, 0) }
                     sstore(5, approval)
