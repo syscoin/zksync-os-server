@@ -7,6 +7,7 @@ on:
       - contracts/test/**
       - contracts/test-frame-account.sh
       - contracts/frame-bootstrap.py
+      - lib/batch_verification/src/verifier/fixtures/syscoin-5757/**
       - .github/workflows/native-frame-account.yml
   workflow_dispatch:
 
@@ -42,12 +43,23 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: syscoin/pali-wallet
-          ref: e341791f99080b86a59f928cc56fe254829925b6
+          ref: 07d51234c16e7a579540f88d3a2209d16563c3f4
           path: reference-wallet
           persist-credentials: false
           sparse-checkout: |
             scripts/shrincs-dev
             source/wallet
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: syscoin/go-ethereum
+          ref: 6156bc8fbd660e7b10e24b7c370723bf09193f0b
+          path: reference-sysgeth
+          persist-credentials: false
+          sparse-checkout: crypto/shrincs
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.4'
+          cache: false
       - name: Execute Pali transactions on the pinned Ethereum reference VM
         run: |
           export SOLC="$RUNNER_TEMP/solc-0.8.28"
@@ -75,6 +87,10 @@ jobs:
           python3 contracts/frame-bootstrap.py --solc "$SOLC" > "$RUNNER_TEMP/frame-bootstrap.json"
           test "$(jq -r '.perAccount.frameAccount.initCodePrefix' "$RUNNER_TEMP/frame-bootstrap.json")" = "$(cat "$RUNNER_TEMP/account-template.hex")"
           echo "471248bb6f7a0cc5c3411674c2ba3ada21756064d00a73bac4db0d1012f7c746  $RUNNER_TEMP/frame-bootstrap.json" | sha256sum --check
+          registered=lib/batch_verification/src/verifier/fixtures/syscoin-5757
+          jq -e --slurpfile expected "$registered/account.json" \
+            '(.sharedDeployments.frameAccountImplementation | del(.initCode)) == $expected[0]' \
+            "$RUNNER_TEMP/frame-bootstrap.json"
           for chain in 57 5700; do
             python3 contracts/frame-bootstrap.py --chain-id "$chain" --solc "$SOLC" > "$RUNNER_TEMP/nevm-$chain.json"
           done
@@ -85,7 +101,13 @@ jobs:
           test -n "$FRAME_MESSAGE_VECTOR"
           export FRAME_MESSAGE_VECTOR
           contracts/test-frame-account.sh
-          node contracts/test/check-frame-messages.mjs "$RUNNER_TEMP" reference-wallet
+          node contracts/test/check-frame-messages.mjs "$RUNNER_TEMP" reference-wallet "$RUNNER_TEMP/messages.json"
+          (
+            cd reference-sysgeth
+            export GOPROXY=off GOTOOLCHAIN=local
+            go test -mod=readonly ./crypto/shrincs
+            go run -mod=readonly "$GITHUB_WORKSPACE/contracts/test/check-frame-messages.go" "$RUNNER_TEMP/messages.json"
+          )
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy > "$RUNNER_TEMP/native-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/native-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-node-fixture.json"
@@ -106,7 +128,8 @@ jobs:
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-priced-value-5757 > "$RUNNER_TEMP/5757-frames.json"
           EELS_CHAIN_ID=5757 contracts/test/eels/run.sh "$RUNNER_TEMP/5757-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/5757-node-fixture.json"
           echo "20fe22514236d9f9e715dac5543c13f3b2e96a2b0a5776f2d2e539dd41275774  $RUNNER_TEMP/5757-node-fixture.json" | sha256sum --check
-          for role in owner approver birth replace retire-solo retire-dual required-solo freeze-only timeout-solo timeout-dual; do
+          jq -er '.transactions[0].raw' "$RUNNER_TEMP/5757-node-fixture.json" | cmp - "$registered/payment.hex"
+          for role in owner approver notice-approver birth replace retire-solo retire-dual required-solo freeze-only timeout-solo timeout-dual; do
             fixture="$RUNNER_TEMP/guardian-$role.json"
             node reference-wallet/scripts/shrincs-dev/eip8141-guardian-fixture.mjs \
               "$RUNNER_TEMP/account-template.hex" "$role" reference > "$fixture"

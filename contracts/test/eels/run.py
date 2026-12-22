@@ -100,8 +100,9 @@ def check_guardian(fixture, state, env, sender, guardian, module, recipient):
     assert address(fixture["accountModule"]) == module and address(fixture["recipient"]) == recipient
     scenario = fixture["scenario"]
     required_dual = scenario in ("owner", "approver")
-    protected = scenario in ("retire-dual", "timeout-dual", "freeze-only", "replace")
+    protected = scenario in ("notice-approver", "retire-dual", "timeout-dual", "freeze-only", "replace")
     labels = {
+        "notice-approver": "enable-at-birth vote queue-payment approve queue release",
         "birth": "enable-at-birth queue-payment cancel queue-recovery recovery-only vote recover ordinary-again",
         "replace": "enable-at-birth queue-payment freeze replace queue release",
         "retire-solo": "enable-at-birth vote retire ordinary-again",
@@ -220,7 +221,12 @@ def check_guardian(fixture, state, env, sender, guardian, module, recipient):
             if label == "approve":
                 assert before[6] >> 241 == 1 and ready <= when < ready + RECOVERY_WINDOW
                 second = tx.frames[-2].data[:4] == keccak256(b"rotateApproval(bytes32)")[:4]
-                assert second == (scenario == "approver")
+                assert second == (scenario in ("approver", "notice-approver"))
+                if scenario == "notice-approver":
+                    assert when == ready and before[7] and before[8] < ready
+                    assert (before[1] & (2**64 - 1), before[6] & (2**64 - 1)) == (2, 0)
+                    assert tx.frames[-2].data[4:] == unhex(fixture["consentSuccessor"])
+                    assert int(fixture["consentSuccessor"], 16) not in (0, before[5], approval)
                 rejected(i, entry["raw"], ready + RECOVERY_WINDOW)
             elif ready:
                 assert when < ready
@@ -297,10 +303,17 @@ def check_guardian(fixture, state, env, sender, guardian, module, recipient):
         if label in ("freeze", "refreeze"):
             assert slot(7) == slot(8) == 0
             assert slot(int.from_bytes(keccak256(word(before[4]) + word(7)), "big"), module) == 1
+        if label == "queue-payment" and scenario == "notice-approver":
+            assert when < ready and not before[7] and slot(7)
+            assert slot(1) & (2**64 - 1) == 2 and slot(0) != before[0]
+            assert slot(5) == before[5] and slot(6) == before[6]
         if label == "during-notice":
             assert when < ready and not freeze_until and int(entry["paid"]) == 17
         if label == "vote":
             assert epoch == slot(4)
+            if scenario == "notice-approver":
+                assert (before[1] & (2**64 - 1), before[6] & (2**64 - 1)) == (1, 0)
+                assert (rotation, index) == (3, 2)
             if scenario == "timeout-dual":
                 assert before[7] and before[8] > when and not freeze_until
             assert slot(2, module) == int.from_bytes(guardian, "big")

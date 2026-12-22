@@ -15,7 +15,7 @@ hash=$(cast keccak "$(cat "$work/template.hex")")
 node "$scripts/eip8141-native-account-fixture.mjs" "$work/template.hex" "$hash" --proxy > "$work/frames.json"
 contracts/test/eels/run.sh "$work/frames.json" "$scripts/private-signer.wasm" "$work/native-node-fixture.json"
 
-for role in owner approver birth replace retire-solo retire-dual required-solo freeze-only timeout-solo timeout-dual; do
+for role in owner approver notice-approver birth replace retire-solo retire-dual required-solo freeze-only timeout-solo timeout-dual; do
   node "$scripts/eip8141-guardian-fixture.mjs" "$work/template.hex" "$role" reference > "$work/$role.json"
   EELS_CHAIN_ID=5757 contracts/test/eels/run.sh "$work/$role.json" "$scripts/private-signer.wasm"
 done
@@ -35,7 +35,7 @@ two direct payments, a revert and a forwarded payment.
 | `--proxy-priced-value` | 31337 | `native-frame-priced-value-fixture` |
 | `--proxy-priced-value-5757` | 5757 | `native-frame-5757-fixture` |
 
-The ten Guardian scenarios check 86 signed transactions against the proxy and
+The eleven Guardian scenarios check 92 signed transactions against the proxy and
 a preinstalled one-of-one recovery module. The fixture uses a 60-second
 recovery delay, a 3,600-second recovery window and a two-day spending delay
 when enabled. The threshold vote starts both delays in sequence. A vote alone
@@ -44,6 +44,7 @@ leaves payments and the existing queue intact.
 | Scenario | What the reference VM checks |
 | --- | --- |
 | `owner`, `approver` | Each surviving key separately completes required recovery. The proxy emits approval and recovery in the same receipt and installs the proposed keys. The guardian alone cannot finish. |
+| `notice-approver` | During notice, a signed queue advances the owner. Approver consent at readiness installs both same-seed replacements two rotations ahead of their vote-time counters. The new keys queue and release a payment. |
 | `required-solo` | The regular account pays during notice. Its owner completes recovery and the module detaches. |
 | `timeout-solo`, `timeout-dual` | Guardian-only completion fails one second early, succeeds at readiness and fails at expiry. Recovery clears an outstanding payment. |
 | `retire-solo`, `retire-dual` | All spending keys together can immediately decline a named request. Declining removes recovery and preserves any spending protection. |

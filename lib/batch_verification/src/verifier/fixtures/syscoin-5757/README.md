@@ -55,10 +55,10 @@ from the recorded priority requests on the same registered diamond.
 | --- | --- | --- |
 | 1 | Genesis upgrade and settlement-chain setup | Parent 57 |
 | 2 | Requests 0 through 3 | Payment account credited 2.000807 SYS |
-| 3 | Request 4 to the deterministic deployment factory | Reference implementation deployed at `0xa0dd91464fa6603deb78245996041a6decdad8fb` |
-| 4 | `payment.hex` | Recipient credited 12,345 wei, payer charged 4,749,042,000 wei |
+| 3 | Request 4 to the deterministic deployment factory | Reference implementation deployed at `0x71e9258f6075db445bb4efef14c1336610e0d0c3` |
+| 4 | `payment.hex` | Recipient credited 12,345 wei, payer charged 4,749,288,000 wei |
 | 5 | Request 5 | Withdrawal account credited 2.000807 SYS |
-| 6 | `withdrawal.hex` | One 1 SYS withdrawal message for chain 57 and a fee of 1,034,203,000 wei |
+| 6 | `withdrawal.hex` | One 1 SYS withdrawal message for chain 57 and a fee of 1,034,256,000 wei |
 
 Request 4 uses the 5757 bootstrap deployment calldata, a zero salt,
 10,000,000 L2 gas, 800 gas per pubdata byte and zero call value. Its
@@ -68,14 +68,23 @@ implementation initially has no code. The L2 test sets a base fee of
 1,000 wei per gas for batches 3 through 6 and zero pubdata price.
 The ordinary payment tips 5,000 wei per gas. The withdrawal tips zero.
 
-The first payment is the first signed transaction from the
-[Server wallet export](https://github.com/syscoin/zksync-os-server/actions/runs/50598159261)
-with SHA-256 `2a0da0d50310c037950126491bb68cc523fb745d63b2ec04bf8e7cf106c056c8`.
-The withdrawal is an earlier isolated Pali browser fixture for a native
-InteropCenter transfer to `0x4747474747474747474747474747474747474747` on 57.
-Its message preimage must hash to
-`108a14693df26b18664bb53f29f026465aadd1b83e3563d22dea91f82d66c228`.
-These signed test vectors are for offline replay only.
+The account test workflow regenerates the chain 5757 manifest and compares
+its implementation address, deployment salt, initialization hash and runtime
+hash with `account.json`. The registered replay checks the deployment request
+and the code actually installed. Updating the account requires new deposit
+destinations, signed transactions and guest statements together.
+
+Both signed inputs use [Pali e341791f](https://github.com/syscoin/pali-wallet/commit/e341791f99080b86a59f928cc56fe254829925b6).
+The payment must equal the first transaction in the workflow's
+`--proxy-priced-value-5757` export, byte for byte. The withdrawal uses
+the Pali stateless fixture signer with a separate test owner, the same first-use
+template and a native InteropCenter transfer to
+`0x4747474747474747474747474747474747474747` on 57. Its message preimage hashes to
+`de0d8504651ff8d42fb94059d6cdd8cce450c8eab7725787e6a7be6e6c4af2ab`.
+Both keys are public test material. Never fund these accounts on live networks.
+
+The previous isolated registration is available in [Server f4b3b94a](https://github.com/syscoin/zksync-os-server/tree/f4b3b94a866c3989880facaaaf583b0e54343a2b/lib/batch_verification/src/verifier/fixtures/syscoin-5757).
+Its claims and restart records do not apply to this registration.
 
 Run the extended test with the release host's 5757 feature. The basic
 deposit test can pass on a host that cannot process either Frame.

@@ -9,8 +9,8 @@ use zksync_os_types::{
     FrameEnvelope, L1PriorityEnvelope, L1UpgradeEnvelope, L2Envelope, ZkEnvelope,
 };
 
-const PAYER: Address = address!("a1c91592efdfa6be5ca898ad13874ee9dd0cca3b");
-const WITHDRAWER: Address = address!("0d30e985610674a195dc4c3ef9acce011cc18d38");
+const PAYER: Address = address!("abc253229128422c5584555a9aa1a330faf96dc8");
+const WITHDRAWER: Address = address!("f93e378eef420171957ef7b73cb38d7aca09c25b");
 const PAYMENT: u64 = 12_345;
 const PRINCIPAL: u64 = 2_000_000_000_000_000_000;
 const DEPOSIT_GAS_LIMIT: u64 = 2_500_000;
@@ -20,6 +20,8 @@ const DEPOSIT_GAS_PRICE: u64 = 375_000_000;
 // the executed portion is charged against the prepaid amount.
 const CREDIT: u64 = PRINCIPAL + (DEPOSIT_GAS_LIMIT - DEPOSIT_GAS_USED) * DEPOSIT_GAS_PRICE;
 const BASE_FEE: u64 = 1_000;
+const PAYMENT_GAS_USED: u64 = 791_548;
+const WITHDRAWAL_GAS_USED: u64 = 1_034_256;
 const WITHDRAWAL: u64 = 1_000_000_000_000_000_000;
 
 const DIAMOND: Address = address!("d24bff6d38ab1cdfa562757eee7f79444edb8c86");
@@ -231,7 +233,7 @@ async fn replay_deposit(spend: bool) {
             assert_eq!(
                 log.transaction_hash,
                 Some(b256!(
-                    "37cedfbdd086ed51f761633c30ac903d760d6c8ef10640a1405bdcc0db9dff7e"
+                    "efadc4005b8170f8969c7eae1de4ecb35f5a99dfad59e82dad7808591dd49b1d"
                 ))
             );
             check_deposit(&request.transaction, PAYER);
@@ -258,7 +260,7 @@ async fn replay_deposit(spend: bool) {
 
     assert_eq!(
         original.batch_public_input_hash,
-        b256!("27255cfe343c50d9482f4c514276095fa6495c2f4d07744a2bca526aa997433a")
+        b256!("8b53e8094873412870ed77e937f6210a063855d326e4d9fa047ea396b9152937")
     );
     drop(state);
     drop(record);
@@ -342,9 +344,9 @@ fn check_spend(
         Some(fee.base() + fee.tip())
     );
     let (gas, tip) = if tx.signer() == PAYER {
-        (791_507, 5_000)
+        (PAYMENT_GAS_USED, 5_000)
     } else {
-        (1_034_203, 0)
+        (WITHDRAWAL_GAS_USED, 0)
     };
     assert_eq!(receipt.gas_used, gas);
     assert_eq!(fee.tip(), U256::from(tip) * U256::from(receipt.gas_used));
@@ -378,7 +380,7 @@ fn check_spend(
     );
     assert_eq!(
         message.log.value,
-        b256!("108a14693df26b18664bb53f29f026465aadd1b83e3563d22dea91f82d66c228")
+        b256!("de0d8504651ff8d42fb94059d6cdd8cce450c8eab7725787e6a7be6e6c4af2ab")
     );
 }
 
@@ -408,6 +410,12 @@ fn check_deposit(tx: &L2CanonicalTransaction, recipient: Address) {
     assert_eq!(tx.reserved[1], destination);
 }
 
+// Native account CI compares this fixture with the freshly compiled 5757
+// manifest. The host must deploy that exact code from a real priority request.
+fn account_profile() -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(fixture("account.json")).unwrap()).unwrap()
+}
+
 fn priority(id: u64, origin: B256, to: Address, value: u64) -> ZkTransaction {
     let log = event(&format!("priority-{id}.json"));
     assert_eq!(log.transaction_hash, Some(origin));
@@ -415,7 +423,21 @@ fn priority(id: u64, origin: B256, to: Address, value: u64) -> ZkTransaction {
     let request = NewPriorityRequest::decode_log(&log.inner).unwrap().data;
     assert_eq!(request.transaction.to, U256::from_be_slice(to.as_slice()));
     assert_eq!(request.transaction.value, U256::from(value));
-    if id == 5 {
+    if id == 4 {
+        let account = account_profile();
+        let (salt, init) = request.transaction.data.split_at(32);
+        let expected_salt: B256 = serde_json::from_value(account["salt"].clone()).unwrap();
+        let init_hash: B256 = serde_json::from_value(account["initCodeHash"].clone()).unwrap();
+        assert_eq!(B256::from_slice(salt), expected_salt);
+        assert_eq!(keccak256(init), init_hash);
+        assert_eq!(request.transaction.gasLimit, U256::from(10_000_000));
+        assert_eq!(request.transaction.gasPerPubdataByteLimit, U256::from(800));
+        assert_eq!(
+            request.transaction.maxFeePerGas,
+            U256::from(DEPOSIT_GAS_PRICE)
+        );
+    } else {
+        assert_eq!(id, 5);
         check_deposit(&request.transaction, to);
     }
     assert_eq!(request.txId, U256::from(id));
@@ -442,32 +464,34 @@ fn spend_credit(
     protocol: &ProtocolSemanticVersion,
     directory: Option<&std::path::Path>,
 ) {
-    let implementation = address!("a0dd91464fa6603deb78245996041a6decdad8fb");
+    let account = account_profile();
+    let implementation: Address = serde_json::from_value(account["address"].clone()).unwrap();
+    let runtime_hash: B256 = serde_json::from_value(account["runtimeHash"].clone()).unwrap();
     let receiver = address!("aaaa000000000000000000000000000000000070");
     assert!(state.view.get_account(implementation).is_none());
     assert_eq!(state.view.balance(receiver), U256::ZERO);
     assert_eq!(state.view.balance(WITHDRAWER), U256::ZERO);
     let deploy = priority(
         4,
-        b256!("bc6e999ce31e6ec391b506ff27ff4deb067866cc8b5bfcf6be6db9902d013be3"),
+        b256!("e3c461e7bb9cac803f728a840bc63bb340eda536f4971c2b2ea6627ad20b7e0e"),
         address!("4e59b44847b379578588920ca78fbf26c0b4956c"),
         0,
     );
     let payment = signed_frame(
         "payment.hex",
         PAYER,
-        b256!("cd694101f6f3e2c68e337c7f0507b835e34f0f7208ca05dacfd90c137a3a0ac6"),
+        b256!("5269a0554cc45879e464bebef66aa19ccd8d107396f764d5f70dd492554300b2"),
     );
     let funding = priority(
         5,
-        b256!("627d37085988bc29da9e8afcd6b65ccd289891812c91ef446ee8130f39b26752"),
+        b256!("edeb5b853f4aa9c9075909bab30268e3636af3c20f50c2cffec4e20af9241bd1"),
         WITHDRAWER,
         PRINCIPAL,
     );
     let withdrawal = signed_frame(
         "withdrawal.hex",
         WITHDRAWER,
-        b256!("c0950f66014e7f97887cbfa82d2d47aac662dc507d41e2fe68ad9355da177197"),
+        b256!("3c76eb49b20ca229f6ce85f3fb9ec40aeaab8436fbe69bae55873d221bd80465"),
     );
     let open = || MerkleTree::new(RocksDBWrapper::new(path).unwrap()).unwrap();
     for tx in [deploy, payment, funding, withdrawal] {
@@ -513,7 +537,7 @@ fn spend_credit(
                         .unwrap()
                         .observable_bytecode_hash
                         .as_u8_array(),
-                    b256!("26d57fbb680f28dfd35f2521feb693d0a31491719ce0b78082239c2c1b59d9f6").0
+                    runtime_hash.0
                 );
                 assert_eq!(state.view.balance(PAYER), U256::from(CREDIT));
             }
@@ -522,7 +546,7 @@ fn spend_credit(
                 assert_eq!(state.view.nonce(PAYER), Some(2));
                 assert_eq!(
                     state.view.balance(PAYER),
-                    U256::from(CREDIT - PAYMENT - 791_507 * (BASE_FEE + 5_000))
+                    U256::from(CREDIT - PAYMENT - PAYMENT_GAS_USED * (BASE_FEE + 5_000))
                 );
                 assert_eq!(state.view.balance(WITHDRAWER), U256::ZERO);
             }
@@ -531,7 +555,7 @@ fn spend_credit(
                 assert_eq!(state.view.nonce(WITHDRAWER), Some(2));
                 assert_eq!(
                     state.view.balance(WITHDRAWER),
-                    U256::from(CREDIT - WITHDRAWAL - 1_034_203 * BASE_FEE)
+                    U256::from(CREDIT - WITHDRAWAL - WITHDRAWAL_GAS_USED * BASE_FEE)
                 );
             }
             _ => unreachable!(),
