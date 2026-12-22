@@ -13,7 +13,7 @@ Use a fresh database per v33 genesis. Both profiles use Ethereum JSON-RPC and th
 
 Build locally for the target architecture. Compose uses these local tags with pulling disabled.
 
-Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/a6cd4f111d8d0e811378038e20ccf44cabc8c945). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-a6cd4f111d8d` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
+Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/c25f7c7813457dc3aad97bd7104aeca5d9c021c4). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-c25f7c781345` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
 
 ### Frame fees
 
@@ -28,6 +28,8 @@ For a native no-blob Frame the API subtracts base fee times gas used from the re
 ### Frontend
 
 Run `./build-frontend.sh` with the same private repository access. It applies the fee display changes from the pinned backend revision to [Blockscout frontend v2.13.1](https://github.com/blockscout/frontend/tree/f06ca43cbb8fd68618e19e8cde710e61ffb0efbc) and verifies the complete Git tree before building. Keep the modified frontend private for staging. Confirm rights under the [upstream license](https://github.com/blockscout/frontend/blob/f06ca43cbb8fd68618e19e8cde710e61ffb0efbc/LICENSE) before distributing it or enabling public access.
+
+Advanced Filter shows each Frame fee in its receipt asset. A token transfer continuing the same transaction on the next page has no additional charge. The fee tooltip identifies the payer and the prepaid gas tank when available.
 
 Both profiles set `NEXT_PUBLIC_NETWORK_MULTIPLE_GAS_CURRENCIES=true` so the table heading allows each row to show its payment asset. Verify native SYS or TSYS, prepaid zkSYS with its gas tank, a separate payer and an unknown asset on the staging instance. Confirm a missing charge displays as unavailable and a known zero remains visible. Leave wallet submissions disabled during these checks.
 

@@ -38,7 +38,7 @@ services:
       retries: 12
 
   backend:
-    image: local/zksys-blockscout:12.1.0-v33-a6cd4f111d8d
+    image: local/zksys-blockscout:12.1.0-v33-c25f7c781345
     pull_policy: never
     restart: unless-stopped
     stop_grace_period: 5m
@@ -95,7 +95,7 @@ services:
       SMART_CONTRACT_VERIFIER__SOURCIFY__ENABLED: "false"
 
   frontend:
-    image: local/zksys-frontend:2.13.1-6023786e7922
+    image: local/zksys-frontend:2.13.1-dd58c807246c
     pull_policy: never
     restart: unless-stopped
     volumes:
