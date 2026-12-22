@@ -15,6 +15,10 @@ object "PaliFrameAccount" {
             if iszero(calldatasize()) { stop() }
             if callvalue() { revert(0, 0) }
             switch shr(224, calldataload(0))
+            case 0x1626ba7e { // isValidSignature(bytes32,bytes)
+                if validMessage() { answer(shl(224, 0x1626ba7e)) }
+                answer(shl(224, 0xffffffff))
+            }
             case 0x91ee7961 { answer(sload(0)) } // ownerCommitment()
             case 0xc5dbd5a7 { answer(rotation()) } // ownerRotation()
             case 0x3a5381b5 { answer(sload(2)) } // validator()
@@ -344,18 +348,142 @@ object "PaliFrameAccount" {
                 }
                 if and(dual, eq(calldataload(80), calldataload(192))) { revert(0, 0) }
             }
-            function verifyOpening(offset, commitment, epoch, digest) -> key {
-                // VERIFY cannot inspect a PROOF witness. Bind the reopened key
-                // to its enrolled role and the native claim for this exact envelope.
-                if or(iszero(commitment), eq(epoch, 0xffffffffffffffff)) { revert(0, 0) }
-                let tag := 0x30febc9a5fe28cb3b3fd2d8082212d141a5c3392d3de2d239ebcc1e619d5c3f1
+            // Syscoin/Frame/SHRINCS/AccountKey/v1. The owner can prove either
+            // binding without publishing the other role's public key.
+            function accountKey(epoch, salt, paymentKeyHash) -> result {
+                let tag := 0x7815b983368c497357a068c2fa0fa7ee91291d3e7f17857d4506c348723476a7
                 mstore(0, tag)
                 mstore(32, tag)
                 mstore(64, chainid())
                 mstore(96, shl(192, epoch))
-                calldatacopy(104, offset, 80)
-                if iszero(eq(sha(0, 184), commitment)) { revert(0, 0) }
-                key := sha(136, 48)
+                mstore(104, salt)
+                mstore(136, paymentKeyHash)
+                result := sha(0, 168)
+            }
+
+            // ERC-1271 accepts a stateless message signature only. Unlike the
+            // native VERIFY frame this can be called with no transaction context.
+            // Signature = payment key hash (32) || message key (48) || witness (5777).
+            function validMessage() -> valid {
+                // ERC-1271 is also used by applications that authorize spending.
+                // A single owner cannot speak for a multi-role policy here.
+                if or(or(sload(3), sload(5)), or(sload(2), frozen())) { leave }
+                if eq(rotation(), 0xffffffffffffffff) { leave }
+                if or(iszero(eq(calldatasize(), 5988)), iszero(eq(calldataload(36), 64))) { leave }
+                if or(iszero(eq(calldataload(68), 5857)), calldataload(5957)) { leave }
+                if iszero(eq(byte(0, calldataload(180)), 255)) { leave }
+                calldatacopy(0, 132, 48)
+                let salt := sha(0, 48)
+                let paymentKey := calldataload(100)
+                if or(iszero(paymentKey), eq(salt, paymentKey)) { leave }
+                if iszero(eq(sload(0), accountKey(rotation(), salt, paymentKey))) { leave }
+
+                // A relying party supplies the SIWE or typed-data digest. Bind
+                // it to this proxy and its live owner even if a key is shared.
+                mstore(0, 0xeba807d94c149d49a715f51da7b384154c9a98687380b5841dab16dcb40a9431)
+                mstore(32, chainid())
+                mstore(64, address())
+                mstore(96, rotation())
+                mstore(128, calldataload(4))
+                let message := keccak256(0, 160)
+                valid := verifyStateless(message)
+            }
+
+            // Fixed stateless SHRINCS-SHA256 profile shared with Sysgeth's
+            // crypto/shrincs/verify.go. The SHA-256 precompile meters every
+            // hash, including the long chains. All loop bounds are fixed by
+            // the profile. No witness index, gas limit or target is supplied.
+            function verifyStateless(message) -> valid {
+                // R || public seed || root || 0x0000 || extension || message
+                calldatacopy(0, 181, 16)
+                calldatacopy(16, 132, 32)
+                mstore(48, 0)
+                calldatacopy(50, 164, 16)
+                mstore(66, message)
+                let inner := sha(0, 98)
+                mstore(32, inner)
+                mstore(64, 0)
+                let digest := sha(0, 68)
+
+                // Memory 320..383 holds the zero-padded public seed, 384..405
+                // the 22-byte compressed address, 406.. the input nodes.
+                mstore(320, shl(128, shr(128, calldataload(132))))
+                mstore(352, 0)
+                let tree := and(shr(80, digest), 0xfffffffff)
+                let leaf := and(shr(64, digest), 511)
+                let node, pos := forsRoot(digest, tree, leaf)
+                for { let layer := 0 } lt(layer, 5) { layer := add(layer, 1) } {
+                    let base := or(shl(168, layer), shl(104, tree))
+                    node := wotsRoot(or(base, shl(64, leaf)), node, pos)
+                    pos := add(pos, 560)
+                    node := climb(or(base, shl(96, 2)), node, leaf, pos, 9)
+                    pos := add(pos, 144)
+                    leaf := and(tree, 511)
+                    tree := shr(9, tree)
+                }
+                valid := and(eq(pos, 5957), eq(node, shr(128, calldataload(148))))
+            }
+            function hashNode(addr, node) -> out {
+                mstore(384, shl(80, addr))
+                mstore(406, shl(128, node))
+                out := shr(128, sha(320, 102))
+            }
+            function fold(addr, size) -> out {
+                mstore(384, shl(80, addr))
+                mcopy(406, 512, size)
+                out := shr(128, sha(320, add(86, size)))
+            }
+            function climb(base, node, index, pos, height) -> root {
+                root := node
+                for { let h := 1 } iszero(gt(h, height)) { h := add(h, 1) } {
+                    let right := and(index, 1)
+                    index := shr(1, index)
+                    mstore(384, shl(80, or(base, or(shl(32, h), index))))
+                    mstore(add(406, shl(4, right)), shl(128, root))
+                    calldatacopy(sub(422, shl(4, right)), pos, 16)
+                    root := shr(128, sha(320, 118))
+                    pos := add(pos, 16)
+                }
+            }
+            function forsRoot(digest, tree, leaf) -> node, pos {
+                let base := or(shl(104, tree), shl(64, leaf))
+                let path := or(base, shl(96, 3))
+                pos := 197
+                for { let i := 0 } lt(i, 10) { i := add(i, 1) } {
+                    let index := or(shl(13, i), shr(243, digest))
+                    digest := shl(13, digest)
+                    let v := hashNode(or(path, index), shr(128, calldataload(pos)))
+                    pos := add(pos, 16)
+                    v := climb(path, v, index, pos, 13)
+                    pos := add(pos, 208)
+                    mstore(add(512, shl(4, i)), shl(128, v))
+                }
+                node := fold(or(base, shl(96, 4)), 160)
+            }
+            function wotsRoot(base, node, pos) -> root {
+                let checksum := 480
+                for { let i := 0 } lt(i, 32) { i := add(i, 1) } {
+                    checksum := sub(checksum, and(shr(shl(2, i), node), 15))
+                }
+                let digits := or(shl(12, node), checksum)
+                for { let i := 0 } lt(i, 35) { i := add(i, 1) } {
+                    let v := shr(128, calldataload(pos))
+                    let chain := or(base, shl(32, i))
+                    for { let j := and(shr(sub(136, shl(2, i)), digits), 15) } lt(j, 15) { j := add(j, 1) } {
+                        v := hashNode(or(chain, j), v)
+                    }
+                    mstore(add(512, shl(4, i)), shl(128, v))
+                    pos := add(pos, 16)
+                }
+                root := fold(or(base, shl(96, 1)), 560)
+            }
+            function verifyOpening(offset, commitment, epoch, digest) -> key {
+                // VERIFY cannot inspect a PROOF witness. Bind the reopened key
+                // to its enrolled role and the native claim for this exact envelope.
+                if or(iszero(commitment), eq(epoch, 0xffffffffffffffff)) { revert(0, 0) }
+                calldatacopy(0, add(32, offset), 48)
+                key := sha(0, 48)
+                if iszero(eq(accountKey(epoch, calldataload(offset), key), commitment)) { revert(0, 0) }
                 if iszero(verbatim_3i_1o(hex"b4", shrincsVerifier(), key, digest)) { revert(0, 0) }
             }
             function freezeUntil() -> result { result := shr(160, sload(1)) }

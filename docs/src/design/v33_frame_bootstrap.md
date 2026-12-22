@@ -9,7 +9,7 @@ python3 contracts/frame-bootstrap.py --solc /path/to/solc-0.8.28 > frame-bootstr
 ```
 
 Check the manifest SHA-256 against `.github/workflows/native-frame-account.yml`.
-The compact candidate derives implementation `0xa0dd91464fa6603deb78245996041a6decdad8fb`.
+The compact candidate derives implementation `0x70b7426e91eeecda5f91dccd43165d074a93e6ce`.
 The recovery creation prefix before constructor arguments has Keccak-256
 `0x4268f0a4914164960e8c655b0a4e8d5bce8421b43299f5dbbf2ae9cac126194e`.
 
@@ -32,6 +32,30 @@ uses a different key, witness and claim for leanSPHINCS at `0x81a3`.
 An Ethereum deployment needs its own authentication checks, gas calculations
 and verified deployment manifest. A verifier address supplied at registration
 would leave the other checks unchanged.
+
+## Sign-in and destination confirmation
+
+For a single-owner proxy, [ERC-1271](https://eips.ethereum.org/EIPS/eip-1271)
+`isValidSignature` checks a message without paying a fee or advancing the owner.
+The wallet reviews a SIWE request (`personal_sign`) or a typed bridge recipient
+(`eth_signTypedData_v4`). The relying party supplies the exact personal-message
+or typed-data digest and enforces its own challenge, origin and expiry checks.
+The account binds that digest to its chain ID, proxy address and current owner
+rotation. A validator, freeze, secondary approval or recovery policy disables
+this single-owner check.
+
+The owner commitment binds the hashes of independent message and payment
+public keys. The 5,857-byte witness contains the payment public-key hash
+(32 bytes), message public key (48 bytes) and stateless signature (5,777
+bytes). The account verifies this through ordinary read-only EVM calls.
+Before deployment the wallet wraps the witness per
+[ERC-6492](https://eips.ethereum.org/EIPS/eip-6492). Simulate the pinned
+factory call and verification together. A login never requires sending a
+transaction. Test both states with `PaliFrameMessage.t.sol` and the workflow's
+pinned wallet fixture.
+
+The account program and initial commitment determine its address. Regenerate
+the launch manifest and derived receiving addresses together before funding.
 
 ## Spending and recovery on the same account
 
@@ -266,7 +290,7 @@ also counts as an estimate in the unknown group.
 The opt-in `nevm-guardian-v1` implementation applies to new NEVM accounts.
 Generate a review manifest with `python3 contracts/frame-bootstrap.py --chain-id 57`
 or `--chain-id 5700`. Both use implementation
-`0x75dfe3e7be3b0d99ac4f611e89a6ca5e09b7a114`. This changes the proxy creation
+`0xf6cd2c29718bf226b02f2579b1f906cdb487b135`. This changes the proxy creation
 code and therefore the funding address even with the same salt and initial
 owner. Retain the original profile for access to prior addresses. The default
 5757 manifest and the 5757 rules below stay unchanged.
