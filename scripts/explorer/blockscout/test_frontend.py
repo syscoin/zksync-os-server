@@ -15,9 +15,10 @@ PROFILES = {
 }
 
 
-def frontend(profile, project_id=None):
+def services(profile, project_id=None):
     env = {key: os.environ[key] for key in ("PATH", "HOME", "DOCKER_CONFIG") if key in os.environ}
     env.update(
+        ZKSYS_COMPILER_SSH_ADDR="ssh://compiler@runner.invalid", ZKSYS_COMPILER_SSH_DIR="/test/compiler",
         POSTGRES_PASSWORD="test", SECRET_KEY_BASE="test", ZKSYS_INDEXER_RPC="http://private.invalid",
         ZKSYS_GENESIS_HASH="0x" + "11" * 32, ZKSYS_GENESIS_ROOT="0x" + "22" * 32,
     )
@@ -27,7 +28,7 @@ def frontend(profile, project_id=None):
         ["docker", "compose", "--env-file", profile, "config", "--format", "json"],
         env=env, cwd=HERE,
     ))
-    return config["services"]["frontend"]
+    return config["services"]
 
 
 def pin(component, name):
@@ -52,10 +53,42 @@ class FrontendTests(unittest.TestCase):
         if subprocess.run(["docker", "compose", "version"], capture_output=True).returncode:
             raise unittest.SkipTest("needs Docker Compose")
 
+    def test_private_solidity_verifier(self):
+        for profile in PROFILES:
+            with self.subTest(profile=profile):
+                stack = services(profile)
+                verifier = stack["verifier"]
+                self.assertEqual(
+                    verifier["image"],
+                    "ghcr.io/blockscout/smart-contract-verifier:v1.12.0@sha256:"
+                    "4beeda796d610e5a45075a8bf47c4223aaf2c68ae77c39d88f5d9cd1079f0f15",
+                )
+                self.assertEqual(verifier["platform"], "linux/amd64")
+                self.assertFalse(verifier.get("ports"))
+                ssh, = verifier["volumes"]
+                self.assertEqual((ssh["source"], ssh["target"]), ("/test/compiler", "/home/app/.ssh"))
+                self.assertTrue(ssh["read_only"])
+                self.assertFalse(ssh["bind"].get("create_host_path", False))
+                config = verifier["environment"]
+                prefix = "SMART_CONTRACT_VERIFIER__COMPILERS__EXECUTION__"
+                self.assertEqual(config[prefix + "TYPE"], "docker")
+                self.assertEqual(config[prefix + "ADDR"], "ssh://compiler@runner.invalid")
+                self.assertEqual(config[prefix + "KEY_PATH"], "/home/app/.ssh/id_ed25519")
+                self.assertEqual(config[prefix + "PLATFORM"], "linux/amd64")
+                self.assertEqual(
+                    config[prefix + "RUNNER_IMAGE"],
+                    "ghcr.io/blockscout/smart-contract-verifier-compiler-runner@sha256:"
+                    "5bcfceeded8f82b98599441173585767f18f10fa1efc15475ca92a7cc40b5d2b",
+                )
+                backend = stack["backend"]["environment"]
+                self.assertEqual(backend["MICROSERVICE_SC_VERIFIER_ENABLED"], "true")
+                self.assertEqual(backend["MICROSERVICE_SC_VERIFIER_TYPE"], "sc_verifier")
+                self.assertEqual(backend["MICROSERVICE_SC_VERIFIER_URL"], "http://verifier:8050")
+
     def test_branding_and_direct_settlement(self):
         for profile, (chain, name, symbol, domain, nevm, utxo) in PROFILES.items():
             with self.subTest(profile=profile):
-                env = frontend(profile)["environment"]
+                env = services(profile)["frontend"]["environment"]
                 self.assertEqual(env["NEXT_PUBLIC_NETWORK_ID"], chain)
                 self.assertEqual(env["NEXT_PUBLIC_NETWORK_MULTIPLE_GAS_CURRENCIES"], "true")
                 self.assertEqual(env["NEXT_PUBLIC_NETWORK_NAME"], name)
@@ -82,7 +115,7 @@ class FrontendTests(unittest.TestCase):
         for profile in PROFILES:
             for project_id in (None, "ab" * 16, ""):
                 with self.subTest(profile=profile, project_id=project_id):
-                    env = frontend(profile, project_id)["environment"]
+                    env = services(profile, project_id)["frontend"]["environment"]
                     self.assertEqual(env["NEXT_PUBLIC_WALLET_CONNECT_PROJECT_ID"], project_id or "")
                     self.assertEqual(
                         json.loads(env["NEXT_PUBLIC_WALLET_CONNECT_FEATURED_WALLET_IDS"]), [PALI_WALLET_ID]

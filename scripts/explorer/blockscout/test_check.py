@@ -148,6 +148,7 @@ class IdentityTests(unittest.TestCase):
         ):
             env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "ZKSYS_"))}
             env.update(
+                ZKSYS_COMPILER_SSH_ADDR="ssh://compiler@runner.invalid", ZKSYS_COMPILER_SSH_DIR="/test/compiler",
                 POSTGRES_PASSWORD="test", SECRET_KEY_BASE="test", ZKSYS_INDEXER_RPC=self.env["RPC"],
                 ZKSYS_GENESIS_HASH=HEADER, ZKSYS_GENESIS_ROOT=root, ZKSYS_CHECKPOINT_HASH=checkpoint,
                 ZKSYS_CHECKPOINT_HEIGHT="12" if checkpoint else "",

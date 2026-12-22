@@ -81,10 +81,16 @@ services:
       MICROSERVICE_SC_VERIFIER_TYPE: sc_verifier
 
   verifier:
-    image: ghcr.io/blockscout/smart-contract-verifier:v1.10.3@sha256:7d895b6de54bff18576cfebafcbcff1c4c63c91505c0a324284a19166930bb8a
+    image: ghcr.io/blockscout/smart-contract-verifier:v1.12.0@sha256:4beeda796d610e5a45075a8bf47c4223aaf2c68ae77c39d88f5d9cd1079f0f15
     platform: linux/amd64
     restart: unless-stopped
     environment:
+      # Compile submissions on a dedicated host, without access to the explorer's Docker socket.
+      SMART_CONTRACT_VERIFIER__COMPILERS__EXECUTION__TYPE: docker
+      SMART_CONTRACT_VERIFIER__COMPILERS__EXECUTION__ADDR: ${ZKSYS_COMPILER_SSH_ADDR:?set the dedicated ssh://user@host compiler endpoint}
+      SMART_CONTRACT_VERIFIER__COMPILERS__EXECUTION__KEY_PATH: /home/app/.ssh/id_ed25519
+      SMART_CONTRACT_VERIFIER__COMPILERS__EXECUTION__RUNNER_IMAGE: ghcr.io/blockscout/smart-contract-verifier-compiler-runner@sha256:5bcfceeded8f82b98599441173585767f18f10fa1efc15475ca92a7cc40b5d2b
+      SMART_CONTRACT_VERIFIER__COMPILERS__EXECUTION__PLATFORM: linux/amd64
       SMART_CONTRACT_VERIFIER__SERVER__HTTP__ADDR: 0.0.0.0:8050
       SMART_CONTRACT_VERIFIER__SERVER__HTTP__MAX_BODY_SIZE: "2097152"
       SMART_CONTRACT_VERIFIER__SOLIDITY__ENABLED: "true"
@@ -93,6 +99,13 @@ services:
       SMART_CONTRACT_VERIFIER__ZKSYNC_SOLIDITY__ENABLED: "false"
       SMART_CONTRACT_VERIFIER__VYPER__ENABLED: "false"
       SMART_CONTRACT_VERIFIER__SOURCIFY__ENABLED: "false"
+    volumes:
+      - type: bind
+        source: ${ZKSYS_COMPILER_SSH_DIR:?set the dedicated key and known_hosts directory}
+        target: /home/app/.ssh
+        read_only: true
+        bind:
+          create_host_path: false
 
   frontend:
     image: local/zksys-frontend:2.13.1-dd58c807246c

@@ -11,7 +11,7 @@ Use a fresh database per v33 genesis. Both profiles use Ethereum JSON-RPC and th
 
 ## Images
 
-Build locally for the target architecture. Compose uses these local tags with pulling disabled.
+Build the backend and frontend locally for the target architecture. Compose uses these local tags with pulling disabled.
 
 Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/b87d9f52ad0f07ccdf0fd59582d7a0ebf9bf6731). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-b87d9f52ad0f` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
 
@@ -39,6 +39,16 @@ Compose sets the zkSYS and zkTanenbaum titles, logo, icons, Syscoin community li
 
 Leave `ZKSYS_WALLET_CONNECT_PROJECT_ID` unset for read-only deployment. Enable it separately for each public explorer only after checking the origin allowlist and confirming that Pali is offered on the target chain. Qualify the normal contract-write flow with Pali extension and mobile WalletConnect: approve the same sender, target and action shown by the explorer, submit a type-6 Frame, and verify the receipt on the matched chain. Check the WalletConnect listing's chain coverage as part of that gate; the existing Pali listing does not yet advertise 5757 or 57057. No ordinary ECDSA fallback is supported.
 
+## Solidity verification
+
+Both profiles pin [smart-contract-verifier v1.12.0](https://github.com/blockscout/blockscout-rs/releases/tag/smart-contract-verifier/v1.12.0) and its compiler runner by digest. [Blockscout recommends v1.11.0 or later](https://www.blog.blockscout.com/its-time-to-upgrade-your-blockscout-explorer/). Keep port 8050 private. The backend calls the verifier on the Compose network.
+
+1. Prepare a dedicated Docker host for compiler jobs using [Blockscout’s isolation instructions](https://github.com/blockscout/blockscout-rs/blob/e4e9dd330d9b5a3e5fa1c0d8bd91c140212f4f8b/smart-contract-verifier/smart-contract-verifier-server/README.md#isolated-compiler-execution). Use a separate SSH identity and preload the exact compiler runner image from `SMART_CONTRACT_VERIFIER__COMPILERS__EXECUTION__RUNNER_IMAGE` on that host for `linux/amd64`. Configure cleanup of expired jobs there.
+2. Put only `id_ed25519` and `known_hosts` in a dedicated directory on the explorer host. Verify the host key independently. The verifier runs as UID 1001 and mounts this directory read-only. Restrict the key to its owner and keep it out of environment variables. Never mount the explorer host’s Docker socket.
+3. Before opening verification, check `http://verifier:8050/health?service=compiler` from the Compose network and verify a known Solidity contract. A healthy `/health` only confirms that the API is up. A 503 on the compiler probe means verification is unavailable even if indexing is healthy.
+
+When upgrading, match both image digests to the same release and run `python3 -m unittest test_frontend` here to check both profiles.
+
 ## Start one profile
 
 Set the following variables in a private environment file outside the repository for each deployment.
@@ -50,6 +60,8 @@ Set the following variables in a private environment file outside the repository
 | `ZKSYS_GENESIS_ROOT` | Expected `genesis_root` from the approved genesis JSON. The check compares this commitment with `zks_getGenesis`. |
 | `ZKSYS_CHECKPOINT_HEIGHT` | Positive decimal height of a finalized L2 block on the approved history. |
 | `ZKSYS_CHECKPOINT_HASH` | Hash of the block at that height. Choose a fixed checkpoint after the most recent reset and retain it for the database lifetime. |
+| `ZKSYS_COMPILER_SSH_ADDR` | Dedicated Docker endpoint in `ssh://user@host` form, without an explicit port. |
+| `ZKSYS_COMPILER_SSH_DIR` | Absolute path on the explorer host to the dedicated SSH directory above. |
 | `POSTGRES_PASSWORD` | A new hex password, for example from `openssl rand -hex 32`. Retain it for the database lifetime. |
 | `SECRET_KEY_BASE` | A separate application secret from `openssl rand -hex 64`. |
 
