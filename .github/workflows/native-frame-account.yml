@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: syscoin/pali-wallet
-          ref: 415873c97d0e68d84880f05fc949a2909fef8bcf
+          ref: 4f925fd4041d8f990f790de81f1b18fe9c57c769
           path: reference-wallet
           persist-credentials: false
           sparse-checkout: |
@@ -129,6 +129,7 @@ jobs:
           EELS_CHAIN_ID=5757 contracts/test/eels/run.sh "$RUNNER_TEMP/5757-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/5757-node-fixture.json"
           echo "20fe22514236d9f9e715dac5543c13f3b2e96a2b0a5776f2d2e539dd41275774  $RUNNER_TEMP/5757-node-fixture.json" | sha256sum --check
           jq -er '.transactions[0].raw' "$RUNNER_TEMP/5757-node-fixture.json" | cmp - "$registered/payment.hex"
+          node contracts/test/check-registered-withdrawal.mjs reference-wallet "$registered"
           for role in owner approver notice-approver birth replace retire-solo retire-dual required-solo freeze-only timeout-solo timeout-dual; do
             fixture="$RUNNER_TEMP/guardian-$role.json"
             node reference-wallet/scripts/shrincs-dev/eip8141-guardian-fixture.mjs \

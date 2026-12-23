@@ -83,6 +83,21 @@ template and a native InteropCenter transfer to
 `de0d8504651ff8d42fb94059d6cdd8cce450c8eab7725787e6a7be6e6c4af2ab`.
 Both keys are public test material. Never fund these accounts on live networks.
 
+The native Frame workflow regenerates both signed inputs with its pinned
+Pali checkout. To check the withdrawal locally, set `PALI` to a checkout
+with its locked ethers dependency installed and run from the Server root.
+
+```sh
+node contracts/test/check-registered-withdrawal.mjs "$PALI" \
+  lib/batch_verification/src/verifier/fixtures/syscoin-5757
+```
+
+The check rebuilds the call from the registered recipient, SYS asset and
+bundle salt. Pali selects its proof budget and signs with the stateless test
+key. The output must match `withdrawal.hex` byte for byte. The host replay
+below checks the resulting L2 message. Final L1 execution and payment need
+separate evidence.
+
 The previous isolated registration is available in [Server f4b3b94a](https://github.com/syscoin/zksync-os-server/tree/f4b3b94a866c3989880facaaaf583b0e54343a2b/lib/batch_verification/src/verifier/fixtures/syscoin-5757).
 Its claims and restart records do not apply to this registration.
 
