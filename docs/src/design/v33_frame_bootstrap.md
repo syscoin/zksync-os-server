@@ -199,6 +199,18 @@ use `--features zk_os_api_0_5_6/zksys-5757`. Run
 sources and exercise priced estimates, reservations and registration.
 A build without this profile cannot select 5757 using RPC configuration.
 
+The admission tests keep two prepaid payment pairs in
+`lib/multivm/tests/fixtures`. Each file starts with the initial storage slots
+and bytecode preimages for its own funded tank and account, followed by two
+signed transactions. Counts and variable lengths use little-endian u32.
+The v1 case uses the initial state and pair from
+[zkOS `check_prepaid_pair`](https://github.com/syscoin/zksync-os/blob/ce73b7d1dc7d311b55f3e033739dd89e0f6aafb8/api/tests/canonical_frame_blocks.rs)
+with `eels-pali-5757-server-v1.json` and `pali-5757-prepaid-v1.hex`.
+At 1,007 units per gas the deployed v1 payment reserves 966,341,368 units
+for a 30,100 proof gas budget. The earlier pair reserves 946,201,368 units
+for 10,100 proof gas. The test checks the reservation separately from the
+receipt charge and remaining tank credit.
+
 The ordinary 5757 listener requires the pinned state root and batch-zero
 hash, the authenticated Frame marker and a configured Bridgehub. Server
 checks the NEVM 57 genesis and resolves the registered diamond, protocol

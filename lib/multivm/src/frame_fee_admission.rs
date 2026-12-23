@@ -641,6 +641,21 @@ mod tests {
     #[test]
     #[ignore = "requires synthetic PALI_FRAME_FIXTURE and a 64 MiB VM test stack"]
     fn pali_5757_signed_prepaid_admission() {
+        let input = std::fs::read(std::env::var_os("PALI_FRAME_FIXTURE").unwrap()).unwrap();
+        check_prepaid_pair(&input, 10_100, 946_201_368);
+    }
+
+    #[test]
+    #[ignore = "requires zk_os_api_0_5_6/zksys-5757 and a 64 MiB VM test stack"]
+    fn pali_5757_v1_signed_prepaid_admission() {
+        // zkOS api/tests/canonical_frame_blocks.rs::check_prepaid_pair with
+        // eels-pali-5757-server-v1.json and pali-5757-prepaid-v1.hex. The new
+        // implementation needs a larger deployed proof budget without an approval key.
+        let input = include_bytes!("../tests/fixtures/pali-5757-prepaid-v1.bin");
+        check_prepaid_pair(input, 30_100, 966_341_368);
+    }
+
+    fn check_prepaid_pair(mut data: &[u8], deployed_proof_gas: u64, deployed_reserve: u64) {
         use std::collections::BTreeMap;
         use zksync_os_interface::{
             tracing::{NopTracer, NopValidator},
@@ -673,8 +688,6 @@ mod tests {
         fn word(data: &mut &[u8]) -> B256 {
             B256::from_slice(data.split_off(..32).unwrap())
         }
-        let input = std::fs::read(std::env::var_os("PALI_FRAME_FIXTURE").unwrap()).unwrap();
-        let mut data = input.as_slice();
         let mut state = State::default();
         for _ in 0..count(&mut data) {
             state.slots.insert(word(&mut data), word(&mut data));
@@ -698,8 +711,16 @@ mod tests {
             ..BlockContext::default()
         };
         let mut credit = q(10_000_000_000);
-        for (nonce, reserve) in [(0, 1_465_894_935), (2, 946_201_368)] {
+        for (nonce, proof_gas, reserve) in [
+            (0, 10_100, 1_465_894_935),
+            (2, deployed_proof_gas, deployed_reserve),
+        ] {
             let frame = FrameEnvelope::parse_general(bytes(&mut data).into()).unwrap();
+            let wire = zk_os_api_0_5_6::frame_wire::FrameTransaction::decode(frame.raw()).unwrap();
+            let signed = wire.frames().next().unwrap();
+            assert_eq!(signed.proof().unwrap().1.len(), 48 + 548);
+            assert_eq!(signed.execution_limit, proof_gas);
+            assert_eq!(frame.gas_limit() * 1_007, reserve);
             let sender = frame.claimed_sender();
             let tx = L2Transaction::new_unchecked(L2Envelope::Frame(frame), sender);
             assert_eq!(tx.nonce(), nonce);
@@ -729,7 +750,20 @@ mod tests {
                 result.execution_result,
                 ExecutionResult::Success(_)
             ));
+            let receipt = output.frame_receipts[&0].as_receipt().unwrap();
+            assert_eq!(receipt.cumulative_gas_used, result.gas_used);
+            let frames = receipt.frames.as_ref().unwrap();
+            assert_eq!(frames.payer, sender);
+            let proof = &frames.frame_receipts[0];
+            assert_eq!(proof.status, 1);
+            assert_eq!(proof.gas_used.execution, proof_gas);
+            assert_eq!(proof.gas_used.state, 0);
+            assert!(proof.logs.is_empty());
             let fee = output.frame_fee_payments[&0];
+            assert_eq!(fee.tx_hash, hold.hash());
+            assert_eq!(fee.payer, sender);
+            assert_eq!(fee.base, q(result.gas_used * 1_000));
+            assert_eq!(fee.tip, q(result.gas_used * 7));
             assert_eq!(fee.asset, FrameFeeAsset::PrepaidZkSys { tank: TANK });
             assert_eq!(fee.reserved, hold.0.prepaid);
             credit -= fee.paid().unwrap();
@@ -748,7 +782,7 @@ mod tests {
             ctx.timestamp += 1;
             assert!(AdmittedFrame::execute(&tx, ctx, state.clone()).is_err());
             eprintln!(
-                "signed Frame {} verified, nonce {nonce}, prepaid {reserve}, remaining {credit}",
+                "signed Frame {} verified, nonce {nonce}, proof gas {proof_gas}, prepaid {reserve}, remaining {credit}",
                 hold.hash()
             );
         }
