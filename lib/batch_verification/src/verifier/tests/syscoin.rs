@@ -46,12 +46,12 @@ fn forward(record: &ReplayRecord, view: &mut MemoryStateView) -> (B256, Vec<Tree
     use zk_os_forward_system_0_5_6::run::RunBlockForward;
     use zksync_os_interface::{
         tracing::{NopTracer, NopValidator},
-        traits::{NoFriProofSidecar, NoopTxCallback, RunBlock, TxListSource},
+        traits::{NoFriProofSidecar, NoopTxCallback, TxListSource},
         types::ExecutionResult,
     };
     use zksync_os_types::ZksyncOsEncode;
-    let output = RunBlockForward::default()
-        .run_block(
+    let (output, typed) = RunBlockForward::default()
+        .run_block_with_frame_receipts(
             zksync_os_native_pig::v33_chain_config(L2).unwrap(),
             record.block_context,
             view.clone(),
@@ -74,7 +74,12 @@ fn forward(record: &ReplayRecord, view: &mut MemoryStateView) -> (B256, Vec<Tree
     if let [tx] = record.transactions.as_slice()
         && let ZkEnvelope::L2(L2Envelope::Frame(frame)) = tx.envelope()
     {
-        check_spend(tx, frame, &output);
+        let [(0, raw)] = typed.as_slice() else {
+            panic!("expected one typed receipt for the included Frame");
+        };
+        check_spend(tx, frame, &output, raw);
+    } else {
+        assert!(typed.is_empty());
     }
     for (tx, result) in record.transactions.iter().zip(output.tx_results) {
         let receipt = result.unwrap();
@@ -138,15 +143,32 @@ fn save_witness(dir: Option<&std::path::Path>, batch: &zksync_os_native_pig::Nat
 
 // SYSCOIN: Keep the generic development chain test separate. These are real events
 // from an isolated registration on Anvil, using the release genesis and chain IDs.
-#[tokio::test]
-async fn registered_v33_reopens_5757_history_and_replays_the_nevm_deposit() {
-    replay_deposit(false).await;
+#[test]
+fn registered_v33_reopens_5757_history_and_replays_the_nevm_deposit() {
+    run_registration(false);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires --features zk_os_forward_system_0_5_6/zksys-5757"]
-async fn registered_5757_spends_and_withdraws_reopened_credit() {
-    replay_deposit(true).await;
+fn registered_5757_spends_and_withdraws_reopened_credit() {
+    run_registration(true);
+}
+
+// The unoptimized VM can exceed libtest's default stack on Darwin. Scope
+// the larger stack to this rehearsal, including its Tokio driver.
+fn run_registration(spend: bool) {
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(replay_deposit(spend));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 async fn replay_deposit(spend: bool) {
@@ -331,6 +353,7 @@ fn check_spend(
     tx: &ZkTransaction,
     frame: &FrameEnvelope,
     block: &zk_os_forward_system_0_5_6::run::output::BlockOutput,
+    raw: &[u8],
 ) {
     let [(index, id, fee)] = block.frame_fee_payments.as_slice() else {
         panic!("expected a single Frame charge");
@@ -343,11 +366,27 @@ fn check_spend(
         frame.charged_fee(BASE_FEE, receipt.gas_used),
         Some(fee.base() + fee.tip())
     );
-    let (gas, tip) = if tx.signer() == PAYER {
-        (PAYMENT_GAS_USED, 5_000)
+    // The registered payment uses the larger reference VM allowance. The
+    // withdrawal uses Pali's stateless limit. zkSYS charges the signed budget.
+    let (gas, tip, proof_gas) = if tx.signer() == PAYER {
+        (PAYMENT_GAS_USED, 5_000, 250_100)
     } else {
-        (WITHDRAWAL_GAS_USED, 0)
+        (WITHDRAWAL_GAS_USED, 0, 80_100)
     };
+    let decoded = zksync_os_types::ZkReceiptEnvelope::from_frame_bytes(raw, vec![]).unwrap();
+    let typed = decoded.as_receipt().unwrap();
+    assert_eq!(typed.cumulative_gas_used, gas);
+    let data = typed.frames.as_ref().unwrap();
+    assert_eq!(data.payer, tx.signer());
+    let proof = &data.frame_receipts[0];
+    assert_eq!(proof.status, 1);
+    assert_eq!(proof.gas_used.execution, proof_gas);
+    assert_eq!(proof.gas_used.state, 0);
+    assert!(proof.logs.is_empty());
+    assert_eq!(
+        fee.reserved(),
+        U256::from(tx.gas_limit()) * U256::from(BASE_FEE + tip)
+    );
     assert_eq!(receipt.gas_used, gas);
     assert_eq!(fee.tip(), U256::from(tip) * U256::from(receipt.gas_used));
     assert_eq!(fee.base() + fee.tip() + fee.refund(), fee.reserved());
