@@ -192,6 +192,9 @@ jobs:
   #  Build prover integration tests  #
   ####################################
   build-prover-tests:
+    # SYSCOIN: Enable only when both the build and GPU runners are available.
+    # Otherwise this fork waits a day for a runner before the aggregate can finish.
+    if: github.repository != 'syscoin/zksync-os-server' || vars.SYSCOIN_GPU_RUNNERS == 'true'
     runs-on: matterlabs-ci-runner-ultra-performance
     steps:
 
@@ -318,6 +321,20 @@ jobs:
         config-tests,
       ]
     steps:
+      - name: Report GPU prover coverage
+        shell: bash
+        env:
+          PROVER_BUILD: ${{ needs.build-prover-tests.result }}
+          PROVER_TESTS: ${{ needs.prover-tests.result }}
+        run: |
+          if [[ "$PROVER_BUILD" == success && "$PROVER_TESTS" == success ]]; then
+            result="GPU prover tests passed"
+          else
+            result="GPU prover coverage incomplete"
+            echo "::warning title=$result::Build $PROVER_BUILD, GPU tests $PROVER_TESTS. This run cannot qualify the prover."
+          fi
+          printf '### %s\n\nBuild `%s` · GPU tests `%s`\n' "$result" "$PROVER_BUILD" "$PROVER_TESTS" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Status
         run: |
           # This will check all jobs status in the `needs` list, and fail job if one is failed.
