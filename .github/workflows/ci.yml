@@ -328,12 +328,15 @@ jobs:
           PROVER_TESTS: ${{ needs.prover-tests.result }}
         run: |
           if [[ "$PROVER_BUILD" == success && "$PROVER_TESTS" == success ]]; then
-            result="GPU prover tests passed"
+            result="Legacy GPU prover tests passed (v30.2 and v31.0)"
           else
-            result="GPU prover coverage incomplete"
-            echo "::warning title=$result::Build $PROVER_BUILD, GPU tests $PROVER_TESTS. This run cannot qualify the prover."
+            result="Legacy GPU prover coverage incomplete (v30.2 and v31.0)"
+            echo "::warning title=$result::Build $PROVER_BUILD, GPU tests $PROVER_TESTS."
           fi
-          printf '### %s\n\nBuild `%s` · GPU tests `%s`\n' "$result" "$PROVER_BUILD" "$PROVER_TESTS" >> "$GITHUB_STEP_SUMMARY"
+          {
+            printf '### %s\n\nBuild `%s` · GPU tests `%s`\n\n' "$result" "$PROVER_BUILD" "$PROVER_TESTS"
+            echo 'Direct NEVM v33.2 on chain 5757 requires a separate proof and finalized settlement.'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Status
         run: |

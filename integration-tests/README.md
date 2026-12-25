@@ -37,12 +37,18 @@ cargo nextest run -p zksync_os_integration_tests -E 'test(~call)'
 # All tests inside `./tests/call.rs`
 cargo nextest run -p zksync_os_integration_tests -E 'binary(call)'
 
-# Run prover tests (CPU prover)
+# Run the legacy v30.2 and v31.0 prover tests (CPU)
 # !! Note `--release`, important to avoid stack overflow and low performance in prover !!
 cargo nextest run --release -p zksync_os_integration_tests --features prover-tests -E 'binary(prover)'
 
-# Run prover tests (GPU prover)
+# Run the same v30.2 and v31.0 tests (GPU)
 # !! Note `--release`, important to avoid stack overflow and low performance in prover !!
 # !! Requires 24GB of VRAM and CUDA toolkit 12.x installed !!
 cargo nextest run --release -p zksync_os_integration_tests --features gpu-prover-tests -E 'binary(prover)'
 ```
+
+The [prover test](tests/prover.rs) waits for one proven batch per profile.
+On the Syscoin fork, the GPU jobs are skipped by default. Set
+`SYSCOIN_GPU_RUNNERS=true` only after provisioning both the build and GPU runners.
+Check their individual results in the CI summary.
+The direct NEVM v33.2 release requires a separate proof for chain 5757 and finalized settlement.
