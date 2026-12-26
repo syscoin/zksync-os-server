@@ -109,11 +109,11 @@ impl DeserializeParam<SecretKey> for SecretKeyDeserializer {
     ) -> Result<SecretKey, ErrorWithOrigin> {
         let deserializer = ctx.current_value_deserializer(param.name)?;
         let b256 = B256::deserialize(deserializer)?;
-        SecretKey::from_slice(b256.as_slice()).map_err(ErrorWithOrigin::custom)
+        SecretKey::from_secret_bytes(b256.0).map_err(ErrorWithOrigin::custom)
     }
 
     fn serialize_param(&self, param: &SecretKey) -> Value {
-        let bytes = B256::from_slice(&param.secret_bytes());
+        let bytes = B256::from(param.to_secret_bytes());
         serde_json::to_value(bytes).expect("failed serializing to JSON")
     }
 }

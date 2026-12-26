@@ -2869,7 +2869,7 @@ mod tests {
         let mut config = base_config(NodeRole::ExternalNode);
         config.general_config.main_node_rpc_url = Some("http://127.0.0.1:3050".into());
         config.network_config.enabled = true;
-        config.network_config.secret_key = Some(SecretKey::from_slice(&[0x44; 32]).unwrap());
+        config.network_config.secret_key = Some(SecretKey::from_secret_bytes([0x44; 32]).unwrap());
         config.genesis_config.bridgehub_address = None;
         config.genesis_config.bytecode_supplier_address = None;
         config.genesis_config.chain_id = None;

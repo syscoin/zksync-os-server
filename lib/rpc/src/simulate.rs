@@ -461,7 +461,13 @@ fn apply_simulate_block_overrides(
         beacon_root: _,
         // ZKsync OS uses mix_hash for prevrandao and has no separate difficulty field; ignored.
         difficulty: _,
+        withdrawals,
     } = overrides;
+
+    // zkSYS has no beacon-chain withdrawals. Ignoring credits would simulate a different balance.
+    if withdrawals.is_some_and(|entries| !entries.is_empty()) {
+        return Err(EthCallError::SimulateInvalidBlockOverride("withdrawals"));
+    }
 
     if let Some(number) = number {
         let number = u64::try_from(number)
@@ -701,6 +707,28 @@ impl SimulatedTx {
 mod tests {
     use super::*;
     use zksync_os_storage_api::BlockHashes;
+
+    #[test]
+    fn simulate_block_overrides_reject_beacon_withdrawals() {
+        use alloy::eips::eip4895::{Withdrawal, Withdrawals};
+
+        let mut context = BlockContext::default();
+        let mut overrides = BlockOverrides {
+            withdrawals: Some(Withdrawals::new(vec![])),
+            ..Default::default()
+        };
+        apply_simulate_block_overrides(&mut context, overrides.clone(), 0, 0, 0).unwrap();
+        overrides.withdrawals = Some(Withdrawals::new(vec![Withdrawal {
+            index: 1,
+            validator_index: 2,
+            address: alloy::primitives::Address::repeat_byte(3),
+            amount: 4,
+        }]));
+        assert!(matches!(
+            apply_simulate_block_overrides(&mut context, overrides, 0, 0, 0),
+            Err(EthCallError::SimulateInvalidBlockOverride("withdrawals"))
+        ));
+    }
 
     #[test]
     fn simulate_block_overrides_reject_non_increasing_sequences() {

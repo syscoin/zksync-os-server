@@ -281,10 +281,8 @@ async fn trace_with_js(
 
 fn normalize_hex_strings(value: &mut Value) {
     match value {
-        Value::String(data) => {
-            if data.starts_with("0x") {
-                *data = data.to_lowercase();
-            }
+        Value::String(data) if data.starts_with("0x") => {
+            *data = data.to_lowercase();
         }
         Value::Array(values) => values.iter_mut().for_each(normalize_hex_strings),
         Value::Object(map) => map.values_mut().for_each(normalize_hex_strings),

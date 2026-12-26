@@ -4,6 +4,7 @@ use crate::metrics::ViseRecorder;
 use crate::subpools::rate_limited_l2::{RateLimitedL2Subpool, TxGasRateLimiter};
 use crate::{L2PooledTransaction, TxGasRateLimitConfig, TxValidatorConfig};
 use alloy::consensus::{Transaction, transaction::Recovered};
+use alloy::eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
 use alloy::primitives::{Address, B256, TxHash};
 use futures::Stream;
 use reth_chainspec::ChainSpecProvider;
@@ -278,6 +279,8 @@ pub fn in_memory(
         };
         let eth_validator = builder
             .no_prague()
+            // Keep the startup ceiling independent of the stored tip until the first head update.
+            .set_block_gas_limit(ETHEREUM_BLOCK_GAS_LIMIT_30M)
             .with_max_tx_input_bytes(validator_config.max_input_bytes)
             // set tx_fee_cap to 0, effectively disabling the tx fee checks in the reth mempool
             // this is necessary to process transactions with more than 1e18 tx fee

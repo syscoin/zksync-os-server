@@ -7,7 +7,7 @@ on:
     paths:
       - .github/scripts/install-native-deps.sh
       - 'Cargo.lock'
-      - 'loadbase/Cargo.lock'
+      - 'loadbase/**'
       - '.github/workflows/direct-nevm-recovery.yml'
       - 'node/bin/src/batcher/direct_poda.rs'
       - 'node/bin/src/batcher/direct_range.rs'
@@ -62,8 +62,8 @@ jobs:
       - name: Check the assembled host lock
         run: |
           # SYSCOIN: The 5757 restart fixture runs the same V8 implementation used for block production.
-          echo "b54b1911b1b66081b66f64dfc3b03fa258168655f2bf0dcfe723279eb34ad65a  Cargo.lock" | sha256sum --check
-          echo "a3c50de6e6a4b5050c5ccb2345ae8513766a96a3111e8b3ff21762891fd21627  loadbase/Cargo.lock" | sha256sum --check
+          echo "af6e000a7dd737555cdb9f45278b3c993b1cce27da58ece85e2c64b2e18273d1  Cargo.lock" | sha256sum --check
+          echo "38b657cbfc9ae851ce41cd112edeb0e387ddb30ed5fcea0bbea9df20b0324212  loadbase/Cargo.lock" | sha256sum --check
       - name: Qualify selected recovery and local replay controls
         shell: bash
         run: |
@@ -102,5 +102,7 @@ jobs:
         run: python3 .github/scripts/check-historical-recovery.py
       - name: Check the standalone load generator signer
         run: |
-          cargo test --locked --manifest-path loadbase/Cargo.toml --test signer_roundtrip | tee "$RUNNER_TEMP/signer-result"
-          grep -Eq '^test result: ok\. 1 passed;' "$RUNNER_TEMP/signer-result"
+          set -eo pipefail
+          cargo test --locked --manifest-path loadbase/Cargo.toml | tee "$RUNNER_TEMP/signer-result"
+          grep -Fq 'local_wallet_signed_transactions_recover_after_wire_encoding ... ok' "$RUNNER_TEMP/signer-result"
+          grep -Fq 'wallet_derivation_and_legacy_erc20_match_ethers ... ok' "$RUNNER_TEMP/signer-result"

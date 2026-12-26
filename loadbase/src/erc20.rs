@@ -1,102 +1,106 @@
-// src/erc20.rs
 //! ERC-20 deploy, mint, and sequential variable distribution.
 
-use anyhow::Result;
-use ethers::{
-    contract::abigen,
-    prelude::*,
-    types::{Address, U256},
-    utils::format_units,
+use alloy::{
+    primitives::{utils::format_units, Address, U256},
+    providers::{DynProvider, Provider},
 };
-use std::{sync::Arc, time::Duration};
+use anyhow::Result;
+use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
-abigen!(
+alloy::sol!(
+    #[sol(rpc)]
     SimpleERC20,
-    "./contracts/out/SimpleERC20.sol/SimpleERC20.json"
+    "contracts/out/SimpleERC20.sol/SimpleERC20.json"
 );
 
-pub use simple_erc20::SimpleERC20;
-
-// ───────────── deploy + mint ─────────────
-pub async fn deploy_and_mint<S: Signer + 'static>(
-    signer: Arc<SignerMiddleware<Provider<Http>, S>>,
+pub async fn deploy_and_mint(
+    provider: DynProvider,
+    sender: Address,
     name: &str,
     symbol: &str,
     supply: U256,
-) -> Result<SimpleERC20<SignerMiddleware<Provider<Http>, S>>> {
+) -> Result<Address> {
     println!("▶ Deploying {name}/{symbol} …");
-    let token = SimpleERC20::deploy(
-        signer.clone(),
-        (1_000_000_000u64, name.to_owned(), symbol.to_owned()),
-    )?
-    .confirmations(0usize)
-    .send()
+    // An explicit gas price keeps the wallet on legacy transactions on pre-London chains.
+    let address = SimpleERC20::deploy_builder(
+        &provider,
+        U256::from(1_000_000_000u64),
+        name.to_owned(),
+        symbol.to_owned(),
+    )
+    .from(sender)
+    .gas_price(provider.get_gas_price().await?)
+    .deploy()
     .await?;
-    println!("   deployed at {:?}\n", token.address());
+    println!("   deployed at {address:?}\n");
 
-    let call_mint = token.mint(signer.address(), supply);
-    let pending_mint = call_mint.send().await?;
-    println!("   mint tx hash 0x{:x}", pending_mint.tx_hash());
-    pending_mint.await?;
+    let token = SimpleERC20::new(address, &provider);
+    let pending_mint = token
+        .mint(sender, supply)
+        .from(sender)
+        .gas_price(provider.get_gas_price().await?)
+        .send()
+        .await?;
+    println!("   mint tx hash {}", pending_mint.tx_hash());
+    pending_mint.get_receipt().await?;
 
-    let supply_eth = format_units(token.total_supply().call().await?, 18)?;
+    let supply_eth = format_units(token.totalSupply().call().await?, 18u8)?;
     println!("   total supply {supply_eth}\n");
-    Ok(token)
+    Ok(address)
 }
 
-// ───────────── sequential distribution ─────────────
-pub async fn distribute_varied<M: Middleware + 'static>(
-    token: &SimpleERC20<M>,
+pub async fn distribute_varied(
+    provider: DynProvider,
+    token: Address,
     dests: &[Address],
     amounts: &[U256],
 ) -> Result<()> {
     assert_eq!(dests.len(), amounts.len(), "length mismatch");
     println!("▶ Distributing tokens sequentially …");
 
-    let provider = token.client().clone();
+    let token = SimpleERC20::new(token, &provider);
     let timeout_s = 30;
 
     for (i, (&addr, &amt)) in dests.iter().zip(amounts).enumerate() {
-        // 1. broadcast
-        let call = token.transfer(addr, amt);
-        let pending = call.send().await?;
-        let tx_hash = pending.tx_hash();
+        let pending = token
+            .transfer(addr, amt)
+            .gas_price(provider.get_gas_price().await?)
+            .send()
+            .await?;
+        let tx_hash = *pending.tx_hash();
         println!(
-            "   tx #{:<3} → {addr:?}  amt {:>12}  hash 0x{tx_hash:x}",
+            "   tx #{:<3} → {addr:?}  amt {:>12}  hash {tx_hash}",
             i,
-            format_units(amt, 18)?
+            format_units(amt, 18u8)?
         );
 
-        // 2. wait for receipt with timeout
         match timeout(Duration::from_secs(timeout_s), async {
             loop {
                 match provider.get_transaction_receipt(tx_hash).await {
                     Ok(Some(rcpt)) => break Ok(rcpt),
                     Ok(None) => sleep(Duration::from_millis(150)).await,
-                    Err(e) => break Err(anyhow::anyhow!(e)),
+                    Err(e) => break Err(e),
                 }
             }
         })
         .await
         {
-            Ok(Ok(rcpt)) if rcpt.status == Some(U64::one()) => {
-                println!(
-                    "      ✅ tx 0x{tx_hash:x} success (block {})",
-                    rcpt.block_number.unwrap()
-                );
+            Ok(Ok(rcpt)) if rcpt.status() => {
+                if let Some(block) = rcpt.block_number {
+                    println!("      ✅ tx {tx_hash} success (block {block})");
+                } else {
+                    println!("      ✅ tx {tx_hash} success");
+                }
             }
-            Ok(Ok(rcpt)) => {
-                println!(
-                    "      ⚠️ tx 0x{tx_hash:x} reverted (status {:?})",
-                    rcpt.status
-                );
+            Ok(Ok(_)) => {
+                println!("      ⚠️ tx {tx_hash} reverted");
             }
             Ok(Err(e)) => {
-                println!("      ⚠️ tx 0x{tx_hash:x} error {e}");
+                println!("      ⚠️ tx {tx_hash} error {e}");
             }
             Err(_) => {
-                println!("      ⏳ tx 0x{tx_hash:x} timed-out after {timeout_s}s");
+                println!("      ⏳ tx {tx_hash} timed-out after {timeout_s}s");
             }
         }
     }
