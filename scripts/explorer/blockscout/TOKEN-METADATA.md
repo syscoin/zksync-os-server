@@ -11,7 +11,7 @@ Prepare a reviewed JSON file outside the checkout for the selected history. The 
 ```json
 {
   "chain_id": 5757,
-  "blockscout_revision": "b87d9f52ad0f07ccdf0fd59582d7a0ebf9bf6731",
+  "blockscout_revision": "4e19fe6d314c4f726a36f1ea03cf98024feecc3f",
   "genesis_root": "<approved genesis commitment>",
   "checkpoint_height": 0,
   "checkpoint_hash": "<approved nonzero finalized checkpoint hash>",

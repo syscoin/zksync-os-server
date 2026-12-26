@@ -44,6 +44,13 @@ class ExplorerBuildTests(unittest.TestCase):
         compose = (HERE / "compose.yaml").read_text()
         self.assertIn(f"local/zksys-blockscout:12.1.0-v33-{backend[:12]}", compose)
         self.assertIn(f"local/zksys-frontend:2.13.1-{tree[:12]}", compose)
+        # SYSCOIN: A manifest prepared for an earlier indexer must be reviewed again.
+        metadata = (HERE / "publish-token-metadata.py").read_text()
+        self.assertIn(f'REVISION = "{backend}"', metadata)
+        self.assertIn(f'"blockscout_revision": "{backend}"', (HERE / "TOKEN-METADATA.md").read_text())
+        guide = (HERE / "README.md").read_text()
+        self.assertIn(f"{backend}/syscoin/nevm/README.md", guide)
+        self.assertIn(f"local/zksys-frontend:2.13.1-{tree[:12]}", guide)
 
 
 @unittest.skipUnless(shutil.which("docker"), "needs Docker Compose")
