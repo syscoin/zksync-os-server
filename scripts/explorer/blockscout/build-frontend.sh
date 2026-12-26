@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repository=https://github.com/syscoin/zksys-blockscout.git
-revision=2f8544c4df61143bd12eaa49df78ef13cb161986
+revision=4e19fe6d314c4f726a36f1ea03cf98024feecc3f
 upstream=f06ca43cbb8fd68618e19e8cde710e61ffb0efbc
 tree=11430fb4ed8b58bcd95894a499f652c4e9ccb65b
 version=2.13.1
