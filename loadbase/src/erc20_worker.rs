@@ -2,9 +2,14 @@
 //! Adds gas‑price (legacy) so nodes don’t reject with “feeCap 0 below chain minimum”.
 
 use crate::{erc20::SimpleERC20, metrics::Metrics};
-use ethers::{
-    prelude::*,
-    types::{Bytes, U256},
+use alloy::{
+    consensus::{SignableTransaction, TxLegacy},
+    eips::eip2718::Encodable2718,
+    network::TxSigner,
+    primitives::{Address, Bytes, B256, U256},
+    providers::{DynProvider, Provider},
+    signers::local::PrivateKeySigner,
+    sol_types::SolCall,
 };
 use hex::encode as hex_encode;
 use parking_lot::RwLock;
@@ -24,22 +29,20 @@ use tokio::sync::Semaphore;
 const JITTER_SIGMA: f64 = 0.20;
 const BATCH_SIZE: usize = 10;
 
-type EthSigner = SignerMiddleware<Provider<Http>, LocalWallet>;
-
 struct PendingTx {
-    raw:     Bytes,
-    permit:  tokio::sync::OwnedSemaphorePermit,
+    raw: Bytes,
+    permit: tokio::sync::OwnedSemaphorePermit,
     sent_at: Instant,
 }
 
 pub struct WorkerConfig {
-    pub gas_limit:   U256,
-    pub mean_amt:    U256,
-    pub token_addr:  Address,
+    pub gas_limit: u64,
+    pub mean_amt: U256,
+    pub token_addr: Address,
     pub dest_random: bool,
-    pub rpc_url:     String,
-    pub all_addrs:   Vec<Address>,
-    pub rng:         Arc<RwLock<StdRng>>,
+    pub rpc_url: String,
+    pub all_addrs: Vec<Address>,
+    pub rng: Arc<RwLock<StdRng>>,
 }
 
 fn jitter_amount(mean: U256, rng: &RwLock<StdRng>) -> U256 {
@@ -50,13 +53,22 @@ fn jitter_amount(mean: U256, rng: &RwLock<StdRng>) -> U256 {
     if delta == 0.0 {
         return mean;
     }
-    let d = U256::from((mean.as_u128() as f64 * delta.abs()) as u128);
-    if delta.is_sign_positive() { mean + d } else { mean - d }
+    let d = U256::from((mean.to::<u128>() as f64 * delta.abs()) as u128);
+    if delta.is_sign_positive() {
+        mean + d
+    } else {
+        mean - d
+    }
 }
 
-fn choose_dest(dest_random: bool, all_addrs: &[Address], self_addr: Address, rng: &RwLock<StdRng>) -> Address {
+fn choose_dest(
+    dest_random: bool,
+    all_addrs: &[Address],
+    self_addr: Address,
+    rng: &RwLock<StdRng>,
+) -> Address {
     if dest_random {
-        return H160::random();
+        return Address::from(rand::random::<[u8; 20]>());
     }
     loop {
         let cand = {
@@ -70,44 +82,56 @@ fn choose_dest(dest_random: bool, all_addrs: &[Address], self_addr: Address, rng
 }
 
 async fn build_batch(
-    signer:    &EthSigner,
-    token:     &SimpleERC20<EthSigner>,
-    sem:       &Arc<Semaphore>,
-    nonce:     &mut u64,
-    gas_price: U256,
-    cfg:       &WorkerConfig,
+    signer: &PrivateKeySigner,
+    sem: &Arc<Semaphore>,
+    nonce: &mut u64,
+    gas_price: u128,
+    cfg: &WorkerConfig,
 ) -> Vec<PendingTx> {
     let mut batch = Vec::new();
 
     for _ in 0..BATCH_SIZE {
         let permit = match sem.clone().try_acquire_owned() {
-            Ok(p)  => p,
+            Ok(p) => p,
             Err(_) => break, // in‑flight limit
         };
 
         let dest = choose_dest(cfg.dest_random, &cfg.all_addrs, signer.address(), &cfg.rng);
-        let amt  = jitter_amount(cfg.mean_amt, &cfg.rng);
+        let amt = jitter_amount(cfg.mean_amt, &cfg.rng);
 
-        let mut call = token.transfer(dest, amt);
-        call.tx.set_gas(cfg.gas_limit);
-        call.tx.set_gas_price(gas_price); // **the fix**
-        call.tx.set_nonce(*nonce);
+        let mut tx = TxLegacy {
+            chain_id: signer.chain_id(),
+            gas_price,
+            nonce: *nonce,
+            gas_limit: cfg.gas_limit,
+            to: cfg.token_addr.into(),
+            input: SimpleERC20::transferCall {
+                _to: dest,
+                _value: amt,
+            }
+            .abi_encode()
+            .into(),
+            ..Default::default()
+        };
+        let sig = signer.sign_transaction(&mut tx).await.expect("sign");
+        let raw = tx.into_signed(sig).encoded_2718().into();
         *nonce += 1;
 
-        let sig = signer.signer().sign_transaction(&call.tx).await.expect("sign");
-        let raw = call.tx.rlp_signed(&sig);
-
-        batch.push(PendingTx { raw, permit, sent_at: Instant::now() });
+        batch.push(PendingTx {
+            raw,
+            permit,
+            sent_at: Instant::now(),
+        });
     }
 
     batch
 }
 
 fn spawn_receipt_waiter(
-    tx_hash:  H256,
-    permit:   tokio::sync::OwnedSemaphorePermit,
-    provider: Provider<Http>,
-    metrics:  Metrics,
+    tx_hash: B256,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    provider: DynProvider,
+    metrics: Metrics,
 ) {
     const RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -126,7 +150,7 @@ fn spawn_receipt_waiter(
                     break;
                 }
                 Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
-                Err(e)   => {
+                Err(e) => {
                     eprintln!("receipt poll error for {tx_hash:?}: {e}");
                     break;
                 }
@@ -137,16 +161,16 @@ fn spawn_receipt_waiter(
 }
 
 fn process_replies(
-    batch:    Vec<PendingTx>,
-    replies:  Vec<Value>,
-    provider: &Provider<Http>,
-    metrics:  &Metrics,
+    batch: Vec<PendingTx>,
+    replies: Vec<Value>,
+    provider: &DynProvider,
+    metrics: &Metrics,
 ) {
     for (tx, reply) in batch.into_iter().zip(replies) {
         let sub_ms = tx.sent_at.elapsed().as_millis() as u64;
 
         if let Some(tx_hash_str) = reply.get("result").and_then(|v| v.as_str()) {
-            let tx_hash: H256 = tx_hash_str.parse().unwrap_or_default();
+            let tx_hash: B256 = tx_hash_str.parse().unwrap_or_default();
             metrics.record_submitted(sub_ms);
             spawn_receipt_waiter(tx_hash, tx.permit, provider.clone(), metrics.clone());
         } else {
@@ -172,48 +196,46 @@ async fn send_rpc_batch(http: &Client, url: &str, batch: &[PendingTx]) -> Option
         })
         .collect();
 
-    let resp = http.post(url).json(&payload).send().await
+    let resp = http
+        .post(url)
+        .json(&payload)
+        .send()
+        .await
         .inspect_err(|e| eprintln!("❗ batch send error {e}"))
         .ok()?;
 
-    resp.json::<Vec<Value>>().await
+    resp.json::<Vec<Value>>()
+        .await
         .inspect_err(|e| eprintln!("❗ bad JSON reply {e}"))
         .ok()
 }
 
 async fn run_wallet(
-    idx:     usize,
-    wallet:  LocalWallet,
-    provider: Provider<Http>,
-    sem:     Arc<Semaphore>,
+    wallet: PrivateKeySigner,
+    provider: DynProvider,
+    sem: Arc<Semaphore>,
     metrics: Metrics,
     running: Arc<AtomicBool>,
-    http:    Arc<Client>,
-    cfg:     Arc<WorkerConfig>,
+    http: Arc<Client>,
+    cfg: Arc<WorkerConfig>,
 ) {
-    let signer = SignerMiddleware::new(provider.clone(), wallet);
-    let token  = SimpleERC20::new(cfg.token_addr, Arc::new(signer.clone()));
-
-    let mut nonce: u64 = signer
-        .get_transaction_count(signer.address(), Some(BlockNumber::Pending.into()))
+    let mut nonce = provider
+        .get_transaction_count(wallet.address())
+        .pending()
         .await
-        .expect("nonce")
-        .as_u64();
-    println!("erc20 wallet {idx} start‑nonce {nonce}");
+        .expect("nonce");
+    println!("erc20 wallet {} start‑nonce {nonce}", wallet.address());
 
     while running.load(Ordering::Relaxed) {
         let gas_price = match provider.get_gas_price().await {
-            Ok(p)  => p,
+            Ok(p) => p,
             Err(e) => {
                 eprintln!("❗ gas‑price fetch error {e} – using 3 gwei");
-                U256::from(3_000_000_000u64) // 3 gwei fallback
+                3_000_000_000u128 // 3 gwei fallback
             }
         };
 
-        let batch = build_batch(
-            &signer, &token, &sem, &mut nonce,
-            gas_price, &cfg,
-        ).await;
+        let batch = build_batch(&wallet, &sem, &mut nonce, gas_price, &cfg).await;
 
         if batch.is_empty() {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -229,27 +251,70 @@ async fn run_wallet(
 }
 
 pub fn spawn_erc20_workers(
-    provider: Provider<Http>,
-    wallets: Vec<LocalWallet>,
+    provider: DynProvider,
+    wallets: Vec<PrivateKeySigner>,
     metrics: Metrics,
     running: Arc<AtomicBool>,
     max_in_flight: u32,
     cfg: WorkerConfig,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let cfg  = Arc::new(cfg);
+    let cfg = Arc::new(cfg);
     let http = Arc::new(Client::new());
-    let sem  = Arc::new(Semaphore::new(max_in_flight as usize));
+    let sem = Arc::new(Semaphore::new(max_in_flight as usize));
 
     wallets
         .into_iter()
-        .enumerate()
-        .map(|(idx, wallet)| {
+        .map(|wallet| {
             tokio::spawn(run_wallet(
-                idx, wallet,
-                provider.clone(), sem.clone(),
-                metrics.clone(), running.clone(), http.clone(),
+                wallet,
+                provider.clone(),
+                sem.clone(),
+                metrics.clone(),
+                running.clone(),
+                http.clone(),
                 cfg.clone(),
             ))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::address;
+    use rand::SeedableRng;
+
+    #[tokio::test]
+    async fn wallet_derivation_and_legacy_erc20_match_ethers() {
+        let wallets = crate::wallets::derive(
+            "test test test test test test test test test test test junk",
+            2,
+            5757,
+        )
+        .unwrap();
+        assert_eq!(
+            wallets[0].address(),
+            address!("f39fd6e51aad88f6f4ce6ab8827279cfffb92266")
+        );
+        assert_eq!(
+            wallets[1].address(),
+            address!("70997970c51812dc3a010c7d01b50e0d17dc79c8")
+        );
+        let mut nonce = 5;
+        let cfg = WorkerConfig {
+            gas_limit: 120_000,
+            mean_amt: U256::ONE,
+            token_addr: Address::with_last_byte(7),
+            dest_random: false,
+            rpc_url: String::new(),
+            all_addrs: vec![wallets[1].address()],
+            rng: Arc::new(RwLock::new(StdRng::seed_from_u64(15))),
+        };
+        let sem = Arc::new(Semaphore::new(1));
+        let batch = build_batch(&wallets[0], &sem, &mut nonce, 3, &cfg).await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(nonce, 6);
+        // Captured with the previous Ethers worker for the same mnemonic, nonce and fees.
+        assert_eq!(hex_encode(&batch[0].raw), "f8a705038301d4c094000000000000000000000000000000000000000780b844a9059cbb00000000000000000000000070997970c51812dc3a010c7d01b50e0d17dc79c80000000000000000000000000000000000000000000000000000000000000001822d1ea0adcfb9daa394e1c0e04bd6c284626fdd1d9f42df380526143ba5bbbaa340c91ea02385a5d2cf061f017947b540dbe51944c21286f0ae30b38f3450b7c03c8afa71");
+    }
 }

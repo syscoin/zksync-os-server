@@ -9,10 +9,10 @@ import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
-FIXTURE_SHA256 = "98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef"
-PRICED_SHA256 = "087d97da2daa6ae6d94373ca1d2c2b56cf41acbc4c16ceccb86e6f0f53e5d903"
-VALUE_SHA256 = "b2cc63b0b21cf636bdc6aa4b42684a31372caa57f1385316d5f17d4ab5ec4fe8"
-PRICED_VALUE_SHA256 = "e548260418c564f6756b88465d1dd4f8b25501ba40caf78332506c1b791477f7"
+FIXTURE_SHA256 = "1e07e95eaf051f00389325420cb8dec7e77b276773da830b0de18c2296482da9"
+PRICED_SHA256 = "262c52554e32136ab80b51f4c25f665ebfd7854203d65cf6c693a9c4d3b8c295"
+VALUE_SHA256 = "ff82efb759e80d6a3aeb389aac2ccc026d06c3871b4b0ad986b9fe0763bd54b6"
+PRICED_VALUE_SHA256 = "df9d93cdaa56eb11b8d75c30f70b45a6fcd37625d684b2cdd45d8ab5f7260a2b"
 BOOTLOADER = "0x0000000000000000000000000000000000008001"
 MARKER_SLOT = "0x0678b576bbd3b9af1682ceb1adf154bbfad21b773c6a087fc156df41ec0645fc"
 CANONICAL_MARKER = "0x9ce093d8469aca33737fb3f9d194c4e982319de91dc4f86237560fa12fd25662"
@@ -140,11 +140,11 @@ def check_included(url, sender, expected, paid_gas, gas_price):
           expected["frameReceipts"], "frame status and gas")
     def events(logs):
         return [{k: (log[k].lower() if k == "address" else log[k]) for k in ("address", "topics", "data")} for log in logs]
-    transferred = expected.get("transferLogs", [])
+    final_logs = expected.get("transferLogs", expected.get("guardianLogs", []))
     check([events(fr["logs"]) for fr in receipt["frameReceipts"]],
-          [[] for _ in expected["frameReceipts"][:-1]] + [transferred], "ordered per-frame transfer logs")
-    check(events(receipt["logs"]), transferred, "flattened transfer logs")
-    check([int(log["logIndex"], 16) for log in receipt["logs"]], list(range(len(transferred))), "block log indices")
+          [[] for _ in expected["frameReceipts"][:-1]] + [final_logs], "ordered per-frame logs")
+    check(events(receipt["logs"]), final_logs, "flattened logs")
+    check([int(log["logIndex"], 16) for log in receipt["logs"]], list(range(len(final_logs))), "block log indices")
     check(receipt["status"], "0x1" if all(fr["status"] == "0x1" for fr in expected["frameReceipts"]) else "0x0",
           "summary status")
     header = rpc(url, "eth_getBlockByHash", receipt["blockHash"], True)

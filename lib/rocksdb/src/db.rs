@@ -28,9 +28,10 @@ use crate::metrics::{
     RocksdbSizeMetrics,
 };
 
-/// Number of active RocksDB instances used to determine if it's safe to exit current process.
-/// Not properly dropped RocksDB instances can lead to DB corruption.
-static ROCKSDB_INSTANCE_COUNTER: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+// SYSCOIN: Multiple nodes can share a process. A restart must wait for its own
+// database handles without waiting for the nodes that stay online.
+static ROCKSDB_INSTANCES: (Mutex<Vec<Arc<Path>>>, Condvar) =
+    (Mutex::new(Vec::new()), Condvar::new());
 
 /// Describes column family used in a [`RocksDB`] instance.
 pub trait NamedColumnFamily: 'static + Copy {
@@ -130,6 +131,7 @@ pub(crate) struct RocksDBInner {
     db: DB,
     db_name: &'static str,
     cf_names: HashSet<&'static str>,
+    // Drop after the native DB releases its lock, even on the last reader's thread.
     _registry_entry: RegistryEntry,
     // Importantly, `Cache`s must be dropped after `DB`, so we place them as the last field
     // (fields in a struct are dropped in the declaration order).
@@ -459,7 +461,7 @@ impl<CF: NamedColumnFamily> RocksDB<CF> {
             db,
             db_name: CF::DB_NAME,
             cf_names,
-            _registry_entry: RegistryEntry::new(),
+            _registry_entry: RegistryEntry::new(path),
             _caches: caches,
         });
         RocksdbSizeMetrics::register(CF::DB_NAME, Arc::downgrade(&inner));
@@ -744,16 +746,28 @@ impl RocksDB<()> {
     ///
     /// This method is blocking and should be wrapped in `spawn_blocking(_)` if run in the async context.
     pub fn await_rocksdb_termination() {
-        let (lock, cvar) = &ROCKSDB_INSTANCE_COUNTER;
-        let mut num_instances = lock.lock().unwrap();
-        while *num_instances != 0 {
+        let (lock, cvar) = &ROCKSDB_INSTANCES;
+        let mut instances = lock.lock().unwrap();
+        while !instances.is_empty() {
             tracing::info!(
                 "Waiting for all the RocksDB instances to be dropped, {} remaining",
-                *num_instances
+                instances.len()
             );
-            num_instances = cvar.wait(num_instances).unwrap();
+            instances = cvar.wait(instances).unwrap();
         }
         tracing::info!("All the RocksDB instances are dropped");
+    }
+
+    /// Blocks until this process closes all instances under the given directory or
+    /// the timeout expires. Supply the same path prefix used to open the databases.
+    pub fn await_rocksdb_termination_in(root: &Path, timeout: Duration) -> bool {
+        let (lock, cvar) = &ROCKSDB_INSTANCES;
+        let (_guard, result) = cvar
+            .wait_timeout_while(lock.lock().unwrap(), timeout, |instances| {
+                instances.iter().any(|path| path.starts_with(root))
+            })
+            .unwrap();
+        !result.timed_out()
     }
 }
 
@@ -984,25 +998,24 @@ impl Drop for ProfileGuard {
     }
 }
 
-/// Empty struct used to register RocksDB instance
 #[derive(Debug)]
-struct RegistryEntry;
+struct RegistryEntry(Arc<Path>);
 
 impl RegistryEntry {
-    fn new() -> Self {
-        let (lock, cvar) = &ROCKSDB_INSTANCE_COUNTER;
-        let mut num_instances = lock.lock().unwrap();
-        *num_instances += 1;
-        cvar.notify_all();
-        Self
+    fn new(path: &Path) -> Self {
+        let path = Arc::<Path>::from(path);
+        ROCKSDB_INSTANCES.0.lock().unwrap().push(path.clone());
+        Self(path)
     }
 }
 
 impl Drop for RegistryEntry {
     fn drop(&mut self) {
-        let (lock, cvar) = &ROCKSDB_INSTANCE_COUNTER;
-        let mut num_instances = lock.lock().unwrap();
-        *num_instances -= 1;
+        let (lock, cvar) = &ROCKSDB_INSTANCES;
+        // Another handle may already have reopened the same path after DB::drop.
+        lock.lock()
+            .unwrap()
+            .retain(|path| !Arc::ptr_eq(path, &self.0));
         cvar.notify_all();
     }
 }
@@ -1074,6 +1087,29 @@ mod tests {
                 Self::Other => "other",
             }
         }
+    }
+
+    #[test]
+    fn node_restart_waits_for_its_last_reader_only() {
+        let dir = TempDir::new().unwrap();
+        let node = dir.path().join("node");
+        let repository = node.join("repository");
+        let db = RocksDB::<OldColumnFamilies>::new(&repository).unwrap();
+        let reader = db.clone();
+        let sibling = dir.path().join("node-2");
+        let _active = RocksDB::<OldColumnFamilies>::new(&sibling).unwrap();
+        drop(db);
+        assert!(!RocksDB::await_rocksdb_termination_in(
+            &node,
+            Duration::ZERO
+        ));
+        drop(reader);
+        assert!(RocksDB::await_rocksdb_termination_in(&node, Duration::ZERO));
+        assert!(!RocksDB::await_rocksdb_termination_in(
+            &sibling,
+            Duration::ZERO
+        ));
+        let _reopened = RocksDB::<OldColumnFamilies>::new(&repository).unwrap();
     }
 
     #[test]

@@ -8,6 +8,11 @@ With the compiler and Foundry pinned by the Native frame account workflow, gener
 python3 contracts/frame-bootstrap.py --solc /path/to/solc-0.8.28 > frame-bootstrap.json
 ```
 
+Check the manifest SHA-256 against `.github/workflows/native-frame-account.yml`.
+The compact candidate derives implementation `0x71e9258f6075db445bb4efef14c1336610e0d0c3`.
+The recovery creation prefix before constructor arguments has Keccak-256
+`0x4268f0a4914164960e8c655b0a4e8d5bce8421b43299f5dbbf2ae9cac126194e`.
+
 | Artifact | Scope |
 | --- | --- |
 | CREATE2 factory at `0x4e59…956c` | Existing prerequisite. Verify its runtime hash independently against the launch chain / qualified genesis. Do not deploy another factory. |
@@ -18,14 +23,193 @@ python3 contracts/frame-bootstrap.py --solc /path/to/solc-0.8.28 > frame-bootstr
 
 There is no ERC-4337 EntryPoint, bundler, SimpleAccount or wallet paymaster deployment in this Server profile. In particular, protocol L1 transaction fields historically named `paymaster` are not a reason to deploy a wallet paymaster or to change protocol transaction encoding. Multicall3 is not a prerequisite for Frame auth or guardian recovery; an application may define it independently if it demonstrably needs it. The private `ordinary_private_fixture --prepare-release-genesis` example does not produce the 5757 release image.
 
+## Compatibility with Ethereum Frames
+
+The wallet can share the Frame encoder and Guardian policy with a future
+Ethereum account. This implementation requires zkSYS SHRINCS for both the
+PROOF target and the claim. The [EIP-8141 draft](https://eips.ethereum.org/EIPS/eip-8141#protocol-verifiers)
+uses a different key, witness and claim for leanSPHINCS at `0x81a3`.
+An Ethereum deployment needs its own authentication checks, gas calculations
+and verified deployment manifest. A verifier address supplied at registration
+would leave the other checks unchanged.
+
+## Sign-in and destination confirmation
+
+For a single-owner proxy, [ERC-1271](https://eips.ethereum.org/EIPS/eip-1271)
+`isValidSignature` checks a message without paying a fee or advancing the owner.
+The wallet reviews a SIWE request (`personal_sign`) or a typed bridge request for recipient confirmation or native registration
+(`eth_signTypedData_v4`). The relying party supplies the exact personal-message
+or typed-data digest and enforces its own challenge, origin and expiry checks.
+The account binds that digest to its chain ID, proxy address and current owner
+rotation. A validator, freeze, secondary approval or recovery policy disables
+this single-owner check.
+
+The owner commitment binds the hashes of independent message and payment
+public keys. The 5,857-byte witness contains the payment public-key hash
+(32 bytes), message public key (48 bytes) and stateless signature (5,777
+bytes). The account verifies this through ordinary read-only EVM calls.
+Before deployment the wallet wraps the witness per
+[ERC-6492](https://eips.ethereum.org/EIPS/eip-6492). Simulate the pinned
+factory call and verification together. A login never requires sending a
+transaction. Test both states with `PaliFrameMessage.t.sol` and the workflow's
+pinned wallet fixture.
+
+The account program and initial commitment determine its address. Regenerate
+the launch manifest and derived receiving addresses together before funding.
+
+## Spending and recovery on the same account
+
+Set protection on the deployed proxy. Its address and balance stay in place.
+The wallet uses separate SHRINCS keys for the owner and approver. During setup
+Pali verifies a stateless confirmation from the proposed approval key.
+Installing or replacing a guardian also requires that account's owner
+and, when protected, its approver to confirm the specific invitation in
+Pali. These wallet checks cannot authorize a transaction. The contract
+enforces the existing spending policy until the change succeeds.
+To spend, both keys prove the same digest through `0x0102`.
+The account checks both proofs and key rotations before executing the call.
+With zero delay both keys sign immediately. With a delay the owner can
+queue only an exact digest, with zero tip and a capped fee. The request
+cannot pay the recipient. Both keys authorize the matching call at or after
+the deadline and before the seven-day window closes. Both can sign
+`cancelProtected(bytes32)` for the queued digest before the window closes.
+A different queue at the same nonce requires fresh approval.
+The active policy also applies to requests to weaken it.
+Review existing token allowances before enabling protection.
+They can permit transfers outside the account.
+
+The delay uses the inclusion block's L2 timestamp. The zkOS proof binds
+the batch timestamps and NEVM bounds them at commit. A late batch or
+late alert reduces the time available to respond. A 48-hour policy does
+not guarantee 48 hours of notice.
+
+### Recovery on the same proxy
+
+Pali’s single guardian starts recovery by voting for the exact replacement
+keys. The proposal binds the chain, module, account, commitments, rotations,
+policy epoch and salt. The vote leaves spending and queued payments alone.
+If the threshold is reached at time `T`, the execution window opens at
+`T + protectionDelay + delay` (inclusive) and closes `window` seconds later
+(exclusive). After expiry, start a new proposal with a fresh salt.
+
+| Account | Who finishes if a key is required? | Who can veto and remove the guardian? | After recovery |
+| --- | --- | --- | --- |
+| Regular | Owner | Owner | Module removed |
+| Protected | Either spending key | Both keys together | Both roles, module and policy retained |
+
+At execution, the new owner rotation must exceed the live owner rotation.
+The same rule applies independently to the approval key when installed.
+Both checks include rotations during the delay and the key used for consent.
+Pali initially leaves two steps of headroom per role. If the owner starts at
+10 and targets 12, a consent rotation from 11 to 12 would make that request
+stale. If no permitted signer remains, veto where appropriate or let the request
+expire and prepare a fresh proposal. A failed callback cannot install either key.
+The account enforces increasing counters. Only the wallet knows how it
+derived the keys from its seed. Preserve the wallet signing journal.
+
+When a key is required, `decideRecovery(module, epoch, proposal, opensAt, true)`
+approves and installs the keys in one call. Consent lasts only for that call.
+Waiting never waives the key requirement. When it is off, the guardian can
+finish alone and anyone can submit `execute(bytes32)` for the exact proposal
+during the window.
+
+Read both contracts at one canonical block. Match `recoveryState()` to
+`recoveryEpoch()` and recompute the proposal ID from `currentRequest()`.
+Decisions bind the exact opening time and use zero tip. Protected decisions
+with one signature also obey the single-key fee cap.
+
+Only Protected accounts allow `freeze(epoch)`. This separate vote clears the
+queue and pauses spending for seven days. With Pali’s default 48-hour spending
+and 48-hour recovery delays and seven-day window, recovery opens on day 4
+and expires on day 11. A freeze starting at `T` ends on day 7, leaving three
+days to finish while frozen. Normal spending resumes at `freezeUntil()`. Neither
+expiry changes keys or renews a used freeze.
+
+`decideRecovery(..., false)` vetoes the current proposal, removes the guardian
+and ends any freeze in one action. A named proposal can be rejected immediately
+or even after expiry while still current. During the window, transaction order
+decides between veto and completion. For a live freeze alone, use proposal zero
+and `opensAt = freezeUntil()`.
+
+During a freeze both keys can jointly authorize
+`replaceFrozenGuardian(module, epoch, freezeUntil)` to end it and keep the
+timing policy. Replacement, policy edits and even reinstalling the same
+policy reset the one-use freeze. Ordinary edits follow current spending
+rules. Rotations, proposals and recovery preserve the spent marker
+(`freezeUntil() != 0`).
+
+Recovery installs new keys at the same address and ends any freeze. Recovery,
+veto, replacement and policy installation each clear the queue, advance the
+epoch and invalidate earlier proposals.
+
+Sysnode alerts are optional. They cannot detect offline signing-state reuse.
+A missing journal grants no fresh compact slots. Keys under one phrase share
+backup risk. Earlier immutable proxies cannot acquire this policy. Check
+the bootstrap before deriving or funding addresses.
+
+### Private setup gas measurements
+
+In synthetic 5757 zkOS tests, deploying the first proxy and a one-guardian
+module used 8,524,237 gas with a compact signature or 8,858,893 with a stateless
+signature. Activation required a separate transaction using 432,640–432,652 gas.
+The last deployment frame used 33,097 execution and 7,787,700 state gas. At
+7,787,699 state gas deployment reverted but the owner key rotated. Pali budgets
+400,000 execution and 8,000,000 state gas for this frame, with a deployment
+fee cap of `11,000,000 × 2 × baseFee`. These private SYS-funded measurements
+do not establish public prices.
+
+## Guardian activity
+
+The account proxy emits `GuardianActivity(uint8 indexed kind, bytes32 indexed request, uint256 detail)`.
+Read events at the proxy address and keep their block, transaction and log indices.
+A transaction can emit multiple events. For example, releasing a queued policy change
+can emit both an approval and the new policy.
+
+| Kind | Action | Request | Detail |
+| --- | --- | --- | --- |
+| 1 | Set or clear policy | Signing digest | Delay in seconds |
+| 2 | Queue protected action | Queued digest | Earliest execution time |
+| 3 | Approve with both keys | Signing digest | 0 |
+| 4 | Cancel | Queued digest | 0 |
+| 5 | Emergency freeze | Last stored queue digest, or zero | Freeze expiry |
+| 6 | Reach recovery threshold | Proposal | Opening time |
+| 7 | Approve and recover | Proposal | 0 |
+| 8 | Recover | Proposal | 0 |
+| 9 | Decline and remove guardian | Current proposal or zero | Retired policy epoch |
+
+Kind 3 records approval in the rotation frame. It can survive a reverted
+application with receipt status zero. Show the approval separately from the
+payment result. Confirm a transfer from the application outcome and transfer logs.
+
+Kind 5 can include an expired digest because expiry leaves it in storage
+until the freeze clears it. Kind 6 announces the proposal without pausing
+spending. A replacement during a freeze emits kind 3 then kind 1. Recovery
+with a spending key emits kinds 7 and 8 in the same receipt. Guardian-only
+completion emits kind 8. A rejection emits kind 9.
+
 ## Prepaid fees on 5757
 
-The V33 execution guest and the four V33 host dependencies use zkOS
-`b5878cf67e4cf614ab96c7f3419f379cb8142cd6`. Build the sequencer and external
-nodes with `--features zk_os_api_0_5_6/zksys-5757`. Run
+The four V33 host dependencies use zkOS
+`062f5ae9e9629b8177c3b6e0d07fef5336d92215` for 5757 development qualification.
+This revision includes the SHA-aware runner and pins the priced Linux guest
+at `fe795895f441db4df8fa77307a090a09e8cb2951`. The Docker image and
+release binaries select the 5757 host. For a local sequencer or external node,
+use `--features zk_os_api_0_5_6/zksys-5757`. Run
 `python3 scripts/check-v33-frame-fee-overlay.py` to verify the locked
 sources and exercise priced estimates, reservations and registration.
 A build without this profile cannot select 5757 using RPC configuration.
+
+The admission tests keep two prepaid payment pairs in
+`lib/multivm/tests/fixtures`. Each file starts with the initial storage slots
+and bytecode preimages for its own funded tank and account, followed by two
+signed transactions. Counts and variable lengths use little-endian u32.
+The v1 case uses the initial state and pair from
+[zkOS `check_prepaid_pair`](https://github.com/syscoin/zksync-os/blob/ce73b7d1dc7d311b55f3e033739dd89e0f6aafb8/api/tests/canonical_frame_blocks.rs)
+with `eels-pali-5757-server-v1.json` and `pali-5757-prepaid-v1.hex`.
+At 1,007 units per gas the deployed v1 payment reserves 966,341,368 units
+for a 30,100 proof gas budget. The earlier pair reserves 946,201,368 units
+for 10,100 proof gas. The test checks the reservation separately from the
+receipt charge and remaining tank credit.
 
 The ordinary 5757 listener requires the pinned state root and batch-zero
 hash, the authenticated Frame marker and a configured Bridgehub. Server
@@ -33,15 +217,38 @@ checks the NEVM 57 genesis and resolves the registered diamond, protocol
 0.33.2, PoDA scheme 5 and stored batch zero at one finalized block. The
 private 31337 loopback configuration cannot enable public payments.
 
+At 100 native units per gas, the signature check including the warm call costs
+10,100 gas for compact depths 1 through 8, 20,100 for depths 9 through 255,
+and 80,100 for stateless signatures. These are per-check costs. Pali's
+5757 Guardian client budgets 30,100 for a compact proof on a deployed
+account without an approval key to cover fixed transaction costs. Its
+548-byte compact proofs on deployment or under dual protection use 10,100.
+Deployment, rotation and application execution have separate budgets.
+The zkOS bootloader verifies the signature in native Rust. The independent
+reference VM tests in `contracts/test/eels/README.md` use a separate gas
+schedule.
+
 The fee guest uses the existing ZkSysGasTank contract. A fresh chain needs
 the matching deployment, token permissions and funded prepaid credits.
 The approved genesis contains no example balances. Check the CREATE2
 factory, salt and creation bytes including the token proxy argument.
 The tank runtime at `0xb49943ea232624dd4aa63e18186076c6c99a68ef` must hash
 to `0x041faf31b2f3576502f25fd5d106eaf411611e42dc996c28872abe487cb6e269`.
-From a clone containing the pinned Server source, run
-`python3 scripts/check-v33-prepaid-tank.py ../zksync-os ../pali-wallet`
-with offline Foundry and solc 0.8.28. Check the deployed proxy implementation,
+The initial token admin and ProxyAdmin owner is
+`0x622a54Ea3a123127cA5fe8B98DE90E957471093A`. Changing that address changes
+both the proxy constructor and the token initializer. The resulting token
+address also changes the tank address and its immutable runtime.
+
+Use the official Pali and Era release checkouts with Era's OpenZeppelin v4
+submodules, the Server history and the matching zkOS source. With cached
+solc 0.8.28 and Foundry, run
+
+```sh
+python3 scripts/check-v33-prepaid-tank.py ../zksync-os ../pali-wallet ../era-contracts
+```
+
+This rebuilds the four CREATE2 addresses offline and checks the selected
+Pali commit, Server fixture and pinned guest. Check the deployed implementation,
 admin and burner permission separately.
 
 An ordinary priced application estimate uses canonical state at the selected
@@ -62,7 +269,7 @@ proof settlement, qualifies a public send.
 
 The manifest is deliberately read-only. Before use in a launch procedure, verify the registered 5757 genesis and 57 settlement identities separately. Run the exact candidate through the ordinary listener, peer replay, receipt indexing and proof settlement. Confirm native signing, required commitment rotation despite a reverting app call, and guardian recovery. The public-domain reference run is not that qualification.
 
-The qualified template still has an optional ERC-1271 validator hook. That hook is not a native custom PROOF verifier: it neither checks a pinned verifier runtime nor preserves the native rollover rule. Do not expose it as the custom verifier setting for this release. A later template revision must specify and test claim/key encoding, canonical digest binding, pinned verifier runtime, the rollover invariant and a return to the native policy through guardian recovery; it requires fresh wallet, genesis and proof qualification before addresses are generated for release.
+The template has an optional ERC-1271 validator hook. That hook is not a native custom PROOF verifier: it neither checks a pinned verifier runtime nor preserves the native rollover rule. Do not expose it as the custom verifier setting for this release. A later template revision must specify and test claim/key encoding, canonical digest binding, pinned verifier runtime, the rollover invariant and a return to the native policy through guardian recovery; it requires fresh wallet, genesis and proof qualification before addresses are generated for release.
 
 ### Fee asset observation
 
@@ -71,6 +278,12 @@ original attempt index and canonical hash. This identifies the payer, asset,
 reserve, base, tip and refund even when the application also changes the
 credit balance. Server checks the hash and payer before attaching metadata.
 
+For a no-blob Frame, the transaction's `gasPrice` and receipt's
+`effectiveGasPrice` report the execution price returned by `GASPRICE`.
+It is the smaller of `baseFee + tip` and `floor(maxFee / maxGas)`.
+The final charge uses the gas actually consumed and can exceed
+`gasUsed * effectiveGasPrice`. With a zero tip the product is exact.
+
 RPC receipts include the exact charge `frameFeePaid` and, when the VM
 observed it, `frameFeeAsset`: `{"kind":"nativeSys"}` or
 `{"kind":"prepaidZkSys","tank":"0x…"}`. These are optional JSON metadata,
@@ -78,3 +291,46 @@ not new EIP-8141 receipt fields. Old RocksDB rows still decode, and rows
 without an observed asset omit the asset rather than assuming SYS. The
 existing trailing metadata format is extended for new records; this is
 not a claim that older binaries can read the new records after downgrade.
+
+### Otterscan fee reporting
+
+`ots_getBlockTransactions`, `ots_searchTransactionsBefore` and
+`ots_searchTransactionsAfter` preserve `payer`, `frameFeePaid` and
+`frameFeeAsset` on the receipt when available. Zero is a recorded payment.
+An absent amount is unknown.
+
+Both Otterscan block detail methods retain `totalFees` for compatibility.
+It sums base units across assets. Use `totalFeesByAsset` for accounting.
+Each entry carries `asset`, `totalFees`, `transactionCount` and
+`estimatedCount`. A null asset means the unit is unknown. Each prepaid tank
+has its own entry. `estimatedFeeCount` counts historical gas-product estimates
+across all entries. A missing transaction body with no recorded charge
+also counts as an estimate in the unknown group.
+
+## Separate NEVM Guardian profile
+
+The opt-in `nevm-guardian-v1` implementation applies to new NEVM accounts.
+Generate a review manifest with `python3 contracts/frame-bootstrap.py --chain-id 57`
+or `--chain-id 5700`. Both use implementation
+`0xd647d14747ae99d41f6e5462a55a19da5d706770`. This changes the proxy creation
+code and therefore the funding address even with the same salt and initial
+owner. Retain the original profile for access to prior addresses. The default
+5757 manifest and the 5757 rules below stay unchanged.
+
+A protected account pays for queueing before the second signer approves the
+payment. The installed single-key limit bounds the entire fee for that request
+and for single-key Protected recovery consent. The account also caps the
+signed tip at 10,000 wei per gas on those actions, recovery veto and frozen
+Guardian replacement. This limits the portion a single signer can direct to
+a producer and allows the current default Sysgeth miner to include the request.
+The eventual payment requires both signatures and has its own signed fee terms.
+
+Pali selects 10,000 wei per gas for these management calls. A higher base fee
+can leave too little of the total fee available for the tip. Review a fresh
+quote if the old one no longer fits and the request remains unsigned. A miner
+requiring a higher tip can exclude these calls. The cap also prevents a tip
+bump above it for a pending transaction. Check pending status before retrying.
+
+The review manifest grants no deployment authority. Verify the selected
+implementation, chain identity, complete wallet flows and recovery on the
+intended network before allowing funding or activating either host.

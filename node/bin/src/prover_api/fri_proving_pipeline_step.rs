@@ -86,7 +86,11 @@ impl PipelineComponent for FriProvingPipelineStep {
         tokio::select! {
             result = async {
                 while let Some(batch) = input.recv_and_record_picked(&state_reporter).await {
-                    if batch.batch.batch_info.protocol_version.is_direct_poda_v33() {
+                    // The startup proof cursor also controls job assignment. A proved
+                    // batch awaiting execution can outlive its NEVM receipt.
+                    if batch.batch_number() <= self.last_proved_batch_number {
+                        output.send_and_record(batch.with_data(FriProof::AlreadySubmittedToL1), &state_reporter)?;
+                    } else if batch.batch.batch_info.protocol_version.is_direct_poda_v33() {
                         let (checker, queue, deployment) = self.direct_receipts.as_ref().ok_or_else(|| anyhow::anyhow!("missing direct GKR receipt verifier"))?;
                         let ProverInput::DirectGkr(job) = &batch.data else {
                             anyhow::bail!("missing direct batch assignment");
@@ -97,18 +101,13 @@ impl PipelineComponent for FriProvingPipelineStep {
                             queue.complete(name)?;
                         }
                         output.send_and_record(batch.with_data(receipt), &state_reporter)?;
-                    } else if batch.batch_number() > self.last_proved_batch_number {
+                    } else {
                         tracing::info!(
                             "Received batch for FRI proving: {:?}",
                             batch.batch_number()
                         );
                         // Add job directly to FriJobManager - this will await if queue is full
                         self.fri_job_manager.add_job(batch).await
-                    } else {
-                        // Already proven - send with fake proof to pass through the pipeline
-                        let batch_with_fake_proof = batch.with_data(FriProof::AlreadySubmittedToL1);
-                        output
-                            .send_and_record(batch_with_fake_proof, &state_reporter)?;
                     }
                 }
                 Ok::<(), anyhow::Error>(())
@@ -132,5 +131,58 @@ impl PipelineComponent for FriProvingPipelineStep {
                 return Ok(());
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ProofStorageConfig;
+    use crate::prover_api::test_util::create_test_batch_envelope_with_data;
+    use zksync_os_types::ProtocolSemanticVersion;
+
+    #[tokio::test]
+    async fn restart_passes_proved_batches_without_receipts_and_checks_the_next_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = ProofStorage::new(ProofStorageConfig {
+            path: dir.path().to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (step, _manager) = FriProvingPipelineStep::new(storage, 3, Duration::from_secs(30), 1);
+        let (sender, input) = mpsc::channel(4);
+        let (output, mut proofs) = mpsc::channel(4);
+        let (reporter, _state) = ComponentStateReporter::new("fri_restart");
+
+        // L1 already accepted the first three proofs. There is no new assignment
+        // for them and the corresponding NEVM receipts can have expired.
+        for (number, minor, data) in [
+            (1, 32, ProverInput::Fake),
+            (2, 33, ProverInput::DirectGkr(None)),
+            (3, 33, ProverInput::DirectGkr(None)),
+            (4, 33, ProverInput::DirectGkr(Some("job4".into()))),
+        ] {
+            let batch = create_test_batch_envelope_with_data(
+                number,
+                ProtocolSemanticVersion::new(0, minor, 0),
+                data,
+            );
+            sender.send(batch).await.unwrap();
+        }
+        drop(sender);
+
+        // A missing verifier must still stop the first *unproved* batch.
+        let err = step
+            .run(PeekableReceiver::new(input), output, reporter)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "missing direct GKR receipt verifier");
+        for number in 1..=3 {
+            let proof = proofs.try_recv().expect("proved batch must pass through");
+            assert_eq!(proof.batch_number(), number);
+            assert!(matches!(proof.data, FriProof::AlreadySubmittedToL1));
+        }
+        assert!(proofs.recv().await.is_none());
     }
 }

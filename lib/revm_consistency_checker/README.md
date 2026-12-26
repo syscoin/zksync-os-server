@@ -1,6 +1,6 @@
 # REVM Consistency Checker
 
-This crate contains a component that executes ZKsync OS blocks on an alternative implementation of the Execution Environment (EE) and compares the resulting state changes with those from the original EE. It uses a variant of REVM that supports all custom ZKsync OS features.
+This crate contains a component that executes ZKsync OS blocks on an alternative implementation of the Execution Environment (EE) and compares the resulting state changes with those from the original EE. It uses a variant of REVM adapted for ZKsync OS.
 
 The consistency checker operates on already executed blocks because ZKsync REVM needs to know how much gas each transaction consumed. This is due to double accounting in ZKsync OS. Sometimes a transaction may consume more gas than it would on a vanilla EVM because it uses additional “native resources". 
 
@@ -23,9 +23,17 @@ ZKsync OS block execution already produces a list of state diffs, so we compare 
 
 ## What happen if there is a divergence?
 
-If ZKsync OS diverges from REVM, the component doesn’t crash. It only logs a warning.
+By default a divergence produces a warning. With `revm_consistency_checker_revert_on_divergence`
+enabled, a divergence can also trigger rollback and signer blacklisting.
 
 ## Limitations
+
+The pinned REVM accepts one call per transaction. It cannot replay a Syscoin
+canonical Frame transaction. The checker skips the entire block if it contains
+one, including any ordinary transactions in that block. Each skip increments
+`revm_blocks_skipped`. The first such skip logs a warning and subsequent ones
+log at debug level. A skipped block has no independent REVM comparison. The
+checker resumes on the next supported block using its parent state.
 
 The consistency checker doesn't check divergences in:
 - L2 -> L1 messeges

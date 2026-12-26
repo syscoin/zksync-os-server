@@ -33,16 +33,23 @@ jobs:
   #       Build server       #
   ############################
   build:
-    runs-on: matterlabs-ci-runner-high-performance
+    # SYSCOIN: Limit concurrent Rust and native builds on standard hosted runners.
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      CARGO_INCREMENTAL: '0'
     steps:
       - name: Checkout code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Setup runner
         uses: ./.github/actions/runner-setup
+        with:
+          hosted_cpu: 'true'
 
       - name: Build server
-        run: cargo build --release --bin zksync-os-server --features gcp
+        run: cargo build --locked --release --bin zksync-os-server --features gcp,zk_os_api_0_5_6/zksys-5757
 
       - name: Upload server binary
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -57,8 +64,13 @@ jobs:
   #     Format and lint      #
   ############################
   format-and-lint:
-    runs-on: matterlabs-ci-runner-high-performance
+    # SYSCOIN: Limit concurrent Rust and native builds on standard hosted runners.
+    runs-on: ubuntu-24.04
     env:
+      CARGO_BUILD_JOBS: '2'
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
       ZKSYNC_USE_CUDA_STUBS: true
     steps:
       - name: Checkout code
@@ -66,6 +78,8 @@ jobs:
 
       - name: Setup runner
         uses: ./.github/actions/runner-setup
+        with:
+          hosted_cpu: 'true'
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -78,13 +92,21 @@ jobs:
   #      Run unit and core integration tests      #
   #################################################
   test:
-    runs-on: matterlabs-ci-runner-high-performance
+    # SYSCOIN: Limit concurrent Rust and native builds on standard hosted runners.
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      CARGO_INCREMENTAL: '0'
+      NEXTEST_TEST_THREADS: '2'
     steps:
       - name: Checkout code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Setup runner
         uses: ./.github/actions/runner-setup
+        with:
+          hosted_cpu: 'true'
 
       - name: Run tests
         run: cargo nextest run --release --workspace ${NEXTEST_ITERATIONS}
@@ -170,6 +192,9 @@ jobs:
   #  Build prover integration tests  #
   ####################################
   build-prover-tests:
+    # SYSCOIN: Enable only when both the build and GPU runners are available.
+    # Otherwise this fork waits a day for a runner before the aggregate can finish.
+    if: github.repository != 'syscoin/zksync-os-server' || vars.SYSCOIN_GPU_RUNNERS == 'true'
     runs-on: matterlabs-ci-runner-ultra-performance
     steps:
 
@@ -227,7 +252,6 @@ jobs:
           name: ${{ env.PROVER_GPU_TESTS }}
 
       - name: Download CRS setup file
-        if: steps.cache-crs.outputs.cache-hit != 'true'
         env:
           # Download CRS file from EU storage for GPU runner
           CRS_FILE_URL: https://storage.googleapis.com/matterlabs-setup-keys-europe/setup-keys/setup_compact.key
@@ -297,6 +321,23 @@ jobs:
         config-tests,
       ]
     steps:
+      - name: Report GPU prover coverage
+        shell: bash
+        env:
+          PROVER_BUILD: ${{ needs.build-prover-tests.result }}
+          PROVER_TESTS: ${{ needs.prover-tests.result }}
+        run: |
+          if [[ "$PROVER_BUILD" == success && "$PROVER_TESTS" == success ]]; then
+            result="Legacy GPU prover tests passed (v30.2 and v31.0)"
+          else
+            result="Legacy GPU prover coverage incomplete (v30.2 and v31.0)"
+            echo "::warning title=$result::Build $PROVER_BUILD, GPU tests $PROVER_TESTS."
+          fi
+          {
+            printf '### %s\n\nBuild `%s` · GPU tests `%s`\n\n' "$result" "$PROVER_BUILD" "$PROVER_TESTS"
+            echo 'Direct NEVM v33.2 on chain 5757 requires a separate proof and finalized settlement.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Status
         run: |
           # This will check all jobs status in the `needs` list, and fail job if one is failed.

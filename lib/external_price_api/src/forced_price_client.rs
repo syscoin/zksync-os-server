@@ -13,7 +13,7 @@ use crate::{APIToken, ForcedPriceClientConfig, PriceApiClient, ZK_L1_ADDRESS};
 #[derive(Debug)]
 pub struct ForcedPriceClient {
     // Configured base ratios for tokens. Note, these are ratios for 1 **token**, not base unit.
-    eth_base_ratio: Option<Ratio<BigUint>>,
+    native_base_ratio: Option<Ratio<BigUint>>,
     zk_base_ratio: Option<Ratio<BigUint>>,
     erc20_base_ratios: HashMap<Address, Ratio<BigUint>>,
 
@@ -29,7 +29,7 @@ impl ForcedPriceClient {
     pub fn new(mut forced_config: ForcedPriceClientConfig) -> Self {
         tracing::debug!(?forced_config, "Creating ForcedPriceClient");
 
-        let eth_base_ratio = forced_config
+        let native_base_ratio = forced_config
             .prices
             .remove(&Address::ZERO)
             .or_else(|| forced_config.prices.remove(&Address::with_last_byte(0x01)))
@@ -53,7 +53,7 @@ impl ForcedPriceClient {
         let next_value_fluctuation_limit = forced_config.next_value_fluctuation.clamp(0.0, 100.0);
 
         Self {
-            eth_base_ratio,
+            native_base_ratio,
             zk_base_ratio,
             erc20_base_ratios,
             previous_ratios: Mutex::new(HashMap::new()),
@@ -68,7 +68,7 @@ impl PriceApiClient for ForcedPriceClient {
     /// Returns the configured ratio with fluctuation applied if enabled
     async fn fetch_ratio(&self, token: APIToken) -> anyhow::Result<TokenApiRatio> {
         let base_ratio = match &token {
-            APIToken::ETH => self.eth_base_ratio.clone(),
+            APIToken::ETH | APIToken::SYS => self.native_base_ratio.clone(),
             APIToken::ZK => self.zk_base_ratio.clone(),
             APIToken::ERC20 { address, .. } => self.erc20_base_ratios.get(address).cloned(),
         };
@@ -86,8 +86,8 @@ impl PriceApiClient for ForcedPriceClient {
             .unwrap_or(base_ratio.clone());
 
         let mut rng = rand::rng();
-        let next_fluctuation =
-            rng.random_range(-self.next_value_fluctuation_limit..self.next_value_fluctuation_limit);
+        let next_fluctuation = rng
+            .random_range(-self.next_value_fluctuation_limit..=self.next_value_fluctuation_limit);
         let multiplier = fluctuation_to_multiplier(next_fluctuation);
         let mut new_ratio = previous_ratio * multiplier;
 

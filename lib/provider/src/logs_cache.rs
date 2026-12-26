@@ -347,6 +347,54 @@ impl LogsCache {
 mod tests {
     use super::*;
 
+    use alloy::providers::ProviderBuilder;
+    use alloy::rpc::types::Block;
+    use alloy::transports::mock::Asserter;
+
+    #[tokio::test]
+    async fn numeric_log_cache_can_lag_a_replaced_block() {
+        let old_hash = B256::repeat_byte(1);
+        let new_hash = B256::repeat_byte(2);
+        let tx_hash = B256::repeat_byte(3);
+        let log = |hash| Log {
+            block_number: Some(42),
+            block_hash: Some(hash),
+            transaction_hash: Some(tx_hash),
+            ..Log::default()
+        };
+        let mut old_head: Block = Block::default();
+        old_head.header.inner.number = 42;
+        old_head.header.hash = old_hash;
+        let (_head_tx, head_rx) = watch::channel(old_head.header);
+        let cache = LogsCache::new(head_rx, 4, 57);
+        {
+            let mut recent = cache.recent.write().await;
+            recent.push_head(42, old_hash, vec![log(old_hash)]).unwrap();
+            recent.synced_with_hash = old_hash;
+        }
+        let calls = Asserter::new();
+        let provider = ProviderBuilder::new().connect_mocked_client(calls.clone());
+
+        // SYSCOIN: Before the header watcher notices the reorg, a numeric query can hit the
+        // old branch even though the RPC already serves the new branch at that height.
+        assert_eq!(
+            cache
+                .get_logs(provider.root(), &Filter::new().from_block(42).to_block(42))
+                .await
+                .unwrap(),
+            vec![log(old_hash)]
+        );
+        calls.push_success(&vec![log(new_hash)]);
+        assert_eq!(
+            cache
+                .get_logs(provider.root(), &Filter::new().at_block_hash(new_hash))
+                .await
+                .unwrap(),
+            vec![log(new_hash)]
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
     #[test]
     fn payload_eviction_preserves_contiguous_coverage_and_recovers_after_a_gap() {
         let mut recent = RecentLogs::new(128);

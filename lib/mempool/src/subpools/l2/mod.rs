@@ -4,6 +4,7 @@ use crate::metrics::ViseRecorder;
 use crate::subpools::rate_limited_l2::{RateLimitedL2Subpool, TxGasRateLimiter};
 use crate::{L2PooledTransaction, TxGasRateLimitConfig, TxValidatorConfig};
 use alloy::consensus::{Transaction, transaction::Recovered};
+use alloy::eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
 use alloy::primitives::{Address, B256, TxHash};
 use futures::Stream;
 use reth_chainspec::ChainSpecProvider;
@@ -144,6 +145,9 @@ pub trait L2Subpool:
 
     fn best_transactions_stream(&self) -> L2TransactionsStream {
         let pool = self.clone();
+        // SYSCOIN: Subscribe first so a transaction inserted during the best-tx snapshot still wakes the stream.
+        let pending_txs_listener =
+            self.pending_transactions_listener_for(TransactionListenerKind::All);
         L2TransactionsStream {
             current: Box::new(move |admission| {
                 pool.get(&admission.hash()).is_some() && pool.current_frame(admission)
@@ -152,8 +156,7 @@ pub trait L2Subpool:
                 last_polled_tx: None,
                 txs: self.best_transactions(),
             })),
-            pending_txs_listener: self
-                .pending_transactions_listener_for(TransactionListenerKind::All),
+            pending_txs_listener,
         }
     }
 }
@@ -276,6 +279,8 @@ pub fn in_memory(
         };
         let eth_validator = builder
             .no_prague()
+            // Keep the startup ceiling independent of the stored tip until the first head update.
+            .set_block_gas_limit(ETHEREUM_BLOCK_GAS_LIMIT_30M)
             .with_max_tx_input_bytes(validator_config.max_input_bytes)
             // set tx_fee_cap to 0, effectively disabling the tx fee checks in the reth mempool
             // this is necessary to process transactions with more than 1e18 tx fee

@@ -16,6 +16,7 @@ const AUTH_HEADER: &str = "x-cmc_pro_api_key";
 const DEFAULT_API_URL: &str = "https://pro-api.coinmarketcap.com";
 const ALLOW_TOKENS_ONLY_ON_PLATFORM_ID: i32 = 1; // 1 = Ethereum
 const ETHEREUM_ID: i32 = 1027;
+const SYSCOIN_ID: i32 = 541;
 const ZKSYNC_ID: i32 = 24091;
 
 #[derive(Debug)]
@@ -170,12 +171,21 @@ impl PriceApiClient for CmcPriceApiClient {
     async fn fetch_ratio(&self, token: APIToken) -> anyhow::Result<TokenApiRatio> {
         let (price_f64, decimals) = match token {
             APIToken::ETH => (self.get_token_price_by_id(ETHEREUM_ID).await?, ZK_DECIMALS),
+            APIToken::SYS => (
+                self.get_token_price_by_id(SYSCOIN_ID).await?,
+                token.decimals(),
+            ),
             APIToken::ERC20 { address, decimals } => {
                 (self.get_token_price_by_address(address).await?, decimals)
             }
             APIToken::ZK => (self.get_token_price_by_id(ZKSYNC_ID).await?, ZK_DECIMALS),
         };
 
+        // SYSCOIN: Upstream fix. Invalid quotes must reach the retry path before ratio conversion.
+        anyhow::ensure!(
+            price_f64.is_finite() && price_f64 > 0.0,
+            "Invalid price for {token}"
+        );
         let res = TokenApiRatio::from_f64_decimals_and_timestamp(price_f64, decimals, None);
         tracing::trace!("fetch_ratio({token:?}): ratio {:?}", res.ratio.to_f64());
         Ok(res)

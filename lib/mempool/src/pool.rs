@@ -51,6 +51,8 @@ struct Subcomponents {
 pub struct Config {
     pub node_role: NodeRole,
     pub chain_id: ChainId,
+    // SYSCOIN: this chain has a certified parent boundary for priority admission.
+    pub require_finalized_priority: bool,
     pub interop_roots_per_tx: usize,
     pub bytecode_supplier_address: Address,
     pub l1_watcher_config: L1WatcherConfig,
@@ -92,6 +94,7 @@ impl<T: L2Subpool> Pool<T> {
         let l1_tx_watcher = L1TxWatcher::create_watcher(
             config.l1_watcher_config.clone(),
             l1_state.diamond_proxy_l1.clone(),
+            config.require_finalized_priority,
             l1_subpool.clone(),
         )
         .await

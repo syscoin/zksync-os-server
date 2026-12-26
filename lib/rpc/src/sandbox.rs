@@ -2,6 +2,10 @@ use crate::trace_filter::{is_asset_tracker_root_call, without_ignored_roots};
 use alloy::primitives::{Address, B256, Bytes, U256};
 use alloy::rpc::types::trace::geth::{CallConfig, CallFrame, CallLogFrame};
 use alloy::sol_types::{ContractError, GenericRevertReason};
+use zk_os_api_0_5_6::{
+    frame_receipt::Status,
+    frame_wire::{FrameMode, FrameTransaction, constraints::ATOMIC_BATCH},
+};
 use zksync_os_evm_errors::EvmError;
 use zksync_os_interface::error::InvalidTransaction;
 use zksync_os_interface::tracing::{
@@ -9,10 +13,10 @@ use zksync_os_interface::tracing::{
     EvmResources, EvmTracer, NopTracer, NopValidator,
 };
 use zksync_os_interface::traits::{NoopTxCallback, TxListSource};
-use zksync_os_interface::types::{ExecutionResult, TxOutput};
+use zksync_os_interface::types::{ExecutionOutput, ExecutionResult, TxOutput};
 use zksync_os_multivm::{run_block, simulate_tx};
 use zksync_os_storage_api::{BlockContext, ViewState};
-use zksync_os_types::{ZkTransaction, ZksyncOsEncode};
+use zksync_os_types::{L2Envelope, ZkEnvelope, ZkTransaction, ZksyncOsEncode};
 
 /// EVM max stack size.
 pub const STACK_SIZE: usize = 1024;
@@ -73,12 +77,8 @@ pub fn call_trace_simulate(
     state_view: impl ViewState,
     call_config: CallConfig,
 ) -> anyhow::Result<CallFrame> {
-    let mut tracer = CallTracer::new_with_config(
-        vec![tx.clone()],
-        call_config.with_log.unwrap_or_default(),
-        call_config.only_top_call.unwrap_or_default(),
-    );
-    let encoded_tx = tx.encode();
+    let mut tracer = CallTracer::new(call_config);
+    let encoded_tx = tx.clone().encode();
 
     block_context.eip1559_basefee = U256::from(0);
 
@@ -91,20 +91,11 @@ pub fn call_trace_simulate(
         &mut NopValidator,
     )?;
 
-    let frame = tracer
+    tracer
         .transactions
-        .last_mut()
-        .expect("no transaction traced");
-    let top_level_execution_succeeded = tracer
-        .top_level_execution_succeeded
-        .last()
-        .copied()
-        .unwrap_or(false);
-    if let Ok(tx_output) = tx_result {
-        reconcile_trace_with_output(frame, &tx_output, top_level_execution_succeeded);
-    }
-
-    Ok(std::mem::take(frame))
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("no transaction traced"))?
+        .resolve(&tx, tx_result.as_ref().ok(), call_config)
 }
 
 pub fn call_trace(
@@ -113,14 +104,9 @@ pub fn call_trace(
     state_view: impl ViewState,
     call_config: CallConfig,
 ) -> anyhow::Result<Vec<CallFrame>> {
-    let mut tracer = CallTracer::new_with_config(
-        txs.clone(),
-        call_config.with_log.unwrap_or_default(),
-        call_config.only_top_call.unwrap_or_default(),
-    );
-
+    let mut tracer = CallTracer::new(call_config);
     let tx_source = TxListSource {
-        transactions: txs.into_iter().map(|tx| tx.encode()).collect(),
+        transactions: txs.iter().cloned().map(|tx| tx.encode()).collect(),
     };
     let block_output = run_block(
         block_context,
@@ -133,29 +119,198 @@ pub fn call_trace(
     )?;
 
     anyhow::ensure!(
-        tracer.transactions.len() == block_output.tx_results.len(),
-        "tracer recorded {} frames but VM returned {} results",
+        tracer.transactions.len() == txs.len() && block_output.tx_results.len() == txs.len(),
+        "expected {} transactions, recorded {} traces and {} results",
+        txs.len(),
         tracer.transactions.len(),
         block_output.tx_results.len(),
     );
-    anyhow::ensure!(
-        tracer.transactions.len() == tracer.top_level_execution_succeeded.len(),
-        "tracer recorded {} frames but tracked {} top-level execution results",
-        tracer.transactions.len(),
-        tracer.top_level_execution_succeeded.len(),
-    );
-    for ((frame, tx_result), top_level_execution_succeeded) in tracer
+    let mut included = 0;
+    tracer
         .transactions
+        .into_iter()
+        .zip(&txs)
+        .zip(&block_output.tx_results)
+        .map(|((mut trace, tx), result)| {
+            if result.is_ok() {
+                if !tracer.only_top_call
+                    && let ZkEnvelope::L2(L2Envelope::Frame(frame)) = tx.envelope()
+                    && frame.is_general()
+                {
+                    let receipt = block_output
+                        .frame_receipts
+                        .get(&included)
+                        .and_then(|r| r.as_receipt()?.frames.as_ref())
+                        .ok_or_else(|| anyhow::anyhow!("missing Frame receipt during replay"))?;
+                    if receipt
+                        .frame_receipts
+                        .iter()
+                        .any(|r| r.status == Status::Failed as u8)
+                    {
+                        mark_atomic_rollbacks(
+                            &mut trace.roots,
+                            frame,
+                            receipt.frame_receipts.iter().map(|r| r.status),
+                        )?;
+                    }
+                }
+                included += 1;
+            }
+            trace.resolve(tx, result.as_ref().ok(), call_config)
+        })
+        .collect()
+}
+
+struct FinishedCalls {
+    roots: Vec<CallFrame>,
+    execution_succeeded: bool,
+}
+
+impl FinishedCalls {
+    fn resolve(
+        mut self,
+        tx: &ZkTransaction,
+        output: Option<&TxOutput>,
+        config: CallConfig,
+    ) -> anyhow::Result<CallFrame> {
+        // A general Frame can make several independent calls, including setup and
+        // verification. Use the signer's zero-value self-call as the Geth envelope.
+        // Gas and status belong to the whole transaction, not to any one action.
+        if matches!(tx.envelope(), ZkEnvelope::L2(L2Envelope::Frame(f)) if f.is_general()) {
+            let output =
+                output.ok_or_else(|| anyhow::anyhow!("included Frame rejected during replay"))?;
+            let only_top_call = config.only_top_call.unwrap_or_default();
+            let mut root = CallFrame {
+                typ: "CALL".into(),
+                from: tx.signer(),
+                to: Some(tx.signer()),
+                value: Some(U256::ZERO),
+                gas: U256::from(tx.gas_limit()),
+                gas_used: U256::from(output.gas_used),
+                calls: if only_top_call {
+                    Vec::new()
+                } else {
+                    self.roots
+                },
+                ..Default::default()
+            };
+            root.output = Some(match &output.execution_result {
+                ExecutionResult::Success(
+                    ExecutionOutput::Call(bytes) | ExecutionOutput::Create(bytes, _),
+                ) => Bytes::copy_from_slice(bytes),
+                ExecutionResult::Revert(bytes) => {
+                    root.error = Some("execution reverted".into());
+                    root.revert_reason = maybe_revert_reason(bytes);
+                    Bytes::copy_from_slice(bytes)
+                }
+            });
+            if !only_top_call && config.with_log.unwrap_or_default() {
+                reconcile_frame_logs(&mut root, output);
+            }
+            return Ok(root);
+        }
+
+        anyhow::ensure!(self.roots.len() <= 1, "unexpected multiple EVM roots");
+        if let Some(mut root) = self.roots.pop() {
+            if let Some(output) = output {
+                reconcile_trace_with_output(&mut root, output, self.execution_succeeded);
+            }
+            return Ok(root);
+        }
+
+        Ok(CallFrame {
+            from: tx.signer(),
+            gas: U256::from(tx.gas_limit()),
+            gas_used: U256::from(tx.gas_limit()),
+            to: tx.to(),
+            input: tx.input().clone(),
+            error: Some("transaction failed before execution".into()),
+            value: Some(tx.value()),
+            typ: if tx.to().is_some() { "CALL" } else { "CREATE" }.into(),
+            ..Default::default()
+        })
+    }
+}
+
+// A failed atomic group rolls back earlier successes but keeps their
+// individual success statuses. Native proofs, skipped actions and failures
+// before EVM entry have no call frame, so pair only successful body calls.
+fn mark_atomic_rollbacks(
+    roots: &mut [CallFrame],
+    frame: &zksync_os_types::FrameEnvelope,
+    statuses: impl ExactSizeIterator<Item = u8>,
+) -> anyhow::Result<()> {
+    let wire = FrameTransaction::decode(frame.raw())
+        .map_err(|_| anyhow::anyhow!("invalid Frame during replay"))?;
+    anyhow::ensure!(
+        wire.frames().len() == statuses.len(),
+        "Frame receipt length mismatch"
+    );
+    let mut calls = roots
         .iter_mut()
-        .zip(block_output.tx_results.iter())
-        .zip(tracer.top_level_execution_succeeded.iter().copied())
-    {
-        if let Ok(tx_output) = tx_result {
-            reconcile_trace_with_output(frame, tx_output, top_level_execution_succeeded);
+        .filter(|c| c.typ == "CALL" && c.error.is_none());
+    let mut pending = Vec::<&mut CallFrame>::new();
+    for (action, status) in wire.frames().zip(statuses) {
+        let joins_next = action.flags & ATOMIC_BATCH != 0;
+        if status == Status::Failed as u8 {
+            for prior in pending.drain(..) {
+                prior.error = Some("atomic batch reverted".into());
+            }
+        } else if status == Status::Success as u8
+            && matches!(action.mode, FrameMode::Default | FrameMode::Sender)
+        {
+            let call = calls
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("missing Frame body call"))?;
+            let target = action
+                .target
+                .map(|a| Address::from(*a))
+                .unwrap_or(frame.claimed_sender());
+            anyhow::ensure!(
+                call.to == Some(target)
+                    && call.input.as_ref() == action.data
+                    && call.value == Some(action.value),
+                "Frame body call differs from replay"
+            );
+            if joins_next {
+                pending.push(call);
+            }
+        }
+        if !joins_next {
+            pending.clear();
         }
     }
+    anyhow::ensure!(calls.next().is_none(), "extra Frame body call");
+    Ok(())
+}
 
-    Ok(tracer.transactions)
+// Atomic Frame actions can roll back earlier events without reverting the
+// transaction. Keep per-call attribution only if it matches the receipt.
+fn reconcile_frame_logs(root: &mut CallFrame, output: &TxOutput) {
+    if root
+        .iter()
+        .flat_map(|call| &call.logs)
+        .cloned()
+        .map(CallLogFrame::into_log)
+        .eq(output.logs.iter().cloned())
+    {
+        return;
+    }
+    let mut pending = vec![&mut *root];
+    while let Some(call) = pending.pop() {
+        call.logs.clear();
+        pending.extend(&mut call.calls);
+    }
+    root.logs = output
+        .logs
+        .iter()
+        .map(|log| CallLogFrame {
+            address: Some(log.address),
+            topics: Some(log.topics().to_vec()),
+            data: Some(log.data.data.clone()),
+            ..Default::default()
+        })
+        .collect();
 }
 
 /// Reconciles the tracer's view of a transaction with the actual execution result.
@@ -187,9 +342,7 @@ fn reconcile_trace_with_output(
 
 #[derive(Default)]
 pub struct CallTracer {
-    input_transactions: Vec<ZkTransaction>,
-    transactions: Vec<CallFrame>,
-    top_level_execution_succeeded: Vec<bool>,
+    transactions: Vec<FinishedCalls>,
     unfinished_calls: Vec<CallFrame>,
     finished_calls: Vec<CallFrame>,
     current_call_depth: usize,
@@ -207,47 +360,12 @@ enum CreateType {
 }
 
 impl CallTracer {
-    pub fn new_with_config(
-        input_transactions: Vec<ZkTransaction>,
-        collect_logs: bool,
-        only_top_call: bool,
-    ) -> Self {
+    fn new(config: CallConfig) -> Self {
         Self {
-            input_transactions,
-            transactions: vec![],
-            top_level_execution_succeeded: vec![],
-            unfinished_calls: vec![],
-            finished_calls: vec![],
-            current_call_depth: 0,
-            current_tx_top_level_execution_succeeded: false,
-            collect_logs,
-            only_top_call,
-            create_operation_requested: None,
-        }
-    }
-
-    fn failed_before_execution_frame(&self) -> Option<CallFrame> {
-        let tx = self.input_transactions.get(self.transactions.len())?;
-
-        Some(CallFrame {
-            from: tx.signer(),
-            gas: U256::from(tx.gas_limit()),
-            gas_used: U256::from(tx.gas_limit()),
-            to: tx.to(),
-            input: tx.input().clone(),
-            output: None,
-            error: Some("transaction failed before execution".to_string()),
-            revert_reason: None,
-            calls: vec![],
-            logs: vec![],
-            value: Some(tx.value()), // Can't have STATICCALL here
-            typ: if tx.to().is_some() {
-                "CALL".to_string()
-            } else {
-                "CREATE".to_string()
-            },
+            collect_logs: config.with_log.unwrap_or_default(),
+            only_top_call: config.only_top_call.unwrap_or_default(),
             ..Default::default()
-        })
+        }
     }
 
     fn without_asset_tracker_root_frames(roots: Vec<CallFrame>) -> Vec<CallFrame> {
@@ -342,6 +460,11 @@ impl EvmTracer for CallTracer {
 
                     match result {
                         CallResult::Failed { returndata } => {
+                            if is_top_level_frame {
+                                finished_call
+                                    .error
+                                    .get_or_insert_with(|| "execution reverted".into());
+                            }
                             finished_call.revert_reason = maybe_revert_reason(returndata);
                             finished_call.output = Some(Bytes::copy_from_slice(returndata));
                             if finished_call.typ == "CREATE" || finished_call.typ == "CREATE2" {
@@ -415,28 +538,10 @@ impl EvmTracer for CallTracer {
 
         let roots =
             Self::without_asset_tracker_root_frames(std::mem::take(&mut self.finished_calls));
-        // A transaction always produces exactly one genuine root frame; the bootloader's
-        // asset-tracker root (the only other depth-1 frame) is filtered out above.
-        assert!(
-            roots.len() <= 1,
-            "unexpected multi-root trace: {} roots remain after stripping asset-tracker roots",
-            roots.len()
-        );
-        match roots.into_iter().next() {
-            None => {
-                // We can have some edge cases when tx fails before any call frame is created.
-                // In this case currently we populate minimal call frame info from the input tx data.
-                if let Some(frame) = self.failed_before_execution_frame() {
-                    self.transactions.push(frame);
-                    self.top_level_execution_succeeded.push(false);
-                }
-            }
-            Some(root) => {
-                self.transactions.push(root);
-                self.top_level_execution_succeeded
-                    .push(self.current_tx_top_level_execution_succeeded);
-            }
-        }
+        self.transactions.push(FinishedCalls {
+            roots,
+            execution_succeeded: self.current_tx_top_level_execution_succeeded,
+        });
     }
 
     fn on_event(&mut self, address: Address, topics: Vec<B256>, data: &[u8]) {
@@ -687,7 +792,6 @@ mod tests {
     };
     use alloy::sol_types::{Revert, SolError};
     use zksync_os_interface::tracing::EvmTracer;
-    use zksync_os_interface::types::ExecutionOutput;
 
     #[derive(Default)]
     struct TestStack;
@@ -810,6 +914,123 @@ mod tests {
     }
 
     #[test]
+    fn general_frame_keeps_order_and_uses_transaction_outcome() {
+        use zksync_os_types::{FrameEnvelope, L2Transaction, SystemTxEnvelope};
+
+        let frame = FrameEnvelope::parse_general(
+            alloy::primitives::hex::decode(
+                include_str!("../../types/tests/fixtures/eip8141-proxy-install.hex").trim(),
+            )
+            .unwrap()
+            .into(),
+        )
+        .unwrap();
+        let sender = frame.claimed_sender();
+        let tx: ZkTransaction =
+            L2Transaction::new_unchecked(L2Envelope::Frame(frame), sender).into();
+        let mut first = make_empty_call_frame();
+        first.to = Some(Address::repeat_byte(1));
+        let mut second = make_empty_call_frame();
+        second.error = Some("execution reverted".into());
+
+        let trace = || {
+            let mut tracer = CallTracer::default();
+            tracer.begin_tx(&[]);
+            tracer
+                .finished_calls
+                .extend([first.clone(), second.clone()]);
+            tracer.finish_tx();
+            tracer.transactions.pop().unwrap()
+        };
+        let config = CallConfig::default();
+        let output = make_tx_output(ExecutionResult::Success(ExecutionOutput::Call(vec![0x42])));
+        let root = trace().resolve(&tx, Some(&output), config).unwrap();
+        assert_eq!(root.from, sender);
+        assert_eq!(root.to, Some(sender));
+        assert_eq!(root.typ, "CALL");
+        assert_eq!(root.value, Some(U256::ZERO));
+        assert_eq!(root.gas_used, U256::from(output.gas_used));
+        assert_eq!(root.output, Some(Bytes::from_static(&[0x42])));
+        assert!(root.error.is_none());
+        assert_eq!(root.calls, [first.clone(), second.clone()]);
+        let top = trace()
+            .resolve(&tx, Some(&output), config.only_top_call())
+            .unwrap();
+        assert_eq!(
+            top,
+            CallFrame {
+                calls: vec![],
+                ..root
+            }
+        );
+
+        let reverted = make_tx_output(ExecutionResult::Revert(vec![]));
+        let root = trace().resolve(&tx, Some(&reverted), config).unwrap();
+        assert_eq!(root.error.as_deref(), Some("execution reverted"));
+        assert!(trace().resolve(&tx, None, config).is_err());
+        let system = ZkTransaction::from(SystemTxEnvelope::set_sl_chain_id(57, u64::MAX));
+        assert!(trace().resolve(&system, Some(&output), config).is_err());
+    }
+
+    #[test]
+    fn failed_group_rolls_back_prior_payment_only() {
+        // Sender calls with values 7, 0, 5, 11. The first three are atomic.
+        let tx = zksync_os_types::FrameEnvelope::parse_general(Bytes::from_static(
+            &alloy::primitives::hex!(
+                "06f84f82167dc08094" "1111111111111111111111111111111111111111" "ec"
+                "ca020480c482c350800780" "ca020480c482c350808080"
+                "ca028080c482c350800580" "ca028080c482c350800b80"
+                "c684ffffffff80c0"
+            ),
+        ))
+        .unwrap();
+        let mut calls = [7u64, 0, 11].map(|value| CallFrame {
+            to: Some(tx.claimed_sender()),
+            value: Some(U256::from(value)),
+            ..make_empty_call_frame()
+        });
+        calls[1].error = Some("execution reverted".into());
+        let statuses = [1, 0, 2, 1];
+        assert!(mark_atomic_rollbacks(&mut calls[1..], &tx, statuses.into_iter()).is_err());
+        mark_atomic_rollbacks(&mut calls, &tx, statuses.into_iter()).unwrap();
+        assert_eq!(calls[0].error.as_deref(), Some("atomic batch reverted"));
+        assert_eq!(calls[1].error.as_deref(), Some("execution reverted"));
+        assert!(calls[2].error.is_none());
+    }
+
+    #[test]
+    fn general_frame_logs_exclude_rolled_back_actions() {
+        let event = CallLogFrame {
+            address: Some(Address::repeat_byte(1)),
+            ..Default::default()
+        };
+        let mut first = make_empty_call_frame();
+        first.logs.push(event.clone());
+        let mut root = make_empty_call_frame();
+        root.calls.push(first.clone());
+        let mut output = make_tx_output(ExecutionResult::Success(ExecutionOutput::Call(vec![])));
+        output.logs.push(event.into_log());
+        reconcile_frame_logs(&mut root, &output);
+        assert!(root.logs.is_empty());
+        assert_eq!(root.calls, [first.clone()]);
+
+        // An atomic action can roll back even though the outer transaction succeeded.
+        root.calls[0].calls.push(first);
+        reconcile_frame_logs(&mut root, &output);
+        assert!(
+            root.calls
+                .iter()
+                .flat_map(CallFrame::iter)
+                .all(|call| call.logs.is_empty())
+        );
+        assert_eq!(root.logs.len(), 1);
+        assert_eq!(root.logs.pop().unwrap().into_log(), output.logs[0]);
+        output.logs.clear();
+        reconcile_frame_logs(&mut root, &output);
+        assert!(root.logs.is_empty());
+    }
+
+    #[test]
     fn reconcile_patches_frame_when_tracer_missed_revert() {
         let tx_output = make_tx_output(ExecutionResult::Revert(
             Revert::from("coincidental success bytes").abi_encode(),
@@ -921,15 +1142,23 @@ mod tests {
         tracer.finish_tx();
 
         assert_eq!(tracer.transactions.len(), 1);
-        assert_eq!(tracer.transactions[0].to, Some(Address::from([0x11; 20])));
-        assert!(tracer.transactions[0].calls.is_empty());
+        assert_eq!(tracer.transactions[0].roots.len(), 1);
+        assert_eq!(
+            tracer.transactions[0].roots[0].to,
+            Some(Address::from([0x11; 20]))
+        );
+        assert!(tracer.transactions[0].roots[0].calls.is_empty());
         assert!(tracer.finished_calls.is_empty());
-        assert_eq!(tracer.top_level_execution_succeeded, vec![true]);
+        assert!(tracer.transactions[0].execution_succeeded);
     }
 
     #[test]
     fn only_top_call_ignores_nested_logs() {
-        let mut tracer = CallTracer::new_with_config(vec![], true, true);
+        let mut tracer = CallTracer {
+            collect_logs: true,
+            only_top_call: true,
+            ..Default::default()
+        };
         tracer.current_call_depth = 2;
         tracer.unfinished_calls.push(make_empty_call_frame());
 
@@ -944,7 +1173,10 @@ mod tests {
 
     #[test]
     fn only_top_call_ignores_nested_selfdestruct() {
-        let mut tracer = CallTracer::new_with_config(vec![], false, true);
+        let mut tracer = CallTracer {
+            only_top_call: true,
+            ..Default::default()
+        };
         tracer.current_call_depth = 2;
         tracer.unfinished_calls.push(make_empty_call_frame());
 
@@ -962,7 +1194,10 @@ mod tests {
 
     #[test]
     fn only_top_call_ignores_nested_create_bytecode_changes() {
-        let mut tracer = CallTracer::new_with_config(vec![], false, true);
+        let mut tracer = CallTracer {
+            only_top_call: true,
+            ..Default::default()
+        };
         tracer.current_call_depth = 2;
         let original_output = Bytes::from(vec![0xca, 0xfe]);
         tracer.unfinished_calls.push(CallFrame {
@@ -982,7 +1217,10 @@ mod tests {
 
     #[test]
     fn only_top_call_ignores_nested_create_pre_frame_opcode_error() {
-        let mut tracer = CallTracer::new_with_config(vec![], false, true);
+        let mut tracer = CallTracer {
+            only_top_call: true,
+            ..Default::default()
+        };
         tracer.current_call_depth = 1;
         tracer.unfinished_calls.push(make_empty_call_frame());
         tracer.on_create_request(false);
@@ -995,7 +1233,10 @@ mod tests {
 
     #[test]
     fn only_top_call_ignores_nested_create_pre_frame_call_error() {
-        let mut tracer = CallTracer::new_with_config(vec![], false, true);
+        let mut tracer = CallTracer {
+            only_top_call: true,
+            ..Default::default()
+        };
         tracer.current_call_depth = 1;
         tracer.unfinished_calls.push(make_empty_call_frame());
         tracer.on_create_request(true);

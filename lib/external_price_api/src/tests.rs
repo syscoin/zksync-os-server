@@ -1,6 +1,8 @@
 use std::str::FromStr;
 
-use crate::{APIToken, PriceApiClient};
+use crate::{
+    APIToken, ForcedPriceClientConfig, PriceApiClient, forced_price_client::ForcedPriceClient,
+};
 use alloy::primitives::Address;
 use chrono::Utc;
 use httpmock::MockServer;
@@ -64,4 +66,61 @@ pub(crate) async fn error_test(setup: SetupFn) -> anyhow::Error {
 
     assert!(api_price.is_err());
     api_price.unwrap_err()
+}
+
+#[tokio::test]
+async fn zero_step_keeps_the_forced_price_fixed() {
+    for address in [Address::ZERO, Address::with_last_byte(1)] {
+        let client = ForcedPriceClient::new(ForcedPriceClientConfig {
+            prices: [(address, 1.0)].into(),
+            fluctuation: 20.0,
+            next_value_fluctuation: 0.0,
+        });
+        let expected = Ratio::new(1u64.into(), 10u64.pow(18).into());
+        for token in [APIToken::ETH, APIToken::SYS] {
+            for _ in 0..2 {
+                assert_eq!(client.fetch_ratio(token).await.unwrap().ratio, expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn syscoin_prices_use_the_native_asset_on_both_feeds() {
+    use crate::{cmc_api::CmcPriceApiClient, coingecko_api::CoinGeckoPriceAPIClient};
+    use serde_json::json;
+    use std::time::Duration;
+
+    for price in [0.125, 0.0, -1.0] {
+        let server = MockServer::start();
+        let gecko = server.mock(|when, then| {
+            when.path("/api/v3/simple/price")
+                .query_param("ids", "syscoin")
+                .query_param("vs_currencies", "usd");
+            then.status(200).json_body(json!({"syscoin":{"usd":price}}));
+        });
+        let cmc = server.mock(|when, then| {
+            when.path("/v2/cryptocurrency/quotes/latest")
+                .query_param("id", "541");
+            then.status(200)
+                .json_body(json!({"data":{"541":{"quote":{"USD":{"price":price}}}}}));
+        });
+        let base = Some(server.base_url());
+        let timeout = Duration::from_secs(5);
+        let coin_gecko = CoinGeckoPriceAPIClient::new(base.clone(), None, timeout).unwrap();
+        let coin_market_cap = CmcPriceApiClient::new(base, "test".into(), timeout).unwrap();
+        for client in [&coin_gecko as &dyn PriceApiClient, &coin_market_cap] {
+            let result = client.fetch_ratio(APIToken::SYS).await;
+            if price > 0.0 {
+                assert_eq!(
+                    result.unwrap().ratio,
+                    Ratio::new(1u64.into(), (8 * 10u64.pow(18)).into())
+                );
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        gecko.assert();
+        cmc.assert();
+    }
 }

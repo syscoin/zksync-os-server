@@ -92,46 +92,63 @@ impl SystemTxEnvelope {
         }
     }
 
-    fn decoded_input(&self) -> SystemTxInput {
+    fn try_decoded_input(&self) -> Result<SystemTxInput, &'static str> {
         let data = self.inner.input();
 
         let selector_bytes: [u8; 4] = data
-            .slice(..4)
+            .get(..4)
+            .ok_or("system transaction selector is truncated")?
             .to_vec()
             .try_into()
-            .expect("Failed to get selector bytes from system transaction data");
+            .map_err(|_| "invalid system transaction selector")?;
         match selector_bytes {
             addInteropRootsInBatchCall::SELECTOR => {
                 let call = addInteropRootsInBatchCall::abi_decode(data)
-                    .expect("failed to decode interop roots system transaction");
-                SystemTxInput::ImportInteropRoots(call.interopRootsInput)
+                    .map_err(|_| "invalid interop roots system transaction")?;
+                Ok(SystemTxInput::ImportInteropRoots(call.interopRootsInput))
             }
             // Pre-v33 form, still present in historical blocks replayed by external nodes.
             addInteropRootsInBatchLegacyCall::SELECTOR => {
                 let call = addInteropRootsInBatchLegacyCall::abi_decode(data)
-                    .expect("failed to decode legacy interop roots system transaction");
-                SystemTxInput::ImportInteropRoots(
+                    .map_err(|_| "invalid legacy interop roots system transaction")?;
+                Ok(SystemTxInput::ImportInteropRoots(
                     call.interopRootsInput.into_iter().map(Into::into).collect(),
-                )
+                ))
             }
             setSettlementLayerChainIdCall::SELECTOR => {
                 let call = setSettlementLayerChainIdCall::abi_decode(data)
-                    .expect("failed to decode SL chain id system transaction");
-                SystemTxInput::SetSLChainId(
-                    call._newSettlementLayerChainId.try_into().unwrap(),
+                    .map_err(|_| "invalid SL chain id system transaction")?;
+                Ok(SystemTxInput::SetSLChainId(
+                    call._newSettlementLayerChainId
+                        .try_into()
+                        .map_err(|_| "SL chain id exceeds u64")?,
                     self.inner.salt,
-                )
+                ))
             }
             setInteropFeeCall::SELECTOR => {
                 let call = setInteropFeeCall::abi_decode(data)
-                    .expect("failed to decode interop fee system transaction");
-                SystemTxInput::SetInteropFee(call._interopFee, self.inner.salt)
+                    .map_err(|_| "invalid interop fee system transaction")?;
+                Ok(SystemTxInput::SetInteropFee(
+                    call._interopFee,
+                    self.inner.salt,
+                ))
             }
-            _ => panic!(
-                "unknown system transaction selector: {}",
-                alloy::hex::encode(selector_bytes)
-            ),
+            _ => Err("unknown system transaction selector"),
         }
+    }
+
+    fn decoded_input(&self) -> SystemTxInput {
+        self.try_decoded_input()
+            .expect("invalid system transaction input")
+    }
+
+    /// Reject malformed replay data before execution can inspect the system subtype.
+    pub fn validate_replay_payload(&self) -> Result<(), &'static str> {
+        let input = self.try_decoded_input()?;
+        if self.to() != Some(input.to_address()) {
+            return Err("system transaction target does not match its input");
+        }
+        Ok(())
     }
 
     pub fn system_subtype(&self) -> &SystemTxType {

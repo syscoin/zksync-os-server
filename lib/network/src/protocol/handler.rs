@@ -184,6 +184,22 @@ impl<P: ZksProtocolVersionSpec, Replay: ReadReplay + Clone> ConnectionHandler
         conn: ProtocolConnection,
     ) -> Self::Connection {
         let events_sender = self.state.events_sender();
+        // Even after eth Status succeeds, only trusted peers may supply replays to an EN.
+        // Check the authenticated RLPx peer ID before asking for or forwarding a record.
+        if matches!(&self.role, ProtocolRole::ExternalNode(_)) && !self.state.is_trusted(&peer_id) {
+            tracing::warn!(%peer_id, "rejecting replay connection from untrusted peer");
+            drop(conn);
+            drop(self.permit);
+            let (outbound_tx, outbound_rx) = mpsc::channel(1);
+            drop(outbound_tx);
+            return ZksConnection {
+                outbound_rx,
+                task: tokio::spawn(async {}),
+                events_sender,
+                peer_id,
+                _permit: None,
+            };
+        }
         events_sender
             .send(ProtocolEvent::Established {
                 direction,

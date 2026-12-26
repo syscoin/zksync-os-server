@@ -182,15 +182,15 @@ zk_os_forward_system_0_4_0 = { package = "forward_system", git = "https://github
 zk_ee_0_4_0 = { package = "zk_ee", git = "https://github.com/matter-labs/zksync-os.git", tag = "v0.4.0" }
 zk_os_basic_system_0_4_0 = { package = "basic_system", git = "https://github.com/matter-labs/zksync-os.git", tag = "v0.4.0" }
 
-zk_os_api_0_5_6 = { package = "zksync_os_api", git = "https://github.com/syscoin/zksync-os", rev = "b5878cf67e4cf614ab96c7f3419f379cb8142cd6" }
+zk_os_api_0_5_6 = { package = "zksync_os_api", git = "https://github.com/syscoin/zksync-os", rev = "062f5ae9e9629b8177c3b6e0d07fef5336d92215" }
 
 # Direct v33 block execution and simulation on the same OS source as the guest.
-zk_os_forward_system_0_5_6 = { package = "forward_system", git = "https://github.com/syscoin/zksync-os", rev = "b5878cf67e4cf614ab96c7f3419f379cb8142cd6", features = [
+zk_os_forward_system_0_5_6 = { package = "forward_system", git = "https://github.com/syscoin/zksync-os", rev = "062f5ae9e9629b8177c3b6e0d07fef5336d92215", features = [
     "production",
     "no_print",
 ], default-features = false }
-zk_ee_0_5_6 = { package = "zk_ee", git = "https://github.com/syscoin/zksync-os", rev = "b5878cf67e4cf614ab96c7f3419f379cb8142cd6" }
-zk_os_basic_system_0_5_6 = { package = "basic_system", git = "https://github.com/syscoin/zksync-os", rev = "b5878cf67e4cf614ab96c7f3419f379cb8142cd6" }
+zk_ee_0_5_6 = { package = "zk_ee", git = "https://github.com/syscoin/zksync-os", rev = "062f5ae9e9629b8177c3b6e0d07fef5336d92215" }
+zk_os_basic_system_0_5_6 = { package = "basic_system", git = "https://github.com/syscoin/zksync-os", rev = "062f5ae9e9629b8177c3b6e0d07fef5336d92215" }
 # Airbender crates for verifying V8 FRI proofs submitted by external provers. The tag must match
 # the version the V8 VK was generated with (see `V8_VK_HASH` provenance in lib/types);
 # v0.6.0-rc.1 = 3f8f8e54, the `dev` merge of matter-labs/zksync-airbender#340 (combined
@@ -314,26 +314,26 @@ opentelemetry-semantic-conventions = "0.31.0"
 opentelemetry-appender-tracing = "0.31.1"
 
 # Reth dependencies
-# SYSCOIN: Use one Reth source so replay, mempool and discovery share their v2.5 public types.
-reth-db-models = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-evm-ethereum = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-chainspec = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-trie-common = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-ethereum-primitives = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-primitives-traits = { version = "0.6.0", default-features = false }
-reth-revm = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-storage-api = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-transaction-pool = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-execution-types = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-network = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-network-peers = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-net-nat = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-eth-wire = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-eth-wire-types = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-discv5 = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-provider = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-rpc-eth-types = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
-reth-tasks = { git = "https://github.com/syscoin/reth.git", rev = "834d63a01f99023d9aa2cc71ceaffe298462b3a9" }
+# SYSCOIN: Use one Reth source so replay, mempool and discovery share the same public types.
+reth-chain-state = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-db-models = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-chainspec = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-trie-common = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-primitives-traits = { version = "0.8.2", default-features = false }
+reth-storage-api = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-execution-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-network = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-network-peers = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-net-nat = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-eth-wire = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-eth-wire-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-discv5 = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-provider = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-rpc-eth-types = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
+reth-tasks = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.11.0" }
 
 zksync-os-revm = { git = "https://github.com/matter-labs/zksync-os-revm", tag = "v0.2.0" }
 revm = { version = "=42.0.1", features = ["optional_balance_check"] }
@@ -390,17 +390,29 @@ zksync_os_server = { version = "=0.23.0", path = "node/bin" }
 [patch."https://github.com/matter-labs/airbender-platform"]
 airbender-crypto = { git = "https://github.com/syscoin/airbender-platform", rev = "38a465a2570c9d57285223cd6dde14d3c24fd361" }
 
+# SYSCOIN: Cargo ignores dependency workspace patches. Mirror Reth v2.11.0
+# so the provider and trie share one EVM2 AccountInfo type. The old URL
+# redirects to alloy-rs and lets Cargo patch two revisions from one source.
+[patch."https://github.com/alloy-rs/evm2"]
+evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+
 [patch.crates-io]
+reth-codecs = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-codecs-derive = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-primitives-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-rpc-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+
 # SYSCOIN: Alloy and REVM expose 0.13 curve types. Keep those public signer
 # types together while using the fixed 0.7 bigint arithmetic underneath.
 elliptic-curve = { git = "https://github.com/syscoin/rustcrypto-traits", rev = "b088b0f54727acfa57bd681df110e06402e288b6" }
 k256 = { git = "https://github.com/syscoin/rustcrypto-elliptic-curves", rev = "d4faa83d9e14fbc121a4b2aebebe632917a0c2a8" }
 primeorder = { git = "https://github.com/syscoin/rustcrypto-elliptic-curves", rev = "d4faa83d9e14fbc121a4b2aebebe632917a0c2a8" }
 p256 = { git = "https://github.com/syscoin/rustcrypto-elliptic-curves", rev = "c2bc063f6e0ebc648c561a1e053424e26b59fc7e" }
-# addr2line can use the newer object reader, but the V33 transpiler needs
-# the integer ELF flags from object 0.37. Forward only its zstd decoder.
+# Keep compression on addr2line's reader. The simulator and V33 transpiler
+# read uncompressed ELF sections and the transpiler needs pre-0.40 integer flags.
 legacy-object-35 = { package = "object", path = "compat/object-035" }
-legacy-ruzstd = { package = "ruzstd", path = "compat/ruzstd-08" }
+legacy-object-37 = { package = "object", path = "compat/object-037" }
 #zksync_os_evm_errors = { path = "../zksync-os-interface/crates/evm-errors" }
 #zksync_os_interface = { path = "../zksync-os-interface/crates/interface" }
 

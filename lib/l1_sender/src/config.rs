@@ -39,7 +39,10 @@ pub struct L1SenderConfig<Input> {
     /// Receipt/inclusion polling cadence.
     pub poll_interval: Duration,
 
-    /// Maximum time to wait for a transaction to be included on L1.
+    // SYSCOIN: The pipelined sender cannot resubmit a nonce retired at first inclusion.
+    /// Warning interval for pending transactions. In pipelined mode, sustained
+    /// disappearance after inclusion also requires restart after this interval.
+    /// Zero disables both checks.
     pub transaction_timeout: Duration,
 
     /// Settlement-layer blocks (inclusive of the inclusion block) before a transaction is confirmed.

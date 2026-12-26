@@ -62,6 +62,37 @@ use zksync_os_pipeline::{PeekableReceiver, SendAndRecordExt};
 
 type L1TxResponse = <Ethereum as Network>::TransactionResponse;
 
+/// Pool probes cost one RPC per candidate. A single negative result can be transient.
+pub(super) const EVICTION_PROBE_EVERY: u32 = 5;
+const EVICTION_PROBES_TO_CONFIRM: u32 = 2;
+
+pub(super) async fn all_candidates_absent(
+    provider: &zksync_os_provider::NodeProvider,
+    tx_hashes: &[B256],
+    after_inclusion: bool,
+) -> anyhow::Result<bool> {
+    for &tx_hash in tx_hashes {
+        let Some(tx) = provider
+            .get_transaction_by_hash(tx_hash)
+            .await
+            .with_context(|| format!("probe pool presence of tx {tx_hash}"))?
+        else {
+            continue;
+        };
+        // SYSCOIN: Upstream fix. A historical transaction index may also retain orphans.
+        // Keep the pre-inclusion resend path conservative and never discard a pending tx.
+        if after_inclusion
+            && let (Some(number), Some(hash)) = (tx.block_number, tx.block_hash)
+            && let Some(canonical) = crate::canonical_block_hash(provider, number).await?
+            && canonical != hash
+        {
+            continue;
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Sizing factor for the mined-but-unconfirmed queue. The physical population is bounded by
 /// (inclusion rate × confirmation window); the bound only exists to cap memory if the
 /// confirmation forwarder stalls, at which point permit starvation pauses submission.
@@ -91,7 +122,8 @@ struct ResendRequest {
 /// A transaction observed mined, awaiting `required_confirmations` before its command is
 /// forwarded downstream.
 struct MinedTx<Input> {
-    tx_hash: B256,
+    // SYSCOIN: Upstream fix. A reorg may mine another candidate at the same nonce.
+    tx_hashes: Vec<B256>,
     nonce: u64,
     command: Input,
     submitted_at: Instant,
@@ -158,6 +190,7 @@ where
         let start = self
             .plan_pipelined_recovery(
                 &mut inbound,
+                &outbound,
                 &state_reporter,
                 operator_address,
                 latest_nonce,
@@ -300,15 +333,14 @@ where
                     // Same-sender transactions mine in nonce order, so head-of-line sighting
                     // is exhaustive: this receipt appearing implies nothing behind it is
                     // mined-but-unobserved for long.
-                    let mined_hash = self
-                        .wait_for_inclusion(&mut entry, operator_address, &resend_tx)
+                    self.wait_for_inclusion(&mut entry, operator_address, &resend_tx)
                         .await?;
                     let InFlightTx {
+                        tx_hashes,
                         nonce,
                         command,
                         submitted_at,
                         permit,
-                        ..
                     } = entry;
                     // First sighting frees an unmined-window slot; confirmation depth is the
                     // forwarder's concern only.
@@ -318,7 +350,7 @@ where
                         .set((window - slots.available_permits()) as u64);
                     if mined_tx
                         .send(MinedTx {
-                            tx_hash: mined_hash,
+                            tx_hashes,
                             nonce,
                             command,
                             submitted_at,
@@ -337,16 +369,17 @@ where
 
         let confirmation_forwarder = async move {
             while let Some(mined) = mined_rx.recv().await {
-                let receipt = self.wait_for_confirmed_receipt(mined.tx_hash).await;
+                let receipt = self.wait_for_confirmed_receipt(mined.tx_hashes).await;
                 // Observe latency before propagating errors so timeout cases are recorded.
                 L1_SENDER_METRICS.tx_inclusion_latency_seconds[&command_name]
                     .observe(mined.submitted_at.elapsed().as_secs_f64());
                 let receipt = receipt?;
+                let tx_hash = receipt.transaction_hash;
                 self.validate_tx_receipt(&mined.command, receipt).await?;
                 tracing::info!(
                     command_name,
                     nonce = mined.nonce,
-                    tx_hash = ?mined.tx_hash,
+                    ?tx_hash,
                     "L1 transaction confirmed, sending downstream",
                 );
                 for mut envelope in mined.command.into() {
@@ -557,8 +590,8 @@ where
         }
     }
 
-    /// Polls until one of the entry's candidate transactions has a receipt (any depth) and
-    /// returns that hash. Never gives up on a transaction that is merely unmined — but a
+    /// Polls until one of the entry's candidate transactions has a receipt (any depth).
+    /// Never gives up on a transaction that is merely unmined — but a
     /// transaction *evicted from the pool* (fee spike, pool pressure) would otherwise be
     /// waited on forever, wedging the whole window, so eviction is detected and the
     /// transaction is resent at its nonce via the submitter.
@@ -567,13 +600,7 @@ where
         entry: &mut InFlightTx<Input>,
         operator_address: Address,
         resend_tx: &mpsc::Sender<ResendRequest>,
-    ) -> anyhow::Result<B256> {
-        /// Pool presence is probed every N-th empty receipt poll (it costs one RPC per
-        /// candidate), and eviction is acted on only after two consecutive absent probes —
-        /// a just-submitted transaction can be transiently invisible.
-        const EVICTION_PROBE_EVERY: u32 = 5;
-        const EVICTION_PROBES_TO_CONFIRM: u32 = 2;
-
+    ) -> anyhow::Result<()> {
         let timeout = self.config.transaction_timeout;
         let poll_interval = self.config.poll_interval;
         let started_at = Instant::now();
@@ -586,21 +613,17 @@ where
         let mut consecutive_absent: u32 = 0;
         loop {
             for &tx_hash in &entry.tx_hashes {
-                let receipt = self
-                    .provider
-                    .get_transaction_receipt(tx_hash)
-                    .await
-                    .with_context(|| {
-                        format!("fetch receipt while waiting for L1 inclusion of tx {tx_hash}")
-                    })?;
-                if receipt.is_some() {
-                    return Ok(tx_hash);
+                if crate::receipt_for_tx(&self.provider, tx_hash)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(());
                 }
             }
 
             polls += 1;
             if polls.is_multiple_of(EVICTION_PROBE_EVERY) {
-                if self.all_candidates_absent(entry).await? {
+                if all_candidates_absent(&self.provider, &entry.tx_hashes, false).await? {
                     consecutive_absent += 1;
                 } else {
                     consecutive_absent = 0;
@@ -630,23 +653,6 @@ where
         }
     }
 
-    /// True when none of the entry's candidate transactions are known to the L1 node —
-    /// neither pooled nor mined.
-    async fn all_candidates_absent(&self, entry: &InFlightTx<Input>) -> anyhow::Result<bool> {
-        for &tx_hash in &entry.tx_hashes {
-            let known = self
-                .provider
-                .get_transaction_by_hash(tx_hash)
-                .await
-                .with_context(|| format!("probe pool presence of tx {tx_hash}"))?
-                .is_some();
-            if known {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     /// All candidates for this nonce vanished from the pool. If the nonce was consumed by a
     /// transaction that is none of ours, another sender is using the operator account — fatal.
     /// Otherwise the transaction was evicted (fee spike, pool pressure): ask the submitter to
@@ -666,9 +672,7 @@ where
         if latest_nonce > entry.nonce {
             // Give in-flight receipt propagation one more chance before declaring foul play.
             for &tx_hash in &entry.tx_hashes {
-                if self
-                    .provider
-                    .get_transaction_receipt(tx_hash)
+                if crate::receipt_for_tx(&self.provider, tx_hash)
                     .await?
                     .is_some()
                 {
@@ -768,7 +772,7 @@ where
     /// startup state: which transactions to track as already-submitted, which nonce to
     /// continue from, and whether a stale suffix must be replaced with bumped fees.
     ///
-    /// Pairing: for each pending nonce the on-chain transaction's calldata is compared
+    /// Pairing: for each pending nonce the on-chain transaction's call is compared
     /// against the next queued command (pinned to the same L1 block at which the inbound
     /// queue was constructed — see `l1_block_number`). A match is tracked as
     /// already-submitted; a mismatch or dropped transaction produces a [`ReplacementPlan`] so
@@ -779,6 +783,7 @@ where
     async fn plan_pipelined_recovery(
         &self,
         inbound: &mut PeekableReceiver<L1SenderCommand<Input>>,
+        outbound: &mpsc::Sender<SignedBatchEnvelope<FriProof>>,
         state_reporter: &ComponentStateReporter,
         operator_address: Address,
         latest_nonce: u64,
@@ -843,14 +848,16 @@ where
                     command_name,
                     in_flight_count,
                     "eth_getTransactionBySenderAndNonce is not supported by the current L1 \
-                     provider, so in-flight transactions cannot be paired with queued commands. \
-                     Waiting for them to settle before sending anything. For crash-tolerant \
-                     operation use a provider that supports the method (reth/Erigon family), or \
-                     restart with `force_transaction_resubmission.enabled = true` to replace \
-                     them.",
+                     provider. Waiting for in-flight transactions to settle before sending.",
                 );
                 let settled_nonce = self
-                    .wait_for_in_flight_txs_to_settle(operator_address)
+                    .reconcile_without_nonce_lookup(
+                        operator_address,
+                        latest_nonce,
+                        inbound,
+                        outbound,
+                        state_reporter,
+                    )
                     .await?;
                 return Ok(Some(PipelinedStart {
                     seeds: vec![],
@@ -895,7 +902,11 @@ where
                     let L1SenderCommand::SendToL1(cmd) = raw_cmd else {
                         return false;
                     };
-                    cmd.solidity_call(&operator_address) == *tx.input()
+                    crate::matches_l1_call(
+                        &tx,
+                        self.to_address,
+                        &cmd.solidity_call(&operator_address),
+                    )
                 })
                 .await;
 
@@ -905,7 +916,7 @@ where
                     tracing::warn!(
                         command_name,
                         nonce,
-                        "In-flight transaction calldata does not match the next queued command; \
+                        "In-flight transaction does not match the next queued command; \
                          replacing in-flight transactions from nonce {nonce} with queued \
                          commands at bumped fees",
                     );
@@ -1006,7 +1017,7 @@ where
     /// Polls until the operator account has no pending transactions (pending nonce == latest
     /// nonce). Used when in-flight transactions exist but cannot be paired with queued
     /// commands because the provider lacks `eth_getTransactionBySenderAndNonce`.
-    async fn wait_for_in_flight_txs_to_settle(
+    pub(super) async fn wait_for_in_flight_txs_to_settle(
         &self,
         operator_address: Address,
     ) -> anyhow::Result<u64> {

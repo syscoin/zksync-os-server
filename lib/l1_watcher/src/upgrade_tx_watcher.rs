@@ -1,15 +1,18 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
-use crate::watcher::{L1WatcherError, StartResolver};
+use crate::watcher::{L1WatcherError, StartResolver, canonical_hash, require_anchor, retryable};
 use crate::{EventSink, L1WatcherConfig, ProcessL1Event, util};
-use alloy::primitives::{Address, B256, BlockNumber, ChainId, U256};
+use alloy::primitives::{Address, B256, BlockNumber, ChainId, U256, keccak256};
 use alloy::providers::Provider;
 use alloy::rpc::types::{Filter, Log};
-use alloy::sol_types::{SolCall, SolEvent};
+use alloy::sol_types::{SolCall, SolEvent, SolValue};
 use blake2::{Blake2s256, Digest};
 use zksync_os_contract_interface::IBytecodeSupplier::EVMBytecodePublished;
 use zksync_os_contract_interface::IChainTypeManager::{NewProtocolVersion, NewUpgradeCutData};
-use zksync_os_contract_interface::ServerNotifier::UpgradeTimestampUpdated;
+use zksync_os_contract_interface::ServerNotifier::{
+    ServerNotifierInstance, UpgradeTimestampUpdated,
+};
 use zksync_os_contract_interface::is_method_missing;
 use zksync_os_contract_interface::{Bridgehub, IDefaultUpgrade, L2CanonicalTransaction, ZkChain};
 use zksync_os_provider::{ANVIL_L1_CHAIN_ID, NodeProvider};
@@ -24,6 +27,8 @@ use zksync_os_contract_interface::ISettlementLayerV31Upgrade::ISettlementLayerV3
 /// The constant value is higher than for other watchers, since we're looking for rare/specific events
 /// and we don't expect a lot of results.
 const UPGRADE_DATA_LOOKBEHIND_BLOCKS: u64 = 2_500_000;
+// SYSCOIN: Future upgrades can wait for hours; this bounds reorg detection without per-block RPCs.
+const UPGRADE_WAIT_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 fn decode_upgrade_init(calldata: &[u8]) -> anyhow::Result<(U256, Option<L2CanonicalTransaction>)> {
     if calldata.starts_with(&IDefaultUpgrade::upgradeVerifierOnlyCall::SELECTOR) {
@@ -52,6 +57,8 @@ fn decode_upgrade_init(calldata: &[u8]) -> anyhow::Result<(U256, Option<L2Canoni
 pub struct L1UpgradeTxWatcher {
     l2_chain_id: ChainId,
     provider_l1: NodeProvider,
+    server_notifier_l1: Address,
+    confirmations: u64,
     bridgehub_l1: Address,
     /// Address of the bytecode supplier contract on L1 (used to scan EVMBytecodePublished events)
     bytecode_supplier_address: Address,
@@ -103,6 +110,7 @@ impl L1UpgradeTxWatcher {
         let watcher_provider = provider_l1.clone();
         let bridgehub_l1 = *bridgehub_l1.address();
         let max_blocks_to_process = config.max_blocks_to_process;
+        let confirmations = config.confirmations;
 
         let resolve_start = move |current_protocol_version: ProtocolSemanticVersion| async move {
             let last_l1_block =
@@ -113,6 +121,8 @@ impl L1UpgradeTxWatcher {
             let processor = Self {
                 l2_chain_id,
                 provider_l1,
+                server_notifier_l1,
+                confirmations,
                 bridgehub_l1,
                 bytecode_supplier_address,
                 ctm_l1,
@@ -132,16 +142,21 @@ impl L1UpgradeTxWatcher {
         ))
     }
 
-    async fn fetch_upgrade_info(&self, request: &L1UpgradeRequest) -> anyhow::Result<UpgradeInfo> {
+    async fn fetch_upgrade_info(
+        &self,
+        request: &L1UpgradeRequest,
+        upgrade_cut_data_log: Log,
+    ) -> anyhow::Result<(UpgradeInfo, B256)> {
         let L1UpgradeRequest {
             timestamp,
             old_protocol_version,
-            raw_old_protocol_version,
+            ..
         } = request;
 
-        let upgrade_cut_data_log = self.find_upgrade_cut_log(*raw_old_protocol_version).await?;
         let raw_diamond_cut: Log<NewUpgradeCutData> = upgrade_cut_data_log.log_decode()?;
         let diamond_cut_data = raw_diamond_cut.inner.data.diamondCutData;
+        // SYSCOIN: CTM hashes the exact ABI-encoded cut; retain that identity across the wait.
+        let cut_hash = keccak256(diamond_cut_data.abi_encode());
         let (raw_version, upgrade_tx) = decode_upgrade_init(&diamond_cut_data.initCalldata)?;
         let protocol_version = ProtocolSemanticVersion::try_from(raw_version).map_err(|err| {
             anyhow::anyhow!(
@@ -232,7 +247,68 @@ impl L1UpgradeTxWatcher {
             },
         };
 
-        Ok(upgrade_tx)
+        Ok((upgrade_tx, cut_hash))
+    }
+
+    async fn fetch_confirmed_upgrade_info(
+        &self,
+        provider: &NodeProvider,
+        request: &L1UpgradeRequest,
+        anchor: (BlockNumber, B256),
+    ) -> Result<(UpgradeInfo, B256), L1WatcherError> {
+        let mut delay = Duration::from_millis(200);
+        loop {
+            require_anchor(provider, anchor).await?;
+            let latest = match provider.get_block_number().await {
+                Ok(height) => height,
+                Err(err) if retryable(&err) => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(10));
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let confirmed = latest.saturating_sub(self.confirmations);
+            if confirmed < anchor.0 {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(10));
+                continue;
+            }
+            let Some(cap_hash) = canonical_hash(provider, confirmed).await? else {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(10));
+                continue;
+            };
+
+            // SYSCOIN: Resolve the cut at a stable confirmed cap. A newer unconfirmed cut
+            // must not conflict with schedule_status, which checks confirmed CTM state.
+            // SYSCOIN: A cached numeric log range can outlive a fork while the cap hash is fresh.
+            let cut_provider = provider.clone().without_logs_cache();
+            let fetched = self
+                .find_upgrade_cut_log(&cut_provider, request.raw_old_protocol_version, confirmed)
+                .await;
+            let same_cap = canonical_hash(provider, confirmed).await? == Some(cap_hash);
+            let latest_after = match provider.get_block_number().await {
+                Ok(height) => height,
+                Err(err) if retryable(&err) => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(10));
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            require_anchor(provider, anchor).await?;
+            if !same_cap || latest_after.saturating_sub(self.confirmations) != confirmed {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(10));
+                continue;
+            }
+            let cut_log = fetched.map_err(L1WatcherError::Batch)?;
+            return self
+                .fetch_upgrade_info(request, cut_log)
+                .await
+                .map_err(L1WatcherError::Batch);
+        }
     }
 
     /// Finds the `NewUpgradeCutData` event for `raw_protocol_version`.
@@ -241,24 +317,29 @@ impl L1UpgradeTxWatcher {
     /// with V31): a non-zero answer pins the cut to a specific L1 block, so we can fetch the
     /// event with a single `eth_getLogs` call. For pre-V31 CTMs the mapping is absent, so we
     /// fall back to the pre-existing backward linear scan.
-    async fn find_upgrade_cut_log(&self, raw_protocol_version: U256) -> anyhow::Result<Log> {
+    async fn find_upgrade_cut_log(
+        &self,
+        provider: &NodeProvider,
+        raw_protocol_version: U256,
+        confirmed: BlockNumber,
+    ) -> anyhow::Result<Log> {
         let l1_block =
-            get_upgrade_cut_data_block(&self.provider_l1, self.ctm_l1, raw_protocol_version)
+            get_upgrade_cut_data_block(provider, self.ctm_l1, raw_protocol_version, confirmed)
                 .await?;
 
         if let Some(block) = l1_block.filter(|b| *b != 0) {
-            return fetch_upgrade_cut_log_at(
-                &self.provider_l1,
-                self.ctm_l1,
-                raw_protocol_version,
-                block,
-            )
-            .await;
+            anyhow::ensure!(
+                block <= confirmed,
+                "confirmed CTM cut block {block} exceeds confirmed L1 cap {confirmed}"
+            );
+            return fetch_upgrade_cut_log_at(provider, self.ctm_l1, raw_protocol_version, block)
+                .await;
         }
 
         // The CTM does not report a cut data block; either we're on a pre-V31 CTM without this
         // mapping, or the upgrade has not yet been registered.
-        self.legacy_backward_scan(raw_protocol_version).await
+        self.legacy_backward_scan(provider, raw_protocol_version, confirmed)
+            .await
     }
 
     /// Pre-V31 fallback: scan `UPGRADE_DATA_LOOKBEHIND_BLOCKS` worth of `NewUpgradeCutData`
@@ -267,15 +348,25 @@ impl L1UpgradeTxWatcher {
     /// Pre-V31 CTMs emit `NewUpgradeCutData` indexed by the new (target) version rather than
     /// the old one. We first resolve old→new via the `NewProtocolVersion` event (emitted in the
     /// same tx as `NewUpgradeCutData`), then filter by that new version.
-    async fn legacy_backward_scan(&self, raw_old_protocol_version: U256) -> anyhow::Result<Log> {
-        let current_block = self.provider_l1.get_block_number().await?;
+    async fn legacy_backward_scan(
+        &self,
+        provider: &NodeProvider,
+        raw_old_protocol_version: U256,
+        confirmed: BlockNumber,
+    ) -> anyhow::Result<Log> {
+        let current_block = confirmed;
         let start_block = current_block
             .saturating_sub(UPGRADE_DATA_LOOKBEHIND_BLOCKS)
             .max(1u64);
 
         // Resolve the new (target) version from the NewProtocolVersion event.
         let new_protocol_version = self
-            .find_new_protocol_version(raw_old_protocol_version, start_block, current_block)
+            .find_new_protocol_version(
+                provider,
+                raw_old_protocol_version,
+                start_block,
+                current_block,
+            )
             .await?;
 
         // Now scan for NewUpgradeCutData indexed by that new version.
@@ -292,7 +383,7 @@ impl L1UpgradeTxWatcher {
                 .address(self.ctm_l1)
                 .event_signature(NewUpgradeCutData::SIGNATURE_HASH)
                 .topic1(new_protocol_version);
-            upgrade_cut_data_logs = self.provider_l1.get_logs(&filter).await?;
+            upgrade_cut_data_logs = provider.get_logs(&filter).await?;
             current_block = from_block.saturating_sub(1);
         }
 
@@ -315,6 +406,7 @@ impl L1UpgradeTxWatcher {
     /// a pre-V31 upgrade.
     async fn find_new_protocol_version(
         &self,
+        provider: &NodeProvider,
         raw_old_protocol_version: U256,
         start_block: u64,
         end_block: u64,
@@ -332,7 +424,7 @@ impl L1UpgradeTxWatcher {
                 .address(self.ctm_l1)
                 .event_signature(NewProtocolVersion::SIGNATURE_HASH)
                 .topic1(raw_old_protocol_version);
-            logs = self.provider_l1.get_logs(&filter).await?;
+            logs = provider.get_logs(&filter).await?;
             current_block = from_block.saturating_sub(1);
         }
 
@@ -370,6 +462,139 @@ impl L1UpgradeTxWatcher {
                 .expect("system time before UNIX EPOCH")
                 .as_secs();
         }
+    }
+
+    async fn schedule_status(
+        &self,
+        provider: &NodeProvider,
+        request: &L1UpgradeRequest,
+        anchor: (BlockNumber, B256),
+        expected_cut_hash: B256,
+    ) -> Result<UpgradeScheduleStatus, L1WatcherError> {
+        require_anchor(provider, anchor).await?;
+        // SYSCOIN: The confirmed cap must advance while an older schedule waits, or a later
+        // canonical override can remain invisible until the old timestamp.
+        let latest = match provider.get_block_number().await {
+            Ok(height) => height,
+            Err(err) if retryable(&err) => return Ok(UpgradeScheduleStatus::Inconclusive),
+            Err(err) => return Err(err.into()),
+        };
+        let confirmed = latest.saturating_sub(self.confirmations);
+        if confirmed < anchor.0 {
+            return Ok(UpgradeScheduleStatus::Inconclusive);
+        }
+        let Some(cap_hash) = canonical_hash(provider, confirmed).await? else {
+            return Ok(UpgradeScheduleStatus::Inconclusive);
+        };
+        // SYSCOIN: The filter is bound to the notifier resolved at startup. A confirmed
+        // notifier rotation requires a fresh watcher, otherwise its replacement logs are lost.
+        let ctm = IChainTypeManagerInstance::new(self.ctm_l1, provider.clone());
+        let notifier = match ctm
+            .serverNotifierAddress()
+            .block(confirmed.into())
+            .call()
+            .await
+        {
+            Ok(address) => address,
+            Err(err) if contract_retryable(&err) => {
+                return Ok(UpgradeScheduleStatus::Inconclusive);
+            }
+            Err(err) => {
+                return Err(L1WatcherError::Batch(
+                    anyhow::Error::new(err)
+                        .context("reading confirmed ChainTypeManager server notifier"),
+                ));
+            }
+        };
+        let cut_hash = match ctm
+            .upgradeCutHash(request.raw_old_protocol_version)
+            .block(confirmed.into())
+            .call()
+            .await
+        {
+            Ok(hash) => Some(hash),
+            Err(err) if contract_retryable(&err) => {
+                return Ok(UpgradeScheduleStatus::Inconclusive);
+            }
+            Err(err) if self.current_protocol_version.minor < 33 && is_method_missing(&err) => {
+                // SYSCOIN: A pre-v33 CTM without the mapping keeps its legacy event behavior.
+                None
+            }
+            Err(err) => {
+                return Err(L1WatcherError::Batch(
+                    anyhow::Error::new(err).context("reading confirmed CTM upgrade cut hash"),
+                ));
+            }
+        };
+        let observed = match ServerNotifierInstance::new(self.server_notifier_l1, provider.clone())
+            .protocolVersionToUpgradeTimestamp(
+                U256::from(self.l2_chain_id),
+                request.raw_old_protocol_version,
+            )
+            .block(confirmed.into())
+            .call()
+            .await
+        {
+            Ok(timestamp) => Some(timestamp),
+            Err(err) if contract_retryable(&err) => {
+                return Ok(UpgradeScheduleStatus::Inconclusive);
+            }
+            Err(err) if self.current_protocol_version.minor < 33 && is_method_missing(&err) => {
+                // SYSCOIN: Older notifier deployments may expose only the event.
+                None
+            }
+            Err(err) => {
+                return Err(L1WatcherError::Batch(
+                    anyhow::Error::new(err)
+                        .context("reading confirmed ServerNotifier upgrade timestamp"),
+                ));
+            }
+        };
+        match canonical_hash(provider, confirmed).await? {
+            Some(hash) if hash == cap_hash => {}
+            Some(_) => {
+                return Err(L1WatcherError::Other(anyhow::anyhow!(
+                    "confirmed upgrade schedule block changed; reconcile before restart"
+                )));
+            }
+            None => return Ok(UpgradeScheduleStatus::Inconclusive),
+        }
+        require_anchor(provider, anchor).await?;
+        // SYSCOIN: A moved head can remove this cap's confirmation depth or make a later
+        // override newly confirmed. Re-read either way before watcher enqueue.
+        let latest_after = match provider.get_block_number().await {
+            Ok(height) => height,
+            Err(err) if retryable(&err) => return Ok(UpgradeScheduleStatus::Inconclusive),
+            Err(err) => return Err(err.into()),
+        };
+        if latest_after.saturating_sub(self.confirmations) != confirmed {
+            return Ok(UpgradeScheduleStatus::Inconclusive);
+        }
+        if notifier != self.server_notifier_l1 {
+            return Err(L1WatcherError::Other(anyhow::anyhow!(
+                "confirmed server notifier changed; restart upgrade watcher with the new address"
+            )));
+        }
+        if let Some(cut_hash) = cut_hash
+            && cut_hash != expected_cut_hash
+        {
+            return Err(L1WatcherError::Other(anyhow::anyhow!(
+                "confirmed upgrade cut changed; restart upgrade watcher to refetch the cut"
+            )));
+        }
+        let Some(observed) = observed else {
+            return Ok(UpgradeScheduleStatus::Current);
+        };
+        if observed.is_zero() {
+            return Err(L1WatcherError::Other(anyhow::anyhow!(
+                "confirmed upgrade schedule is missing for an admitted event"
+            )));
+        }
+        Ok(if observed == U256::from(request.timestamp) {
+            UpgradeScheduleStatus::Current
+        } else {
+            UpgradeScheduleStatus::Superseded(observed)
+        })
     }
 
     /// Fetches bytecodes published to the `BytecodesSupplier` on L1, filtered by the
@@ -603,12 +828,19 @@ impl ProcessL1Event for L1UpgradeTxWatcher {
         Some(B256::from(U256::from(self.l2_chain_id)))
     }
 
+    fn anchor_confirmed_scan(&self) -> bool {
+        true
+    }
+
     async fn process_event(
         &mut self,
-        _provider: &NodeProvider,
+        provider: &NodeProvider,
         request: L1UpgradeRequest,
-        _log: Log,
+        log: Log,
     ) -> Result<(), L1WatcherError> {
+        let anchor = log.block_number.zip(log.block_hash).ok_or_else(|| {
+            L1WatcherError::Other(anyhow::anyhow!("upgrade log has no mined block hash"))
+        })?;
         // Since we don't have the old events, current_version might be wrong
         // Update it here to pass related sanity checks
         if self.current_protocol_version
@@ -634,10 +866,9 @@ impl ProcessL1Event for L1UpgradeTxWatcher {
             )));
         }
 
-        let upgrade_info = self
-            .fetch_upgrade_info(&request)
-            .await
-            .map_err(L1WatcherError::Batch)?;
+        let (upgrade_info, cut_hash) = self
+            .fetch_confirmed_upgrade_info(provider, &request, anchor)
+            .await?;
 
         // In localhost environment, we may want to test upgrades to non-live versions, but
         // we don't want to allow them anywhere else.
@@ -661,10 +892,17 @@ impl ProcessL1Event for L1UpgradeTxWatcher {
             "detected upgrade transaction to be sent"
         );
 
-        // Wait until the timestamp before sending the upgrade tx, so that it's immediately executable.
-        // TODO: this will block the watcher, so if e.g. a timestamp is set far in the future, and then an event
-        // to override it is emitted, we will not be able to process it.
-        self.wait_until_timestamp(request.timestamp).await;
+        // SYSCOIN: A later confirmed timestamp can supersede this event while it waits.
+        // Skip the old request so the serial watcher can process the replacement log.
+        let current = wait_for_current_upgrade(
+            UPGRADE_WAIT_RECHECK_INTERVAL,
+            self.wait_until_timestamp(request.timestamp),
+            || self.schedule_status(provider, &request, anchor, cut_hash),
+        )
+        .await?;
+        if !current {
+            return Ok(());
+        }
 
         tracing::info!(
             protocol_version = ?upgrade_info.protocol_version(),
@@ -675,6 +913,53 @@ impl ProcessL1Event for L1UpgradeTxWatcher {
         self.sink.push(upgrade_info).await;
 
         Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UpgradeScheduleStatus {
+    Current,
+    Superseded(U256),
+    Inconclusive,
+}
+
+fn contract_retryable(err: &alloy::contract::Error) -> bool {
+    matches!(err, alloy::contract::Error::TransportError(err) if retryable(err))
+}
+
+async fn wait_for_current_upgrade<F, Fut>(
+    recheck_interval: Duration,
+    wait: impl std::future::Future<Output = ()>,
+    mut check: F,
+) -> Result<bool, L1WatcherError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<UpgradeScheduleStatus, L1WatcherError>>,
+{
+    tokio::pin!(wait);
+    let mut timestamp_ready = false;
+    let mut retry_delay = Duration::from_millis(200).min(recheck_interval);
+    loop {
+        match check().await? {
+            UpgradeScheduleStatus::Superseded(timestamp) => {
+                tracing::info!(%timestamp, "skipping superseded upgrade schedule");
+                return Ok(false);
+            }
+            UpgradeScheduleStatus::Current if timestamp_ready => return Ok(true),
+            UpgradeScheduleStatus::Current | UpgradeScheduleStatus::Inconclusive => {}
+        }
+        if timestamp_ready {
+            // SYSCOIN: Once due, a head change during the final schedule read must not
+            // leave the sequencer on the old version for a full future-upgrade interval.
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = (retry_delay * 2).min(recheck_interval);
+            continue;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut wait => timestamp_ready = true,
+            _ = tokio::time::sleep(recheck_interval) => {}
+        }
     }
 }
 
@@ -720,9 +1005,16 @@ async fn get_upgrade_cut_data_block(
     provider: &NodeProvider,
     ctm_address: Address,
     raw_protocol_version: U256,
+    confirmed: BlockNumber,
 ) -> anyhow::Result<Option<u64>> {
     let ctm = IChainTypeManagerInstance::new(ctm_address, provider.clone());
-    match ctm.upgradeCutDataBlock(raw_protocol_version).call().await {
+    // SYSCOIN: Latest may already contain a cut that is absent from the confirmed schedule.
+    match ctm
+        .upgradeCutDataBlock(raw_protocol_version)
+        .block(confirmed.into())
+        .call()
+        .await
+    {
         Ok(n) => Ok(Some(n.saturating_to::<u64>())),
         Err(e) if is_method_missing(&e) => Ok(None),
         Err(e) => Err(e.into()),
@@ -771,9 +1063,777 @@ async fn find_l1_block_by_protocol_version(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watcher::L1Watcher;
+    use alloy::network::EthereumWallet;
+    use alloy::primitives::{Bytes, U64};
+    use alloy::providers::ProviderBuilder;
+    use alloy::sol_types::SolValue;
+    use alloy::transports::mock::Asserter;
     use blake2::{Blake2s256, Digest as BlakeDigest};
+    use std::time::Duration;
     use zk_os_api::helpers::set_properties_code;
     use zk_os_basic_system::system_implementation::flat_storage_model::AccountProperties;
+
+    struct NoopUpgradeSink;
+
+    #[async_trait::async_trait]
+    impl EventSink<UpgradeInfo> for NoopUpgradeSink {
+        async fn push(&mut self, _: UpgradeInfo) {}
+    }
+
+    async fn mocked_provider(calls: Asserter) -> NodeProvider {
+        NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(calls),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn block_at(number: u64, hash: B256) -> alloy::rpc::types::Block {
+        let mut block: alloy::rpc::types::Block = Default::default();
+        block.header.inner.number = number;
+        block.header.hash = hash;
+        block
+    }
+
+    fn block(hash: B256) -> alloy::rpc::types::Block {
+        block_at(100, hash)
+    }
+
+    fn test_cut_hash() -> B256 {
+        B256::repeat_byte(5)
+    }
+
+    fn rate_limit() -> alloy::rpc::json_rpc::ErrorPayload {
+        alloy::rpc::json_rpc::ErrorPayload {
+            code: 429,
+            message: "Too Many Requests".into(),
+            data: None,
+        }
+    }
+
+    fn queue_confirmed_schedule_with(
+        calls: &Asserter,
+        head: u64,
+        cap_hash: B256,
+        timestamp: u64,
+        head_after: u64,
+        notifier: Address,
+        cut_hash: B256,
+    ) {
+        let anchor = block(B256::repeat_byte(10));
+        let cap = block_at(head - 2, cap_hash);
+        calls.push_success(&anchor);
+        calls.push_success(&U64::from(head));
+        calls.push_success(&cap);
+        calls.push_success(&Bytes::from(notifier.abi_encode()));
+        calls.push_success(&Bytes::from(cut_hash.abi_encode()));
+        calls.push_success(&Bytes::from(U256::from(timestamp).abi_encode()));
+        calls.push_success(&cap);
+        calls.push_success(&anchor);
+        calls.push_success(&U64::from(head_after));
+    }
+
+    fn queue_confirmed_schedule(calls: &Asserter, head: u64, cap_hash: B256, timestamp: u64) {
+        queue_confirmed_schedule_with(
+            calls,
+            head,
+            cap_hash,
+            timestamp,
+            head,
+            Address::repeat_byte(3),
+            test_cut_hash(),
+        );
+    }
+
+    fn schedule_test_watcher(provider: NodeProvider) -> L1UpgradeTxWatcher {
+        L1UpgradeTxWatcher {
+            l2_chain_id: 5757,
+            provider_l1: provider,
+            server_notifier_l1: Address::repeat_byte(3),
+            confirmations: 2,
+            bridgehub_l1: Address::ZERO,
+            bytecode_supplier_address: Address::ZERO,
+            ctm_l1: Address::ZERO,
+            current_protocol_version: ProtocolSemanticVersion::new(0, 33, 0),
+            sink: Box::new(NoopUpgradeSink),
+            max_blocks_to_process: 5,
+        }
+    }
+
+    fn scheduled_request(timestamp: u64) -> L1UpgradeRequest {
+        let old_protocol_version = ProtocolSemanticVersion::new(0, 33, 0);
+        L1UpgradeRequest {
+            raw_old_protocol_version: old_protocol_version.packed().unwrap(),
+            old_protocol_version,
+            timestamp,
+        }
+    }
+
+    #[derive(Clone)]
+    struct UpgradeReadTransport {
+        mock: alloy::transports::mock::MockTransport,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl tower::Service<alloy::rpc::json_rpc::RequestPacket> for UpgradeReadTransport {
+        type Response = alloy::rpc::json_rpc::ResponsePacket;
+        type Error = alloy::transports::TransportError;
+        type Future = alloy::transports::TransportFut<'static>;
+
+        fn poll_ready(
+            &mut self,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, packet: alloy::rpc::json_rpc::RequestPacket) -> Self::Future {
+            let mut requests = self.requests.lock().unwrap();
+            match &packet {
+                alloy::rpc::json_rpc::RequestPacket::Single(request) => requests.push((
+                    request.method().to_owned(),
+                    request.serialized().get().to_owned(),
+                )),
+                alloy::rpc::json_rpc::RequestPacket::Batch(batch) => {
+                    requests.extend(batch.iter().map(|request| {
+                        (
+                            request.method().to_owned(),
+                            request.serialized().get().to_owned(),
+                        )
+                    }));
+                }
+            }
+            drop(requests);
+            self.mock.call(packet)
+        }
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_cut_does_not_replace_cut_at_confirmed_schedule_cap() {
+        use alloy::rpc::client::RpcClient;
+        use alloy::transports::mock::MockTransport;
+
+        let calls = Asserter::new();
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport = UpgradeReadTransport {
+            mock: MockTransport::new(calls.clone()),
+            requests: requests.clone(),
+        };
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_client(RpcClient::builder().transport(transport, true)),
+        )
+        .await
+        .unwrap();
+        requests.lock().unwrap().clear();
+        let watcher = schedule_test_watcher(provider.clone());
+        let request = scheduled_request(300);
+        let cap = 100;
+        let cap_hash = B256::repeat_byte(10);
+
+        // SYSCOIN: The L1 head is 102. An admin may have replaced cut A at block 101, but
+        // the upgrade event and its schedule are only confirmed through block 100.
+        // A latest-state mapping would select B and then disagree with cutHash(100).
+        calls.push_success(&Bytes::from(U256::from(101).abi_encode()));
+        let latest_cut_block = IChainTypeManagerInstance::new(Address::ZERO, provider.clone())
+            .upgradeCutDataBlock(request.raw_old_protocol_version)
+            .call()
+            .await
+            .unwrap();
+        assert_eq!(latest_cut_block, U256::from(101));
+        requests.lock().unwrap().clear();
+        let cut_a = NewUpgradeCutData {
+            protocolVersion: request.raw_old_protocol_version,
+            diamondCutData: zksync_os_contract_interface::IChainTypeManager::DiamondCutData {
+                facetCuts: Vec::new(),
+                initAddress: Address::ZERO,
+                initCalldata: Bytes::from(
+                    alloy::hex!(
+                        "d77346a60000000000000000000000000000000000000000000000000000002100000001"
+                    )
+                    .to_vec(),
+                ),
+            },
+        };
+        let cut_hash = keccak256(cut_a.diamondCutData.abi_encode());
+        let cut_log = Log {
+            inner: alloy::primitives::Log {
+                address: Address::ZERO,
+                data: cut_a.encode_log_data(),
+            },
+            block_number: Some(cap),
+            block_hash: Some(cap_hash),
+            log_index: Some(0),
+            ..Log::default()
+        };
+        calls.push_success(&Bytes::from(U256::from(cap).abi_encode()));
+        calls.push_success(&vec![cut_log]);
+        let selected_cut = watcher
+            .find_upgrade_cut_log(&provider, request.raw_old_protocol_version, cap)
+            .await
+            .unwrap();
+        let (_, selected_hash) = watcher
+            .fetch_upgrade_info(&request, selected_cut)
+            .await
+            .unwrap();
+        assert_eq!(selected_hash, cut_hash);
+
+        {
+            let recorded = requests.lock().unwrap();
+            let mapping_call = recorded
+                .iter()
+                .find(|(method, _)| method == "eth_call")
+                .expect("mapping must be read from L1");
+            assert!(
+                mapping_call.1.contains("\"0x64\""),
+                "cut mapping must use confirmed block 100: {}",
+                mapping_call.1
+            );
+            let logs_call = recorded
+                .iter()
+                .find(|(method, _)| method == "eth_getLogs")
+                .expect("cut event must be fetched");
+            assert!(logs_call.1.contains("\"fromBlock\":\"0x64\""));
+            assert!(logs_call.1.contains("\"toBlock\":\"0x64\""));
+        }
+        assert!(calls.read_q().is_empty());
+
+        queue_confirmed_schedule_with(
+            &calls,
+            102,
+            cap_hash,
+            300,
+            102,
+            Address::repeat_byte(3),
+            cut_hash,
+        );
+        assert_eq!(
+            watcher
+                .schedule_status(&provider, &request, (cap, cap_hash), cut_hash)
+                .await
+                .unwrap(),
+            UpgradeScheduleStatus::Current
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn advancing_confirmed_cap_restarts_upgrade_metadata_read() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let watcher = schedule_test_watcher(provider.clone());
+        let request = scheduled_request(300);
+        let h100 = B256::repeat_byte(10);
+        let h101 = B256::repeat_byte(11);
+        let make_cut = |height: u64, hash: B256, patch: u8| {
+            let mut init_calldata = alloy::hex!(
+                "d77346a60000000000000000000000000000000000000000000000000000002100000001"
+            )
+            .to_vec();
+            *init_calldata.last_mut().unwrap() = patch;
+            let event = NewUpgradeCutData {
+                protocolVersion: request.raw_old_protocol_version,
+                diamondCutData: zksync_os_contract_interface::IChainTypeManager::DiamondCutData {
+                    facetCuts: Vec::new(),
+                    initAddress: Address::ZERO,
+                    initCalldata: Bytes::from(init_calldata),
+                },
+            };
+            let cut_hash = keccak256(event.diamondCutData.abi_encode());
+            let log = Log {
+                inner: alloy::primitives::Log {
+                    address: Address::ZERO,
+                    data: event.encode_log_data(),
+                },
+                block_number: Some(height),
+                block_hash: Some(hash),
+                log_index: Some(0),
+                ..Log::default()
+            };
+            (log, cut_hash)
+        };
+        let (cut_a, hash_a) = make_cut(100, h100, 1);
+        let (cut_b, hash_b) = make_cut(101, h101, 2);
+        assert_ne!(hash_a, hash_b);
+
+        // SYSCOIN: First read sees cap 100 and cut A. Before it can return, latest advances
+        // from 102 to 103, making cut B at 101 confirmed. A cannot be published.
+        calls.push_success(&block_at(100, h100)); // original event anchor
+        calls.push_success(&U64::from(102)); // cap 100
+        calls.push_success(&block_at(100, h100)); // cap hash
+        calls.push_success(&Bytes::from(U256::from(100).abi_encode())); // cut A mapping
+        calls.push_success(&vec![cut_a]);
+        calls.push_success(&block_at(100, h100)); // unchanged first cap hash
+        calls.push_success(&U64::from(103)); // cap advanced to 101
+        calls.push_success(&block_at(100, h100)); // anchor still canonical
+
+        // SYSCOIN: The second read must rebuild metadata from the new confirmed prefix.
+        calls.push_success(&block_at(100, h100)); // original event anchor
+        calls.push_success(&U64::from(103)); // cap 101
+        calls.push_success(&block_at(101, h101)); // cap hash
+        calls.push_success(&Bytes::from(U256::from(101).abi_encode())); // cut B mapping
+        calls.push_success(&vec![cut_b]);
+        calls.push_success(&block_at(101, h101)); // unchanged second cap hash
+        calls.push_success(&U64::from(103)); // cap still 101
+        calls.push_success(&block_at(100, h100)); // anchor still canonical
+
+        let (selected, selected_hash) = tokio::time::timeout(
+            Duration::from_secs(2),
+            watcher.fetch_confirmed_upgrade_info(&provider, &request, (100, h100)),
+        )
+        .await
+        .expect("advancing cap must trigger a prompt retry")
+        .unwrap();
+        assert_eq!(selected_hash, hash_b, "the stale cut A must be discarded");
+        assert_eq!(
+            selected.protocol_version(),
+            &ProtocolSemanticVersion::new(0, 33, 2)
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_confirmed_upgrade_window_rechecks_on_quiet_reorg() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let processor = schedule_test_watcher(provider.clone());
+        let config = L1WatcherConfig {
+            max_blocks_to_process: 5,
+            confirmations: 2,
+            poll_interval: Duration::from_secs(1),
+            finalized_poll_interval: Duration::from_secs(1),
+            logs_cache_capacity: 0,
+        };
+        let mut scan =
+            L1Watcher::new_confirmed(config, provider, Address::ZERO.into(), 100, None, processor);
+        let old = B256::repeat_byte(10);
+        let replacement = B256::repeat_byte(11);
+        calls.push_success(&block(old));
+        calls.push_success(&Vec::<Log>::new());
+        calls.push_success(&block(old));
+        calls.push_success(&block(old));
+        scan.poll(100, None, true).await.unwrap();
+        assert!(calls.read_q().is_empty());
+
+        // SYSCOIN: The replacement may add an upgrade behind the cursor without a later log.
+        calls.push_success(&block(replacement));
+        assert!(
+            scan.poll(100, None, false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("reconcile before restart")
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_upgrade_rechecks_its_log_after_wait() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let old = B256::repeat_byte(10);
+        let replacement = B256::repeat_byte(11);
+        let (ready, pending) = tokio::sync::oneshot::channel::<()>();
+        let wait = wait_for_current_upgrade(
+            Duration::from_secs(5),
+            async { pending.await.expect("timestamp reached") },
+            || async {
+                require_anchor(&provider, (100, old))
+                    .await
+                    .map(|_| UpgradeScheduleStatus::Current)
+            },
+        );
+        tokio::pin!(wait);
+        calls.push_success(&block(old));
+        assert!(matches!(
+            futures::poll!(wait.as_mut()),
+            std::task::Poll::Pending
+        ));
+        calls.push_success(&block(replacement));
+        ready.send(()).unwrap();
+        assert!(
+            wait.await
+                .unwrap_err()
+                .to_string()
+                .contains("reconcile before restart")
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_upgrade_rechecks_while_timestamp_is_far_away() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let old = B256::repeat_byte(10);
+        let replacement = B256::repeat_byte(11);
+        calls.push_success(&block(old));
+        calls.push_success(&block(replacement));
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_current_upgrade(Duration::from_millis(1), std::future::pending(), || async {
+                require_anchor(&provider, (100, old))
+                    .await
+                    .map(|_| UpgradeScheduleStatus::Current)
+            }),
+        )
+        .await
+        .expect("the old scheduling block must be checked before the timestamp")
+        .unwrap_err();
+        assert!(err.to_string().contains("reconcile before restart"));
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_block_override_skips_old_schedule_and_accepts_new_one() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let watcher = schedule_test_watcher(provider.clone());
+        let anchor = (100, B256::repeat_byte(10));
+        // SYSCOIN: Both events are in one confirmed block; the first is already stale.
+        queue_confirmed_schedule(&calls, 102, anchor.1, 120);
+        assert_eq!(
+            watcher
+                .schedule_status(&provider, &scheduled_request(300), anchor, test_cut_hash())
+                .await
+                .unwrap(),
+            UpgradeScheduleStatus::Superseded(U256::from(120))
+        );
+        queue_confirmed_schedule(&calls, 102, anchor.1, 120);
+        assert_eq!(
+            watcher
+                .schedule_status(&provider, &scheduled_request(120), anchor, test_cut_hash())
+                .await
+                .unwrap(),
+            UpgradeScheduleStatus::Current
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn later_confirmed_override_interrupts_a_far_future_schedule() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let watcher = schedule_test_watcher(provider.clone());
+        let anchor = (100, B256::repeat_byte(10));
+        // SYSCOIN: A is current at cap 100. B is not visible until the head advances to 103.
+        queue_confirmed_schedule(&calls, 102, anchor.1, 300);
+        queue_confirmed_schedule(&calls, 103, B256::repeat_byte(11), 120);
+        let request = scheduled_request(300);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_current_upgrade(Duration::from_millis(1), std::future::pending(), || {
+                watcher.schedule_status(&provider, &request, anchor, test_cut_hash())
+            }),
+        )
+        .await
+        .expect("the replacement must interrupt the original wait")
+        .unwrap();
+        assert!(!result);
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn later_timestamp_override_replaces_a_ready_schedule_before_enqueue() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let watcher = schedule_test_watcher(provider.clone());
+        let anchor = (100, B256::repeat_byte(10));
+        queue_confirmed_schedule(&calls, 102, anchor.1, 120);
+        queue_confirmed_schedule(&calls, 103, B256::repeat_byte(11), 600);
+        let request = scheduled_request(120);
+        let current =
+            wait_for_current_upgrade(Duration::from_millis(1), std::future::ready(()), || {
+                watcher.schedule_status(&provider, &request, anchor, test_cut_hash())
+            })
+            .await
+            .unwrap();
+        assert!(!current, "a postponed schedule must not be enqueued");
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_confirmed_cap_cannot_authorize_an_upgrade() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let watcher = schedule_test_watcher(provider.clone());
+        let anchor = (100, B256::repeat_byte(10));
+        calls.push_success(&block(anchor.1));
+        calls.push_success(&U64::from(102));
+        calls.push_success(&Option::<alloy::rpc::types::Block>::None);
+        assert_eq!(
+            watcher
+                .schedule_status(&provider, &scheduled_request(120), anchor, test_cut_hash())
+                .await
+                .unwrap(),
+            UpgradeScheduleStatus::Inconclusive
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_notifier_fallback_still_checks_the_block_after_its_call() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let mut watcher = schedule_test_watcher(provider.clone());
+        watcher.current_protocol_version = ProtocolSemanticVersion::new(0, 32, 0);
+        let anchor = (100, B256::repeat_byte(10));
+        calls.push_success(&block(anchor.1));
+        calls.push_success(&U64::from(102));
+        calls.push_success(&block(anchor.1));
+        calls.push_success(&Bytes::from(Address::repeat_byte(3).abi_encode()));
+        calls.push_success(&Bytes::from(test_cut_hash().abi_encode()));
+        calls.push_success(&Bytes::new());
+        calls.push_success(&block(B256::repeat_byte(11)));
+        let err = watcher
+            .schedule_status(&provider, &scheduled_request(120), anchor, test_cut_hash())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("reconcile before restart"));
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_override_cannot_supersede_a_confirmed_schedule() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let watcher = schedule_test_watcher(provider.clone());
+        let anchor = (100, B256::repeat_byte(10));
+        // SYSCOIN: The head is 102, so an override included at 101 remains outside the cap.
+        queue_confirmed_schedule(&calls, 102, anchor.1, 300);
+        assert_eq!(
+            watcher
+                .schedule_status(&provider, &scheduled_request(300), anchor, test_cut_hash())
+                .await
+                .unwrap(),
+            UpgradeScheduleStatus::Current
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmed_notifier_rotation_requires_watcher_restart() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let watcher = schedule_test_watcher(provider.clone());
+        let anchor = (100, B256::repeat_byte(10));
+        queue_confirmed_schedule_with(
+            &calls,
+            102,
+            anchor.1,
+            120,
+            102,
+            Address::repeat_byte(4),
+            test_cut_hash(),
+        );
+        let err = watcher
+            .schedule_status(&provider, &scheduled_request(120), anchor, test_cut_hash())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("notifier changed"));
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn falling_head_removes_confirmation_depth_before_upgrade_enqueue() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let watcher = schedule_test_watcher(provider.clone());
+        let anchor = (100, B256::repeat_byte(10));
+        // SYSCOIN: Block 100 stayed canonical, but head 102 fell to 101 after the read.
+        queue_confirmed_schedule_with(
+            &calls,
+            102,
+            anchor.1,
+            120,
+            101,
+            Address::repeat_byte(3),
+            test_cut_hash(),
+        );
+        assert_eq!(
+            watcher
+                .schedule_status(&provider, &scheduled_request(120), anchor, test_cut_hash())
+                .await
+                .unwrap(),
+            UpgradeScheduleStatus::Inconclusive
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn due_upgrade_rechecks_a_moving_confirmed_head_promptly() {
+        for (next_timestamp, expected) in [(120, true), (600, false)] {
+            let calls = Asserter::new();
+            let provider = mocked_provider(calls.clone()).await;
+            let watcher = schedule_test_watcher(provider.clone());
+            let anchor = (100, B256::repeat_byte(10));
+            let request = scheduled_request(120);
+
+            // SYSCOIN: Only the final check races the next L1 block. The new confirmed
+            // block can either preserve the schedule or postpone it.
+            queue_confirmed_schedule(&calls, 102, anchor.1, 120);
+            queue_confirmed_schedule_with(
+                &calls,
+                102,
+                anchor.1,
+                120,
+                103,
+                Address::repeat_byte(3),
+                test_cut_hash(),
+            );
+            queue_confirmed_schedule(&calls, 103, B256::repeat_byte(11), next_timestamp);
+
+            let start = tokio::time::Instant::now();
+            let current = wait_for_current_upgrade(
+                UPGRADE_WAIT_RECHECK_INTERVAL,
+                std::future::ready(()),
+                || watcher.schedule_status(&provider, &request, anchor, test_cut_hash()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(current, expected);
+            assert!(calls.read_q().is_empty());
+            let elapsed = start.elapsed();
+            assert!(
+                !elapsed.is_zero() && elapsed < Duration::from_secs(1),
+                "due upgrade rechecked after {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn due_upgrade_backs_off_without_admitting_an_uncertain_schedule() {
+        let start = tokio::time::Instant::now();
+        let mut checks = Vec::new();
+        let current = wait_for_current_upgrade(
+            UPGRADE_WAIT_RECHECK_INTERVAL,
+            std::future::ready(()),
+            || {
+                checks.push(start.elapsed());
+                std::future::ready(Ok(if checks.len() < 12 {
+                    UpgradeScheduleStatus::Inconclusive
+                } else {
+                    UpgradeScheduleStatus::Superseded(U256::from(600))
+                }))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!current);
+        assert_eq!(checks.len(), 12);
+        assert_eq!(checks[2] - checks[1], Duration::from_millis(200));
+        assert_eq!(checks[3] - checks[2], Duration::from_millis(400));
+        assert_eq!(checks[11] - checks[10], UPGRADE_WAIT_RECHECK_INTERVAL);
+    }
+
+    #[tokio::test]
+    async fn rising_head_rechecks_an_override_that_just_became_confirmed() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let watcher = schedule_test_watcher(provider.clone());
+        let anchor = (100, B256::repeat_byte(10));
+        // SYSCOIN: B at block 101 becomes confirmed while the old cap-100 calls run.
+        queue_confirmed_schedule_with(
+            &calls,
+            102,
+            anchor.1,
+            120,
+            103,
+            Address::repeat_byte(3),
+            test_cut_hash(),
+        );
+        queue_confirmed_schedule(&calls, 103, B256::repeat_byte(11), 600);
+        let request = scheduled_request(120);
+        let current = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_current_upgrade(Duration::from_millis(1), std::future::ready(()), || {
+                watcher.schedule_status(&provider, &request, anchor, test_cut_hash())
+            }),
+        )
+        .await
+        .expect("the advanced cap must be checked before enqueue")
+        .unwrap();
+        assert!(!current);
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_version_cut_override_stops_a_waiting_upgrade() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let watcher = schedule_test_watcher(provider.clone());
+        let anchor = (100, B256::repeat_byte(10));
+        queue_confirmed_schedule(&calls, 102, anchor.1, 300);
+        queue_confirmed_schedule_with(
+            &calls,
+            103,
+            B256::repeat_byte(11),
+            300,
+            103,
+            Address::repeat_byte(3),
+            B256::repeat_byte(6),
+        );
+        let request = scheduled_request(300);
+        let err = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_current_upgrade(Duration::from_millis(1), std::future::pending(), || {
+                watcher.schedule_status(&provider, &request, anchor, test_cut_hash())
+            }),
+        )
+        .await
+        .expect("the changed cut must interrupt the original wait")
+        .unwrap_err();
+        assert!(err.to_string().contains("upgrade cut changed"));
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn retryable_head_failure_holds_then_checks_the_confirmed_override() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let watcher = schedule_test_watcher(provider.clone());
+        let anchor = (100, B256::repeat_byte(10));
+        calls.push_success(&block(anchor.1));
+        calls.push_failure(rate_limit());
+        queue_confirmed_schedule(&calls, 102, anchor.1, 120);
+        let request = scheduled_request(300);
+        let current = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_current_upgrade(Duration::from_millis(1), std::future::pending(), || {
+                watcher.schedule_status(&provider, &request, anchor, test_cut_hash())
+            }),
+        )
+        .await
+        .expect("the retryable read must be retried")
+        .unwrap();
+        assert!(!current);
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn retryable_contract_read_holds_without_using_a_stale_schedule() {
+        let calls = Asserter::new();
+        let provider = mocked_provider(calls.clone()).await;
+        let watcher = schedule_test_watcher(provider.clone());
+        let anchor = (100, B256::repeat_byte(10));
+        calls.push_success(&block(anchor.1));
+        calls.push_success(&U64::from(102));
+        calls.push_success(&block(anchor.1));
+        calls.push_failure(rate_limit());
+        assert_eq!(
+            watcher
+                .schedule_status(&provider, &scheduled_request(300), anchor, test_cut_hash())
+                .await
+                .unwrap(),
+            UpgradeScheduleStatus::Inconclusive
+        );
+        assert!(calls.read_q().is_empty());
+    }
 
     #[test]
     fn recognizes_registered_verifier_only_cut() {

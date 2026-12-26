@@ -1,8 +1,6 @@
-Basic loadtest to measure the sequencer throughput. See `main.rs` for CLI arguments.
+This standalone benchmark uses Alloy and signs legacy EVM transactions. It is separate from the server workspace and does not exercise native Frame signing. Use a disposable local test chain and test-only accounts.
 
-Built by LLM.
-
-Is not included in workspace as we don't want to use some packages used by this tool (e.g. Ethers) 
+Run `cargo test --locked` in this directory for offline signing and wallet derivation checks. The fixtures compare signed transaction bytes with the previous Ethers implementation.
 
 to run:
 ```

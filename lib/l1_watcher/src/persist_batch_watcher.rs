@@ -8,7 +8,9 @@ use alloy::sol_types::SolEvent;
 use anyhow::Context;
 use std::collections::HashMap;
 use zksync_os_batch_types::DiscoveredCommittedBatch;
-use zksync_os_contract_interface::IExecutor::{BlockExecution, ReportCommittedBatchRangeZKsyncOS};
+use zksync_os_contract_interface::IExecutor::{
+    BlockExecution, BlocksRevert, ReportCommittedBatchRangeZKsyncOS,
+};
 use zksync_os_contract_interface::ZkChain;
 use zksync_os_provider::NodeProvider;
 use zksync_os_storage_api::{PersistedBatch, WriteBatch};
@@ -132,11 +134,13 @@ impl<BatchStorage: WriteBatch> L1PersistBatchWatcher<BatchStorage> {
     ) -> Result<DiscoveredCommittedBatch, L1WatcherError> {
         let tx_hash = log.transaction_hash.expect("indexed log without tx hash");
         let l1_block_number = log.block_number.expect("indexed log without block number");
+        let l1_block_hash = log.block_hash.expect("indexed log without block hash");
         let zk_chain = ZkChain::new(log.address(), provider.clone());
         let committed = util::fetch_committed_batch_data(
             &zk_chain,
             tx_hash,
             l1_block_number,
+            l1_block_hash,
             report.batchNumber,
         )
         .await?;
@@ -225,6 +229,42 @@ impl<BatchStorage: WriteBatch> L1PersistBatchWatcher<BatchStorage> {
     }
 }
 
+// SYSCOIN: Upstream fix. A restart reads the entire commit block, including any
+// reports superseded by a revert before the final commitment in that block.
+fn surviving_reports(logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
+    let logs = crate::traits::ordered_mined_logs(logs)?;
+    if !logs
+        .iter()
+        .any(|log| log.topic0() == Some(&BlocksRevert::SIGNATURE_HASH))
+    {
+        return Ok(logs);
+    }
+
+    let mut result = Vec::with_capacity(logs.len());
+    let mut height = None;
+    let mut kept = u64::MAX;
+    for log in logs.into_iter().rev() {
+        if log.block_number != height {
+            height = log.block_number;
+            kept = u64::MAX;
+        }
+        if log.topic0() == Some(&BlocksRevert::SIGNATURE_HASH) {
+            let revert = BlocksRevert::decode_log(&log.inner)?;
+            kept = kept.min(revert.totalBatchesCommitted.saturating_to::<u64>());
+            continue;
+        }
+        if kept < u64::MAX
+            && log.topic0() == Some(&ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH)
+            && ReportCommittedBatchRangeZKsyncOS::decode_log(&log.inner)?.batchNumber > kept
+        {
+            continue;
+        }
+        result.push(log);
+    }
+    result.reverse();
+    Ok(result)
+}
+
 #[async_trait::async_trait]
 impl<BatchStorage: WriteBatch> ProcessRawEvents for L1PersistBatchWatcher<BatchStorage> {
     fn name(&self) -> &'static str {
@@ -235,6 +275,11 @@ impl<BatchStorage: WriteBatch> ProcessRawEvents for L1PersistBatchWatcher<BatchS
         Topic::default()
             .extend(ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH)
             .extend(BlockExecution::SIGNATURE_HASH)
+            .extend(BlocksRevert::SIGNATURE_HASH)
+    }
+
+    fn filter_events(&self, logs: Vec<Log>) -> Result<Vec<Log>, L1WatcherError> {
+        surviving_reports(logs)
     }
 
     async fn process_raw_event(
@@ -318,5 +363,109 @@ impl<BatchStorage: WriteBatch> ProcessRawEvents for L1PersistBatchWatcher<BatchS
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::{Address, U256};
+
+    #[test]
+    fn restart_compares_only_the_surviving_same_block_commit() {
+        let log = |data, height, index| Log {
+            inner: alloy::primitives::Log {
+                address: Address::ZERO,
+                data,
+            },
+            block_number: Some(height),
+            log_index: Some(index),
+            ..Log::default()
+        };
+        let report = |batch, last, height, index| {
+            log(
+                ReportCommittedBatchRangeZKsyncOS {
+                    batchNumber: batch,
+                    firstBlockNumber: 1,
+                    lastBlockNumber: last,
+                }
+                .encode_log_data(),
+                height,
+                index,
+            )
+        };
+        let rollback = log(
+            BlocksRevert {
+                totalBatchesCommitted: U256::from(6),
+                totalBatchesVerified: U256::ZERO,
+                totalBatchesExecuted: U256::ZERO,
+            }
+            .encode_log_data(),
+            42,
+            2,
+        );
+        let execution = log(
+            BlockExecution {
+                batchNumber: U256::from(6),
+                batchHash: Default::default(),
+                commitment: Default::default(),
+            }
+            .encode_log_data(),
+            42,
+            4,
+        );
+        let across_blocks = surviving_reports(vec![
+            report(7, 69, 41, 0),
+            rollback.clone(),
+            execution.clone(),
+        ])
+        .unwrap();
+        assert_eq!(across_blocks, [report(7, 69, 41, 0), execution]);
+
+        let old = report(7, 70, 42, 1);
+        let replacement = report(7, 75, 42, 3);
+        let logs = vec![
+            report(6, 60, 42, 0),
+            old.clone(),
+            rollback.clone(),
+            replacement.clone(),
+        ];
+        let retained = surviving_reports(logs.clone()).unwrap();
+        assert_eq!(
+            surviving_reports(logs.into_iter().rev().collect()).unwrap(),
+            retained
+        );
+        let earlier = report(6, 60, 41, 3);
+        assert_eq!(
+            surviving_reports(vec![
+                replacement.clone(),
+                earlier.clone(),
+                rollback.clone(),
+                old.clone()
+            ])
+            .unwrap(),
+            [earlier, replacement]
+        );
+        let mut duplicate = old.clone();
+        duplicate.log_index = rollback.log_index;
+        assert!(surviving_reports(vec![duplicate, rollback.clone()]).is_err());
+        let mut missing = old.clone();
+        missing.log_index = None;
+        assert!(surviving_reports(vec![missing, rollback.clone()]).is_err());
+        let mut missing = rollback.clone();
+        missing.block_number = None;
+        assert!(surviving_reports(vec![old.clone(), missing]).is_err());
+        assert!(surviving_reports(vec![old.clone(), old.clone()]).is_err());
+        let mut removed = old;
+        removed.removed = true;
+        assert!(surviving_reports(vec![removed]).is_err());
+        let ranges = retained
+            .iter()
+            .map(|log| {
+                let report = ReportCommittedBatchRangeZKsyncOS::decode_log(&log.inner).unwrap();
+                (report.batchNumber, report.lastBlockNumber)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ranges, [(6, 60), (7, 75)]);
     }
 }

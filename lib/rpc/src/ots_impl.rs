@@ -7,15 +7,22 @@ use alloy::eips::eip1898::LenientBlockNumberOrTag;
 use alloy::network::primitives::BlockTransactions;
 use alloy::primitives::{Address, BlockHash, BlockNumber, Bytes, TxHash, U256};
 use alloy::rpc::types::trace::otterscan::{
-    BlockDetails, ContractCreator, InternalOperation, OtsBlock, OtsBlockTransactions, OtsReceipt,
-    OtsSlimBlock, OtsTransactionReceipt, TraceEntry, TransactionsWithReceipts,
+    ContractCreator, InternalOperation, OtsBlock, OtsReceipt, OtsSlimBlock, TraceEntry,
 };
 use alloy::rpc::types::{Header, Log};
 use jsonrpsee::core::RpcResult;
-use zksync_os_rpc_api::ots::OtsApiServer;
-use zksync_os_rpc_api::types::{L2ToL1Log, RpcBlockConvert, ZkApiTransaction};
-use zksync_os_storage_api::{StoredTxData, ViewState};
-use zksync_os_types::{L1PriorityTxType, L1TxType, UpgradeTxType, ZkReceiptEnvelope};
+use std::collections::BTreeMap;
+use zksync_os_rpc_api::ots::{
+    BlockDetails, OtsApiServer, OtsBlockTransactions, OtsFeeTotal, OtsTransactionReceipt,
+    TransactionsWithReceipts,
+};
+use zksync_os_rpc_api::types::{
+    L2ToL1Log, RpcBlockConvert, ZkApiTransaction, ZkTransactionReceipt,
+};
+use zksync_os_storage_api::{StoredTxData, TxMeta, ViewState};
+use zksync_os_types::{
+    FrameFeeAsset, L1PriorityTxType, L1TxType, UpgradeTxType, ZkReceiptEnvelope,
+};
 
 /// Max Otterscan API level we support.
 const API_LEVEL: u64 = 8;
@@ -72,26 +79,35 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
             .ok_or(EthError::BlockNotFound(block_id))?;
         let block = block.into_rpc();
         let transaction_count = block.transactions.len();
-        let mut total_fees = U256::ZERO;
+        let mut fees = BlockFees::default();
         for tx_hash in block.transactions.hashes() {
             let meta = self
                 .storage
                 .repository()
                 .get_transaction_meta(tx_hash)?
                 .ok_or(EthError::BlockNotFound(block_id))?;
-            total_fees += meta.frame_fee_paid().unwrap_or_else(|| {
-                U256::from(meta.gas_used) * U256::from(meta.effective_gas_price)
-            });
+            // Only metadata with no recorded amount needs the raw type byte.
+            // Do not attribute a historical Frame fallback to native SYS.
+            let raw = if meta.frame_fee_bytes.is_none() {
+                self.storage.repository().get_raw_transaction(tx_hash)?
+            } else {
+                None
+            };
+            fees.add(&meta, raw.as_deref());
         }
         Ok(BlockDetails {
-            block: OtsSlimBlock {
-                header: block.header,
-                uncles: vec![],
-                withdrawals: None,
-                transaction_count,
+            details: alloy::rpc::types::trace::otterscan::BlockDetails {
+                block: OtsSlimBlock {
+                    header: block.header,
+                    uncles: vec![],
+                    withdrawals: None,
+                    transaction_count,
+                },
+                issuance: Default::default(),
+                total_fees: fees.total,
             },
-            issuance: Default::default(),
-            total_fees,
+            total_fees_by_asset: fees.by_asset.into_values().collect(),
+            estimated_fee_count: fees.estimated,
         })
     }
 
@@ -100,7 +116,7 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
         block_number: LenientBlockNumberOrTag,
         page_number: usize,
         page_size: usize,
-    ) -> EthResult<OtsBlockTransactions<ZkApiTransaction>> {
+    ) -> EthResult<OtsBlockTransactions> {
         let block_id = block_number.into();
         let block = self
             .storage
@@ -130,23 +146,9 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
                 .get_stored_transaction(tx_hash)?
                 .ok_or(EthError::BlockNotFound(block_id))?;
 
-            let receipt = build_api_receipt(tx_hash, receipt, &tx, &meta).map_inner(|receipt| {
-                let r#type = api_receipt_type(&receipt);
-                // Report logs/logs_bloom as `null` here to avoid unnecessary network traffic.
-                // See https://docs.otterscan.io/api-docs/ots-api#ots_getblocktransactions
-                OtsReceipt {
-                    status: receipt.status(),
-                    cumulative_gas_used: receipt.cumulative_gas_used(),
-                    logs: None,
-                    logs_bloom: None,
-                    r#type,
-                }
-            });
+            let receipt = build_api_receipt(tx_hash, receipt, &tx, &meta);
             full_transactions.push(build_api_tx(tx, Some(&meta)));
-            receipts.push(OtsTransactionReceipt {
-                receipt,
-                timestamp: Some(block.header.timestamp),
-            });
+            receipts.push(otterscan_receipt(receipt, block.header.timestamp, false));
         }
 
         Ok(OtsBlockTransactions {
@@ -190,24 +192,9 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
                     continue;
                 }
 
-                let receipt =
-                    build_api_receipt(tx_hash, receipt, &tx, &meta).map_inner(|receipt| {
-                        let logs_bloom = Some(*receipt.logs_bloom());
-                        let r#type = api_receipt_type(&receipt);
-                        OtsReceipt {
-                            status: receipt.status(),
-                            cumulative_gas_used: receipt.cumulative_gas_used(),
-                            logs: Some(receipt.into_logs()),
-                            logs_bloom,
-                            r#type,
-                        }
-                    });
-
+                let receipt = build_api_receipt(tx_hash, receipt, &tx, &meta);
                 txs.push(build_api_tx(tx, Some(&meta)));
-                receipts.push(OtsTransactionReceipt {
-                    receipt,
-                    timestamp: Some(block.header.timestamp),
-                });
+                receipts.push(otterscan_receipt(receipt, block.header.timestamp, true));
             }
         }
         Ok((txs, receipts, has_more))
@@ -218,7 +205,7 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
         address: Address,
         block_number: LenientBlockNumberOrTag,
         page_size: usize,
-    ) -> EthResult<TransactionsWithReceipts<ZkApiTransaction>> {
+    ) -> EthResult<TransactionsWithReceipts> {
         let block_id = block_number.into();
         let mut upper_block_number = self
             .storage
@@ -247,7 +234,7 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
         address: Address,
         block_number: LenientBlockNumberOrTag,
         page_size: usize,
-    ) -> EthResult<TransactionsWithReceipts<ZkApiTransaction>> {
+    ) -> EthResult<TransactionsWithReceipts> {
         let block_id = block_number.into();
         // Logic below uses inclusive lower bound so we add +1 here to adjust the boundary
         let lower_block_number = self
@@ -348,7 +335,7 @@ impl<Repository: ReadRpcStorage> OtsApiServer for OtsNamespace<Repository> {
         block_number: LenientBlockNumberOrTag,
         page_number: usize,
         page_size: usize,
-    ) -> RpcResult<OtsBlockTransactions<ZkApiTransaction>> {
+    ) -> RpcResult<OtsBlockTransactions> {
         self.get_block_transactions_impl(block_number, page_number, page_size)
             .to_rpc_result()
     }
@@ -358,7 +345,7 @@ impl<Repository: ReadRpcStorage> OtsApiServer for OtsNamespace<Repository> {
         address: Address,
         block_number: LenientBlockNumberOrTag,
         page_size: usize,
-    ) -> RpcResult<TransactionsWithReceipts<ZkApiTransaction>> {
+    ) -> RpcResult<TransactionsWithReceipts> {
         self.search_transactions_before_impl(address, block_number, page_size)
             .to_rpc_result()
     }
@@ -368,7 +355,7 @@ impl<Repository: ReadRpcStorage> OtsApiServer for OtsNamespace<Repository> {
         address: Address,
         block_number: LenientBlockNumberOrTag,
         page_size: usize,
-    ) -> RpcResult<TransactionsWithReceipts<ZkApiTransaction>> {
+    ) -> RpcResult<TransactionsWithReceipts> {
         self.search_transactions_after_impl(address, block_number, page_size)
             .to_rpc_result()
     }
@@ -392,5 +379,183 @@ fn api_receipt_type(receipt: &ZkReceiptEnvelope<Log, L2ToL1Log>) -> u8 {
         ZkReceiptEnvelope::Upgrade(_) => UpgradeTxType::TX_TYPE,
         ZkReceiptEnvelope::L1(_) => L1PriorityTxType::TX_TYPE,
         r => r.tx_type().ty(),
+    }
+}
+
+// SYSCOIN: Gas price is an execution field. A zero observed charge is
+// distinct from a historical Frame whose exact fee is unavailable.
+#[derive(Default)]
+struct BlockFees {
+    total: U256,
+    by_asset: BTreeMap<Option<FrameFeeAsset>, OtsFeeTotal>,
+    estimated: usize,
+}
+
+impl BlockFees {
+    fn add(&mut self, meta: &TxMeta, raw: Option<&[u8]>) {
+        let paid = meta.frame_fee_paid();
+        // Keep the old sum readable if a historical row has lost its body.
+        // Only an identified ordinary envelope can imply a native charge.
+        let frame_or_unknown = meta.frame_fee_bytes.is_some()
+            || matches!(raw.and_then(|bytes| bytes.first()), None | Some(6));
+        let asset = if frame_or_unknown {
+            meta.frame_fee_asset()
+        } else {
+            Some(FrameFeeAsset::NativeSys)
+        };
+        let charge = paid
+            .unwrap_or_else(|| U256::from(meta.gas_used) * U256::from(meta.effective_gas_price));
+        let estimated = usize::from(frame_or_unknown && paid.is_none());
+        let group = self.by_asset.entry(asset).or_insert(OtsFeeTotal {
+            asset,
+            total_fees: U256::ZERO,
+            transaction_count: 0,
+            estimated_count: 0,
+        });
+        group.total_fees += charge;
+        group.transaction_count += 1;
+        group.estimated_count += estimated;
+        self.total += charge;
+        self.estimated += estimated;
+    }
+}
+
+pub(super) fn otterscan_receipt(
+    receipt: ZkTransactionReceipt,
+    timestamp: u64,
+    include_logs: bool,
+) -> OtsTransactionReceipt {
+    let frames = receipt
+        .inner
+        .as_receipt_with_bloom()
+        .and_then(|r| r.receipt.frames.as_ref());
+    let payer = frames.map(|f| f.payer);
+    let frame_fee_paid = frames.and_then(|f| f.frame_fee_paid);
+    let frame_fee_asset = frames.and_then(|f| f.frame_fee_asset);
+    // Block pages omit verbose logs. Address searches retain them.
+    let receipt = receipt.map_inner(|receipt| OtsReceipt {
+        r#type: api_receipt_type(&receipt),
+        status: receipt.status(),
+        cumulative_gas_used: receipt.cumulative_gas_used(),
+        logs_bloom: include_logs.then(|| *receipt.logs_bloom()),
+        logs: include_logs.then(|| receipt.into_logs()),
+    });
+    OtsTransactionReceipt {
+        receipt: alloy::rpc::types::trace::otterscan::OtsTransactionReceipt {
+            receipt,
+            timestamp: Some(timestamp),
+        },
+        payer,
+        frame_fee_paid,
+        frame_fee_asset,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::B256;
+
+    fn meta(paid: Option<u64>, asset: Option<FrameFeeAsset>) -> TxMeta {
+        TxMeta {
+            block_hash: B256::ZERO,
+            block_number: 1,
+            block_timestamp: 2,
+            tx_index_in_block: 0,
+            effective_gas_price: 3,
+            number_of_logs_before_this_tx: 0,
+            gas_used: 3,
+            contract_address: None,
+            frame_fee_bytes: paid
+                .map(|n| Bytes::copy_from_slice(&U256::from(n).to_be_bytes::<32>())),
+            frame_fee_asset_bytes: asset.map(FrameFeeAsset::metadata_bytes),
+        }
+    }
+
+    #[test]
+    fn unavailable_body_preserves_the_sum_without_inventing_an_asset() {
+        for raw in [None, Some([].as_slice())] {
+            let mut fees = BlockFees::default();
+            fees.add(&meta(None, None), raw);
+            assert_eq!(fees.total, U256::from(9));
+            assert_eq!(fees.by_asset[&None].estimated_count, 1);
+            assert_eq!(fees.estimated, 1);
+        }
+    }
+
+    #[test]
+    fn ordinary_receipts_retain_the_original_otterscan_wire_shape() {
+        let receipt = ZkTransactionReceipt {
+            inner: ZkReceiptEnvelope::Eip1559(alloy::consensus::ReceiptWithBloom {
+                receipt: zksync_os_types::ZkReceipt {
+                    status: true.into(),
+                    cumulative_gas_used: 3,
+                    logs: vec![],
+                    l2_to_l1_logs: vec![],
+                    frames: None,
+                },
+                logs_bloom: Default::default(),
+            }),
+            transaction_hash: B256::ZERO,
+            transaction_index: Some(0),
+            block_hash: Some(B256::ZERO),
+            block_number: Some(1),
+            gas_used: 3,
+            effective_gas_price: 3,
+            blob_gas_used: None,
+            blob_gas_price: None,
+            from: Address::ZERO,
+            to: Some(Address::repeat_byte(1)),
+            contract_address: None,
+        };
+        for include_logs in [true, false] {
+            let view = otterscan_receipt(receipt.clone(), 123, include_logs);
+            let previous = serde_json::to_value(&view.receipt).unwrap();
+            assert_eq!(serde_json::to_value(&view).unwrap(), previous);
+            let legacy: OtsTransactionReceipt = serde_json::from_value(previous).unwrap();
+            assert_eq!(legacy.receipt, view.receipt);
+            assert_eq!(
+                (legacy.payer, legacy.frame_fee_paid, legacy.frame_fee_asset),
+                (None, None, None)
+            );
+        }
+    }
+
+    #[test]
+    fn block_fees_separate_native_tanks_and_unobserved_history() {
+        let native = Some(FrameFeeAsset::NativeSys);
+        let prepaid = Some(FrameFeeAsset::PrepaidZkSys {
+            tank: Address::repeat_byte(1),
+        });
+        let second = Some(FrameFeeAsset::PrepaidZkSys {
+            tank: Address::repeat_byte(2),
+        });
+        let mut fees = BlockFees::default();
+        fees.add(&meta(Some(11), native), None);
+        fees.add(&meta(Some(10), prepaid), None);
+        fees.add(&meta(Some(0), None), None);
+        fees.add(&meta(None, None), Some(&[2]));
+        assert_eq!(fees.total, U256::from(30));
+        assert_eq!(fees.by_asset[&native].total_fees, U256::from(20));
+        assert_eq!(fees.by_asset[&native].transaction_count, 2);
+        assert_eq!(fees.by_asset[&prepaid].total_fees, U256::from(10));
+        assert_eq!(fees.by_asset[&None].total_fees, U256::ZERO);
+        assert_eq!(fees.estimated, 0);
+
+        fees.add(&meta(None, None), Some(&[6]));
+        fees.add(&meta(Some(17), None), None);
+        fees.add(&meta(Some(5), second), None);
+        assert_eq!(fees.total, U256::from(61));
+        assert_eq!(fees.estimated, 1);
+        assert_eq!(fees.by_asset.len(), 4);
+        assert_eq!(fees.by_asset[&second].total_fees, U256::from(5));
+        let unknown = &fees.by_asset[&None];
+        assert_eq!(unknown.total_fees, U256::from(26));
+        assert_eq!(unknown.transaction_count, 3);
+        assert_eq!(unknown.estimated_count, 1);
+        assert_eq!(
+            serde_json::to_value(unknown).unwrap(),
+            serde_json::json!({"asset":null, "totalFees":"0x1a", "transactionCount":3, "estimatedCount":1})
+        );
     }
 }

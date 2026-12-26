@@ -23,6 +23,7 @@ const USER_AGENT_HEADER: &str = "user-agent";
 const USER_AGENT_VALUE: &str =
     "zksync-os-server/0.1 (https://github.com/matter-labs/zksync-os-server)";
 const ETH_ID: &str = "ethereum";
+const SYSCOIN_ID: &str = "syscoin";
 const ZKSYNC_ID: &str = "zksync";
 
 impl CoinGeckoPriceAPIClient {
@@ -71,6 +72,10 @@ impl PriceApiClient for CoinGeckoPriceAPIClient {
                 format!("/api/v3/simple/price?ids={ETH_ID}&vs_currencies=usd"),
                 ETH_ID.to_string(),
             ),
+            APIToken::SYS => (
+                format!("/api/v3/simple/price?ids={SYSCOIN_ID}&vs_currencies=usd"),
+                SYSCOIN_ID.to_string(),
+            ),
             APIToken::ERC20 { address, .. } => (
                 format!(
                     "/api/v3/simple/token_price/ethereum?contract_addresses={address}&vs_currencies=usd"
@@ -98,6 +103,11 @@ impl PriceApiClient for CoinGeckoPriceAPIClient {
             .get_price(&token_id, &"usd".to_owned())
             .with_context(|| format!("Price not found for token: {token_id}"))?;
 
+        // SYSCOIN: Upstream fix. Invalid quotes must reach the retry path before ratio conversion.
+        anyhow::ensure!(
+            price_f64.is_finite() && price_f64 > 0.0,
+            "Invalid price for {token}"
+        );
         let res = TokenApiRatio::from_f64_decimals_and_timestamp(price_f64, decimals, None);
         tracing::trace!("fetch_ratio({token:?}): ratio {:?}", res.ratio.to_f64());
         Ok(res)

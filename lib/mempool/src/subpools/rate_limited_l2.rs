@@ -390,6 +390,13 @@ impl<T: TransactionPool> TransactionPool for RateLimitedL2Subpool<T> {
         self.inner.all_transactions()
     }
 
+    fn all_transactions_by_sender(
+        &self,
+        sender: Address,
+    ) -> AllPoolTransactions<Self::Transaction> {
+        self.inner.all_transactions_by_sender(sender)
+    }
+
     fn all_transaction_hashes(&self) -> Vec<alloy::primitives::TxHash> {
         self.inner.all_transaction_hashes()
     }
@@ -588,10 +595,10 @@ impl<T: TransactionPool> TransactionPool for RateLimitedL2Subpool<T> {
     fn get_blobs_for_versioned_hashes_v4(
         &self,
         versioned_hashes: &[alloy::primitives::B256],
-        indices_bitarray: alloy::primitives::B128,
+        cell_mask: alloy::eips::eip7594::BlobCellMask,
     ) -> Result<Vec<Option<alloy::eips::eip4844::BlobCellsAndProofsV1>>, BlobStoreError> {
         self.inner
-            .get_blobs_for_versioned_hashes_v4(versioned_hashes, indices_bitarray)
+            .get_blobs_for_versioned_hashes_v4(versioned_hashes, cell_mask)
     }
 
     fn blob_store(&self) -> Box<dyn reth_transaction_pool::blobstore::BlobStore> {
@@ -633,6 +640,47 @@ impl<T: TransactionPoolExt> TransactionPoolExt for RateLimitedL2Subpool<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sender_snapshot_separates_pending_and_queued_transactions() {
+        use crate::L2PooledTransaction;
+        use alloy::consensus::{SignableTransaction, TxLegacy, transaction::Recovered};
+        use alloy::primitives::Signature;
+        use reth_transaction_pool::blobstore::NoopBlobStore;
+        use reth_transaction_pool::noop::MockTransactionValidator;
+        use reth_transaction_pool::{CoinbaseTipOrdering, Pool};
+        use zksync_os_types::L2Envelope;
+
+        let inner = Pool::new(
+            MockTransactionValidator::<L2PooledTransaction>::default(),
+            CoinbaseTipOrdering::default(),
+            NoopBlobStore::default(),
+            Default::default(),
+        );
+        let pool = RateLimitedL2Subpool::new(inner, None);
+        let sender = Address::repeat_byte(1);
+        for (from, nonce) in [(sender, 0), (Address::repeat_byte(2), 1), (sender, 2)] {
+            let tx = TxLegacy {
+                nonce,
+                gas_price: 2_000_000_000,
+                gas_limit: 100_000,
+                ..Default::default()
+            };
+            let envelope = L2Envelope::Legacy(tx.into_signed(Signature::test_signature()));
+            pool.add_consensus_transaction(
+                Recovered::new_unchecked(envelope, from),
+                TransactionOrigin::Private,
+            )
+            .await
+            .unwrap();
+        }
+
+        let snapshot = pool.all_transactions_by_sender(sender);
+        assert_eq!(snapshot.pending.len(), 1);
+        assert_eq!(snapshot.pending[0].nonce(), 0);
+        assert_eq!(snapshot.queued.len(), 1);
+        assert_eq!(snapshot.queued[0].nonce(), 2);
+    }
 
     fn limiter() -> TxGasRateLimiter {
         // rate 100k gas/s, max credit 200k, reopen at 100k, floor at -200k

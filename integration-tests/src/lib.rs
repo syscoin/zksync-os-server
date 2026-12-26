@@ -17,9 +17,10 @@ use backon::ConstantBuilder;
 use backon::Retryable;
 use reth_tasks::{PanickedTaskError, Runtime, RuntimeBuilder, RuntimeConfig, TokioConfig};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
@@ -30,6 +31,7 @@ use zksync_os_contract_interface::Bridgehub;
 use zksync_os_contract_interface::IMailbox::NewPriorityRequest;
 use zksync_os_network::NodeRecord;
 use zksync_os_provider::NodeProvider;
+use zksync_os_rocksdb::RocksDB;
 use zksync_os_server::ServerPorts;
 use zksync_os_server::config::Config;
 pub use zksync_os_server::config::{DeploymentFilterConfig, PolicyServiceConfig};
@@ -428,7 +430,7 @@ impl Tester {
 
     /// Gracefully shut down the node while keeping its database and L1 alive for a later restart.
     ///
-    /// Returns a new `Tester` connected to the restarted node. The original `Tester` is consumed.
+    /// Returns a `StoppedTester` once the node has released its database locks.
     ///
     /// A later restart preserves HTTP ports. Port-0 p2p networking may get a new OS-assigned port.
     pub async fn stop(self) -> anyhow::Result<StoppedTester> {
@@ -445,7 +447,7 @@ impl Tester {
         } = self;
         // NOTE: supporting nodes are kept alive across stop/start; they are only torn down in
         // `StoppedTester::shutdown()` or when `StoppedTester` is dropped.
-        shutdown_runtime(runtime).await?;
+        shutdown_runtime(runtime, config.general_config.rocks_db_path.clone()).await?;
         Ok(StoppedTester {
             l1,
             tempdir,
@@ -486,8 +488,7 @@ impl Tester {
             ..
         } = self;
         drop(owned_supporting_nodes);
-        shutdown_runtime(runtime).await?;
-        Ok(())
+        shutdown_runtime(runtime, self.config.general_config.rocks_db_path).await
     }
 
     async fn launch_with_new_runtime(
@@ -533,10 +534,11 @@ impl Tester {
 
         if let Some(ephemeral_state) = &config.general_config.ephemeral_state {
             tracing::info!("Loading ephemeral state from {}", ephemeral_state.display());
+            // SYSCOIN: Starting with an empty database would mask a failed snapshot restore.
             zksync_os_server::util::unpack_ephemeral_state(
                 ephemeral_state,
                 &config.general_config.rocks_db_path,
-            );
+            )?;
         }
         let node_role = config.general_config.node_role;
         let log_state = log_state.unwrap_or_else(|| NodeLogState::fresh(node_role));
@@ -747,16 +749,26 @@ impl Drop for SupportingNode {
     }
 }
 
-async fn shutdown_runtime(runtime: Runtime) -> anyhow::Result<()> {
-    let shutdown_ok = tokio::task::spawn_blocking(move || {
-        runtime.graceful_shutdown_with_timeout(NODE_SHUTDOWN_TIMEOUT)
+async fn shutdown_runtime(runtime: Runtime, db_root: PathBuf) -> anyhow::Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let start = Instant::now();
+        anyhow::ensure!(
+            runtime.graceful_shutdown_with_timeout(NODE_SHUTDOWN_TIMEOUT),
+            "node failed to shut down in time"
+        );
+        drop(runtime);
+        // SYSCOIN: Reth waits for graceful guards, but ordinary tasks on the shared
+        // Tokio runtime can still hold readers when the next node opens this path.
+        let remaining = NODE_SHUTDOWN_TIMEOUT.saturating_sub(start.elapsed());
+        anyhow::ensure!(
+            RocksDB::await_rocksdb_termination_in(&db_root, remaining),
+            "timed out closing node databases under {}",
+            db_root.display()
+        );
+        Ok(())
     })
     .await
-    .expect("failed to join graceful shutdown task");
-    if !shutdown_ok {
-        panic!("node failed to shutdown in time");
-    }
-    Ok(())
+    .context("failed to join graceful shutdown task")?
 }
 
 async fn ensure_test_wallet_funded(

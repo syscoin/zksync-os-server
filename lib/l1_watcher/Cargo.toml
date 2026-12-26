@@ -31,5 +31,9 @@ backon.workspace = true
 rangemap.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 zk_os_api.workspace = true
 zk_os_basic_system.workspace = true
+tower.workspace = true
+# SYSCOIN: The isolated reorg control compiles the production L1 subpool source.
+tokio-stream.workspace = true

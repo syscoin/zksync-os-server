@@ -26,13 +26,13 @@ enum TxForwardTarget {
 
 #[derive(Clone)]
 pub struct TxForwardEndpoint {
-    rpc_url: String,
     provider: DynProvider,
 }
 
 impl TxForwardEndpoint {
-    pub fn new(rpc_url: String, provider: DynProvider) -> Self {
-        Self { rpc_url, provider }
+    // SYSCOIN: keep the existing constructor without retaining a potentially private URL for logs.
+    pub fn new(_rpc_url: String, provider: DynProvider) -> Self {
+        Self { provider }
     }
 }
 
@@ -119,7 +119,7 @@ impl TxForwarder {
         leader: Option<&str>,
         endpoint: &TxForwardEndpoint,
     ) -> Result<Option<ZkTransactionReceipt>, TxForwardError> {
-        Self::log_forwarding(call, tx_hash, leader, endpoint);
+        Self::log_forwarding(call, tx_hash, leader);
 
         match call {
             TxForwardCall::SendRawTransaction => {
@@ -146,34 +146,27 @@ impl TxForwarder {
         }
     }
 
-    fn log_forwarding(
-        call: TxForwardCall,
-        tx_hash: B256,
-        leader: Option<&str>,
-        endpoint: &TxForwardEndpoint,
-    ) {
+    fn log_forwarding(call: TxForwardCall, tx_hash: B256, leader: Option<&str>) {
         match (call, leader) {
             (TxForwardCall::SendRawTransaction, Some(leader)) => {
                 tracing::debug!(
                     %tx_hash,
                     leader = %leader,
-                    rpc_url = %endpoint.rpc_url,
                     "forwarding transaction to consensus leader"
                 );
             }
             (TxForwardCall::SendRawTransaction, None) => {
-                tracing::debug!(%tx_hash, rpc_url = %endpoint.rpc_url, "forwarding transaction");
+                tracing::debug!(%tx_hash, "forwarding transaction");
             }
             (TxForwardCall::SendRawTransactionSync, Some(leader)) => {
                 tracing::debug!(
                     %tx_hash,
                     leader = %leader,
-                    rpc_url = %endpoint.rpc_url,
                     "forwarding sync transaction to consensus leader"
                 );
             }
             (TxForwardCall::SendRawTransactionSync, None) => {
-                tracing::debug!(%tx_hash, rpc_url = %endpoint.rpc_url, "forwarding sync transaction");
+                tracing::debug!(%tx_hash, "forwarding sync transaction");
             }
         }
     }

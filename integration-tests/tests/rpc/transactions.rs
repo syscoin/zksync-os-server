@@ -9,28 +9,29 @@ use zksync_os_integration_tests::{CURRENT_TO_L1, Tester, test_multisetup};
 
 #[test_multisetup([CURRENT_TO_L1])]
 async fn basic_transfers(tester: Tester) -> anyhow::Result<()> {
-    // Test that the node can process 100 concurrent transfers to random accounts
     let alice = tester.l2_wallet.default_signer().address();
     let alice_balance_before = tester.l2_provider.get_balance(alice).await?;
 
     let deposit_amount = U256::from(100);
-    let mut pending_txs = vec![];
+    let mut receipts = Vec::with_capacity(100);
     let start = Instant::now();
     // Give 10x buffer for gas price to ensure transactions do not get stuck in mempool in the
     // middle of execution.
     let gas_price = tester.l2_provider.get_gas_price().await? * 10;
-    for _ in 0..100 {
-        let tx = TransactionRequest::default()
-            .with_to(Address::random())
-            .with_value(deposit_amount)
-            .with_gas_price(gas_price);
-        pending_txs.push(tester.l2_provider.send_transaction(tx).await?);
+    // SYSCOIN: keep multiple transfers in flight within the pool's 16 slots per sender.
+    for _ in 0..10 {
+        let mut pending_txs = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let tx = TransactionRequest::default()
+                .with_to(Address::random())
+                .with_value(deposit_amount)
+                .with_gas_price(gas_price);
+            pending_txs.push(tester.l2_provider.send_transaction(tx).await?);
+        }
+        receipts.extend(pending_txs.expect_successful_receipts().await?);
     }
-    tracing::info!(elapsed = ?start.elapsed(), "submitted all tx requests");
-
-    let start = Instant::now();
-    let receipts = pending_txs.expect_successful_receipts().await?;
-    tracing::info!(elapsed = ?start.elapsed(), "resolved all tx receipts");
+    assert_eq!(receipts.len(), 100);
+    tracing::info!(elapsed = ?start.elapsed(), "submitted and confirmed all transfers");
 
     let start = Instant::now();
     for receipt in receipts {

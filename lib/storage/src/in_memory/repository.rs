@@ -14,6 +14,9 @@ use zksync_os_types::{
     BlockOutput, L2ToL1Log, ObservedFrameFee, ZkReceipt, ZkReceiptEnvelope, ZkTransaction,
 };
 
+// SYSCOIN: Block subscribers reuse the transaction index populated alongside receipts.
+type StoredTransactions = HashMap<TxHash, Arc<StoredTxData>>;
+
 /// In-memory repositories that store node data required for RPC but not for VM execution.
 ///
 /// This includes auxiliary data such as block and transaction receipts, and account-specific metadata
@@ -68,7 +71,7 @@ impl RepositoryInMemory {
         &self,
         mut block_output: BlockOutput,
         transactions: Vec<ZkTransaction>,
-    ) -> RepositoryResult<(Arc<RepositoryBlock>, HashMap<TxHash, Arc<StoredTxData>>)> {
+    ) -> RepositoryResult<(Arc<RepositoryBlock>, StoredTransactions)> {
         block_output.validate_frame_fee_transactions(&transactions)?;
         let total_latency_observer = REPOSITORIES_METRICS.insert_block[&"total"].start();
         let block_number = block_output.header.number;

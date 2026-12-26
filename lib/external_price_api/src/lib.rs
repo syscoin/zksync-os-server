@@ -21,6 +21,7 @@ pub const ZK_DECIMALS: u8 = 18;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum APIToken {
     ETH, // ETH token
+    SYS, // SYSCOIN: Native SYS on NEVM shares the native token sentinel with Ethereum.
     ERC20 {
         // on Ethereum
         address: Address,
@@ -46,6 +47,7 @@ impl APIToken {
     pub fn decimals(&self) -> u8 {
         match self {
             APIToken::ETH => ETH_DECIMALS,
+            APIToken::SYS => 18,
             APIToken::ERC20 { decimals, .. } => *decimals,
             APIToken::ZK => ZK_DECIMALS,
         }
@@ -56,6 +58,7 @@ impl fmt::Display for APIToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             APIToken::ETH => write!(f, "ETH"),
+            APIToken::SYS => write!(f, "SYS"),
             APIToken::ERC20 { address, .. } => write!(f, "ERC20({address})"),
             APIToken::ZK => write!(f, "ZK"),
         }

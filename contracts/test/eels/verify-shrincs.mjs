@@ -10,7 +10,7 @@ const verify = async () => {
   if (!createHash('sha256').update(data.subarray(64, 112)).digest().equals(data.subarray(0, 32))) return false;
   const wasm = readFileSync(process.argv[2]);
   if (createHash('sha256').update(wasm).digest('hex') !==
-      'f64e216d9bf76a961507b1524d617e6eea2c65d59765aff8e69aa7f3ce0a119e') {
+      '81628cd1eadc6dd4c3337c3f5c275f9bf1c2383bb0ea23cd2b8206e23100b269') {
     throw new Error('Unexpected SHRINCS verifier artifact');
   }
   const { instance } = await WebAssembly.instantiate(wasm);

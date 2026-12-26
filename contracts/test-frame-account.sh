@@ -12,4 +12,8 @@ initcode() {
 FRAME_IMPLEMENTATION_INIT=$(initcode yul/pali/PaliFrameAccount.yul)
 FRAME_PROXY_INIT=$(initcode yul/pali/PaliFrameAccountProxy.yul)
 export FRAME_IMPLEMENTATION_INIT FRAME_PROXY_INIT
-exec forge test --root . --contracts src --use "$solc" --evm-version cancun --match-contract PaliFrameRecoveryTest "$@"
+suite='^PaliFrameRecoveryTest'
+if [[ -n "${FRAME_MESSAGE_VECTOR:-}" ]]; then
+    suite='^PaliFrame(Recovery|Message)Test'
+fi
+exec forge test --root . --contracts src --use "$solc" --evm-version cancun --match-contract "$suite" "$@"

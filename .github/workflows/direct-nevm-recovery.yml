@@ -5,8 +5,9 @@ on:
     branches: [codex/v33-linux-recovery-checks]
   pull_request:
     paths:
+      - .github/scripts/install-native-deps.sh
       - 'Cargo.lock'
-      - 'loadbase/Cargo.lock'
+      - 'loadbase/**'
       - '.github/workflows/direct-nevm-recovery.yml'
       - 'node/bin/src/batcher/direct_poda.rs'
       - 'node/bin/src/batcher/direct_range.rs'
@@ -16,9 +17,15 @@ on:
       - 'node/bin/src/local_finality/**'
       - 'node/bin/src/lib.rs'
       - 'lib/batch_verification/**'
+      - 'lib/l1_sender/**'
       - 'lib/l1_watcher/**'
       - 'lib/network/src/protocol/en.rs'
       - 'lib/rpc/src/rpc_storage.rs'
+      - 'lib/replay_archive/**'
+      - 'lib/revm_consistency_checker/**'
+      - 'lib/types/tests/fixtures/eip8141-proxy-install.hex'
+      - 'lib/types/tests/fixtures/private-payment-birth.hex'
+      - 'lib/types/src/transaction/frame.rs'
       - 'lib/storage_api/**'
 
 permissions:
@@ -39,8 +46,7 @@ jobs:
           persist-credentials: false
       - name: Install native build dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y libclang-dev protobuf-compiler
+          bash .github/scripts/install-native-deps.sh
           rustc -Vv
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
@@ -55,8 +61,9 @@ jobs:
           echo "f669130691cf7c62e4c87736c62b1f147b87131c9768325cd60c056ccf340d7d  $ZKSYS_V33_GENESIS" | sha256sum --check
       - name: Check the assembled host lock
         run: |
-          echo "a9ce671b2e4fae1f9fd7ae3a2dcf44111b6825b6977c61aeff001a2bc1c81041  Cargo.lock" | sha256sum --check
-          echo "a3c50de6e6a4b5050c5ccb2345ae8513766a96a3111e8b3ff21762891fd21627  loadbase/Cargo.lock" | sha256sum --check
+          # SYSCOIN: The 5757 restart fixture runs the same V8 implementation used for block production.
+          echo "af6e000a7dd737555cdb9f45278b3c993b1cce27da58ece85e2c64b2e18273d1  Cargo.lock" | sha256sum --check
+          echo "38b657cbfc9ae851ce41cd112edeb0e387ddb30ed5fcea0bbea9df20b0324212  loadbase/Cargo.lock" | sha256sum --check
       - name: Qualify selected recovery and local replay controls
         shell: bash
         run: |
@@ -65,17 +72,37 @@ jobs:
             cargo test --locked -p "$1" --lib "$2" -- "${@:3}" | tee "$RUNNER_TEMP/test-result"
             grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/test-result"
           }
+          check zksync_os_l1_sender tests::
+          check zksync_os_l1_watcher tests::
           check zksync_os_network simultaneous_peers_advance_one_shared_replay_cursor_once
+          check zksync_os_replay_archive tests::
+          check zksync_os_revm_consistency_checker tests::
           check zksync_os_batch_verification v33_ --ignored
+          echo "8f9777759c12a8410299de96a239f4da09772136c3022c6e6a7abada99013c16  lib/batch_verification/src/verifier/fixtures/syscoin-5757/genesis.json" | sha256sum --check
+          check zksync_os_batch_verification registered_v33_reopens_5757
           check zksync_os_server local_finality
           check zksync_os_server batcher::direct_poda::tests
           check zksync_os_server batcher::direct_range::tests
           check zksync_os_server prover_api::direct_receipts::tests
           check zksync_os_server direct_finality_tests
           check zksync_os_server replay_profile_tests
+      - name: Spend registered 5757 deposits using the release Frame implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          # SYSCOIN: Service and priority requests alone also execute on the default host.
+          export ZKSYS_REGISTERED_WITNESS_DIRECTORY="$RUNNER_TEMP/registered-5757"
+          cargo test --locked -p zksync_os_batch_verification --lib \
+            --features zk_os_forward_system_0_5_6/zksys-5757 \
+            registered_5757_spends -- --ignored | tee "$RUNNER_TEMP/registered-result"
+          grep -Eq '^test result: ok\. 1 passed;' "$RUNNER_TEMP/registered-result"
+          cd "$ZKSYS_REGISTERED_WITNESS_DIRECTORY"
+          sha256sum --check "$GITHUB_WORKSPACE/lib/batch_verification/src/verifier/fixtures/syscoin-5757/guest-statements.sha256"
       - name: Exercise five historical scalar implementations
         run: python3 .github/scripts/check-historical-recovery.py
       - name: Check the standalone load generator signer
         run: |
-          cargo test --locked --manifest-path loadbase/Cargo.toml --test signer_roundtrip | tee "$RUNNER_TEMP/signer-result"
-          grep -Eq '^test result: ok\. 1 passed;' "$RUNNER_TEMP/signer-result"
+          set -eo pipefail
+          cargo test --locked --manifest-path loadbase/Cargo.toml | tee "$RUNNER_TEMP/signer-result"
+          grep -Fq 'local_wallet_signed_transactions_recover_after_wire_encoding ... ok' "$RUNNER_TEMP/signer-result"
+          grep -Fq 'wallet_derivation_and_legacy_erc20_match_ethers ... ok' "$RUNNER_TEMP/signer-result"

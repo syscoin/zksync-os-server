@@ -5,11 +5,12 @@ use alloy::primitives::{
     Address, B256, BlockHash, BlockNumber, Bytes, StorageKey, StorageValue, TxHash, TxNumber, U256,
     keccak256,
 };
+use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{Chain, ChainInfo, ChainSpec, ChainSpecBuilder, ChainSpecProvider};
 use reth_db_models::StoredBlockBodyIndices;
 use reth_ethereum_primitives::{Block as EthBlock, EthPrimitives, Receipt, TransactionSigned};
+use reth_execution_types::RecoveredBlockAndExecutionOutput;
 use reth_primitives_traits::{Account, Bytecode, RecoveredBlock, SealedHeader};
-use reth_revm::db::BundleState;
 use reth_storage_api::errors::any::AnyError;
 use reth_storage_api::errors::{ProviderError, ProviderResult};
 use reth_storage_api::{
@@ -19,10 +20,11 @@ use reth_storage_api::{
     StateProofProvider, StateProvider, StateProviderBox, StateProviderFactory, StateRootProvider,
     StorageRootProvider, TransactionVariant, TransactionsProvider,
 };
+use reth_trie_common::bundle_state::BundleState;
 use reth_trie_common::updates::TrieUpdates;
 use reth_trie_common::{
-    AccountProof, ExecutionWitnessMode, HashedPostState, HashedStorage, MultiProof,
-    MultiProofTargets, StorageMultiProof, StorageProof, TrieInput,
+    AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
+    MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInput,
 };
 use std::fmt::Debug;
 use std::ops::{RangeBounds, RangeInclusive};
@@ -116,6 +118,17 @@ impl<State: ReadStateHistory, Repository: ReadRepository> ChainSpecProvider
 impl<State: ReadStateHistory + Clone, Repository: ReadRepository + Clone> StateProviderFactory
     for ZkProviderFactory<State, Repository>
 {
+    type Primitives = EthPrimitives;
+
+    // Frame admission must use a view of a block in the local canonical repository.
+    fn state_with_block_appended(
+        &self,
+        _parent_hash: BlockHash,
+        _block: ExecutedBlock<Self::Primitives>,
+    ) -> ProviderResult<StateProviderBox> {
+        Err(ProviderError::UnsupportedProvider)
+    }
+
     fn latest(&self) -> ProviderResult<StateProviderBox> {
         Ok(Box::new(ZkProvider {
             state: self.state.clone(),
@@ -277,6 +290,14 @@ impl<State: ReadStateHistory> StateProofProvider for ZkProvider<State> {
         _targets: MultiProofTargets,
     ) -> ProviderResult<MultiProof> {
         todo!()
+    }
+
+    fn multiproof_v2(
+        &self,
+        _targets: MultiProofTargetsV2,
+        _requires_masks: bool,
+    ) -> ProviderResult<DecodedMultiProofV2> {
+        Err(ProviderError::UnsupportedProvider)
     }
 
     fn witness(
@@ -551,13 +572,13 @@ impl<State: ReadStateHistory, Repository: ReadRepository> BlockReader
         Ok(None)
     }
 
-    fn pending_block(&self) -> ProviderResult<Option<RecoveredBlock<Self::Block>>> {
+    fn pending_block(&self) -> ProviderResult<Option<Arc<RecoveredBlock<Self::Block>>>> {
         Ok(None)
     }
 
     fn pending_block_and_receipts(
         &self,
-    ) -> ProviderResult<Option<(RecoveredBlock<Self::Block>, Vec<Self::Receipt>)>> {
+    ) -> ProviderResult<Option<RecoveredBlockAndExecutionOutput<Self::Block, Self::Receipt>>> {
         Ok(None)
     }
 

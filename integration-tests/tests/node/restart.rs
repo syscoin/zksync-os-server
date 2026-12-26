@@ -184,7 +184,7 @@ async fn node_recovers_from_l1_batch_revert_after_restart() -> anyhow::Result<()
     make_commit_only_config(&mut config);
     let tester = env.launch(config).await?;
 
-    tester
+    let original = tester
         .l2_provider
         .send_transaction(
             TransactionRequest::default()
@@ -193,6 +193,15 @@ async fn node_recovers_from_l1_batch_revert_after_restart() -> anyhow::Result<()
         )
         .await?
         .expect_successful_receipt()
+        .await?;
+
+    let original_block = original
+        .block_number
+        .expect("mined transaction has a block");
+    let original_nonce = tester
+        .l2_provider
+        .get_transaction_count(original.from)
+        .latest()
         .await?;
 
     let committed_state = wait_for_l1_state(&tester, "a committed batch", |state| {
@@ -253,8 +262,30 @@ async fn node_recovers_from_l1_batch_revert_after_restart() -> anyhow::Result<()
     let mut restarted_config = restarted.config().clone();
     make_full_pipeline_config(&mut restarted_config);
     let restarted = restarted.restart_with_config(restarted_config).await?;
-    // The initial L1->L2 deposit was in the reverted batch, so the wallet balance is 0 after
-    // the revert. Wait for the priority operation to be re-included before sending transactions.
+    // SYSCOIN: The deposit can fund the wallet one block before WAL replay
+    // restores its first spend. Filling the next nonce in that gap reuses it.
+    wait_for_block_number_by_id(
+        &restarted,
+        "the original wallet transaction to replay",
+        BlockId::latest(),
+        |height| height >= original_block,
+    )
+    .await?;
+    let replayed = restarted
+        .l2_provider
+        .get_transaction_receipt(original.transaction_hash)
+        .await?
+        .expect("the L1 batch revert must preserve the original L2 transaction");
+    assert_eq!(replayed.block_hash, original.block_hash);
+    assert_eq!(
+        restarted
+            .l2_provider
+            .get_transaction_count(original.from)
+            .latest()
+            .await?,
+        original_nonce,
+        "WAL replay must restore the sender nonce before the next transaction"
+    );
     restarted.wait_for_initial_deposit().await?;
 
     let executed_receipt = restarted

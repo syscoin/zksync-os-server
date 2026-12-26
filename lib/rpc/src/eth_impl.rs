@@ -469,6 +469,107 @@ mod tests {
     use alloy::primitives::U256;
 
     #[test]
+    fn frame_prices_survive_storage_and_agree_on_the_transaction_and_receipt() {
+        use super::{
+            L2Envelope, TxMeta, ZkEnvelope, ZkReceiptEnvelope, build_api_receipt, build_api_tx,
+        };
+        use alloy::consensus::Transaction;
+        use alloy::primitives::{B256, hex};
+        use alloy::rlp::{Header, PayloadView};
+        use zksync_os_types::FrameEnvelope;
+
+        // SYSCOIN: project the same installation with a zero tip and with a tight
+        // aggregate budget. The signed limit sets GASPRICE even after refunds.
+        let raw = hex::decode(
+            include_str!("../../types/tests/fixtures/eip8141-proxy-install.hex").trim(),
+        )
+        .unwrap();
+        let limit = FrameEnvelope::parse_general(raw.clone().into())
+            .unwrap()
+            .gas_limit();
+        let cap = limit + 37;
+        let used = limit / 2 - 100;
+        let receipt = ZkReceiptEnvelope::from_frame_bytes(&hex!(
+            "06f84983104cce9482b6b71ec3c93c4b2d2ae4ff6e99c5fbf920b724efc801c58307a12080c0ca01c782a739830409f2c0c701c482100780c0c701c482059880c0ca01c7826f458302fd00c0"
+        ), vec![]).unwrap();
+        for (tip, paid) in [(0, used), (4, cap)] {
+            let PayloadView::List(mut fields) = Header::decode_raw(&mut &raw[1..]).unwrap() else {
+                unreachable!()
+            };
+            let mut fees = vec![];
+            alloy::rlp::encode_list::<_, u64>(&[cap, tip], &mut fees);
+            fields[5] = &fees;
+            let mut body = vec![6];
+            Header {
+                list: true,
+                payload_length: fields.iter().map(|f| f.len()).sum(),
+            }
+            .encode(&mut body);
+            for part in fields {
+                body.extend_from_slice(part)
+            }
+            let frame = FrameEnvelope::parse_general(body.into()).unwrap();
+            let tx = ZkEnvelope::L2(L2Envelope::Frame(frame))
+                .try_into_recovered()
+                .unwrap();
+            let mut meta = TxMeta {
+                block_hash: B256::ZERO,
+                block_number: 1,
+                block_timestamp: 2,
+                tx_index_in_block: 0,
+                effective_gas_price: tx.inner.inner().effective_gas_price(Some(1)),
+                number_of_logs_before_this_tx: 0,
+                gas_used: used,
+                contract_address: None,
+                frame_fee_bytes: None,
+                frame_fee_asset_bytes: None,
+            };
+            meta.set_frame_fee(&tx, Some(1));
+            assert_eq!(meta.frame_fee_paid(), Some(U256::from(paid)));
+            assert_eq!(meta.effective_gas_price, 1);
+            // Older rows kept floor(paid / used). Read both without reindexing.
+            for stored in [1, u128::from(paid / used)] {
+                meta.effective_gas_price = stored;
+                let r = build_api_receipt(*tx.hash(), receipt.clone(), &tx, &meta);
+                let t = build_api_tx(tx.clone(), Some(&meta));
+                assert_eq!(r.effective_gas_price, 1);
+                assert_eq!(t.effective_gas_price, Some(1));
+                // The same stored charge must survive both Otterscan projections.
+                for include_logs in [true, false] {
+                    use crate::ots_impl::otterscan_receipt;
+                    use zksync_os_rpc_api::ots::OtsTransactionReceipt;
+                    use zksync_os_types::FrameFeeAsset;
+                    let mut observed = meta.clone();
+                    let asset = FrameFeeAsset::PrepaidZkSys { tank: tx.signer() };
+                    observed.frame_fee_asset_bytes = Some(asset.metadata_bytes());
+                    let view = otterscan_receipt(
+                        build_api_receipt(*tx.hash(), receipt.clone(), &tx, &observed),
+                        123,
+                        include_logs,
+                    );
+                    let wire = serde_json::to_value(&view).unwrap();
+                    assert_eq!(wire["timestamp"], "0x7b");
+                    assert_eq!(wire["effectiveGasPrice"], "0x1");
+                    assert_eq!(wire["frameFeePaid"], format!("{paid:#x}"));
+                    assert_eq!(wire["frameFeeAsset"], serde_json::to_value(asset).unwrap());
+                    assert_eq!(wire["payer"], "0x82b6b71ec3c93c4b2d2ae4ff6e99c5fbf920b724");
+                    assert_eq!(wire["logs"].is_array(), include_logs);
+                    assert_eq!(wire["logsBloom"].is_string(), include_logs);
+                    let decoded: OtsTransactionReceipt = serde_json::from_value(wire).unwrap();
+                    assert_eq!(decoded.receipt, view.receipt);
+                    assert_eq!(decoded.frame_fee_asset, Some(asset));
+                    assert_eq!(decoded.frame_fee_paid, Some(U256::from(paid)));
+                    assert_eq!(decoded.payer, view.payer);
+                }
+                let json = serde_json::to_value(r).unwrap();
+                assert_eq!(json["effectiveGasPrice"], "0x1");
+                assert_eq!(json["frameFeePaid"], format!("{paid:#x}"));
+                assert_eq!(serde_json::to_value(t).unwrap()["gasPrice"], "0x1");
+            }
+        }
+    }
+
+    #[test]
     fn gas_price_scale_default_factor() {
         assert_eq!(scale_gas_price(U256::from(100u64), 1.5), U256::from(150u64));
         assert_eq!(scale_gas_price(U256::from(101u64), 1.5), U256::from(152u64));
@@ -912,7 +1013,7 @@ pub fn build_api_receipt(
         block_hash: Some(meta.block_hash),
         block_number: Some(meta.block_number),
         gas_used: meta.gas_used,
-        effective_gas_price: meta.effective_gas_price,
+        effective_gas_price: meta.rpc_gas_price(tx),
         blob_gas_used: None,
         blob_gas_price: None,
         from: tx.signer(),
@@ -922,13 +1023,14 @@ pub fn build_api_receipt(
 }
 
 pub fn build_api_tx(tx: zksync_os_types::ZkTransaction, meta: Option<&TxMeta>) -> ZkApiTransaction {
+    let effective_gas_price = meta.map(|meta| meta.rpc_gas_price(&tx));
     ZkApiTransaction {
         inner: tx.inner,
         block_hash: meta.map(|meta| meta.block_hash),
         block_number: meta.map(|meta| meta.block_number),
         block_timestamp: meta.map(|meta| meta.block_timestamp),
         transaction_index: meta.map(|meta| meta.tx_index_in_block),
-        effective_gas_price: meta.map(|meta| meta.effective_gas_price),
+        effective_gas_price,
     }
 }
 

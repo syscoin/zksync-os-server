@@ -1,5 +1,6 @@
-use crate::watcher::{L1WatcherError, StartResolver};
+use crate::watcher::{L1WatcherError, StartResolver, require_anchor};
 use crate::{CommittedBatchProvider, L1WatcherConfig, ProcessL1Event, util};
+use alloy::primitives::B256;
 use alloy::providers::Provider;
 use alloy::rpc::types::Log;
 use std::sync::Arc;
@@ -37,6 +38,8 @@ struct ExecuteWatcherState<Finality> {
     committed_batch_provider: CommittedBatchProvider,
     finality: Finality,
 }
+
+const CONFIRMED_EXECUTION_WAIT_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 impl<Finality: WriteFinality> L1ExecuteWatcher<Finality> {
     pub async fn create_watcher(
@@ -150,6 +153,7 @@ impl<Finality: WriteFinality> ExecuteWatcherState<Finality> {
         batch_execute: BlockExecution,
         update_finality: impl FnOnce(&Finality, u64, u64),
         frontier: &'static str,
+        confirmed_anchor: Option<(&NodeProvider, (u64, B256))>,
     ) -> Result<(), L1WatcherError> {
         let batch_number = batch_execute.batchNumber.to::<u64>();
         let batch_hash = batch_execute.batchHash;
@@ -163,10 +167,19 @@ impl<Finality: WriteFinality> ExecuteWatcherState<Finality> {
                 "skipping already processed executed batch",
             );
         } else {
-            let discovered_batch = self
-                .committed_batch_provider
-                .wait_for_batch(batch_number)
-                .await;
+            let wait = self.committed_batch_provider.wait_for_batch(batch_number);
+            let discovered_batch = match confirmed_anchor {
+                Some((provider, anchor)) => {
+                    wait_for_canonical_execution(
+                        provider,
+                        anchor,
+                        wait,
+                        CONFIRMED_EXECUTION_WAIT_RECHECK_INTERVAL,
+                    )
+                    .await?
+                }
+                None => wait.await,
+            };
             let last_executed_block = discovered_batch.last_block_number();
             update_finality(&self.finality, batch_number, last_executed_block);
             tracing::info!(
@@ -175,6 +188,31 @@ impl<Finality: WriteFinality> ExecuteWatcherState<Finality> {
             );
         }
         Ok(())
+    }
+}
+
+async fn wait_for_canonical_execution<T>(
+    provider: &NodeProvider,
+    anchor: (u64, B256),
+    wait: impl Future<Output = T>,
+    recheck_interval: Duration,
+) -> Result<T, L1WatcherError> {
+    let mut wait = std::pin::pin!(wait);
+    // SYSCOIN: A replaced execution can wait forever for a commit that no longer exists.
+    // Check while waiting, and before publishing the ordinary executed frontier.
+    let mut recheck = tokio::time::interval_at(
+        tokio::time::Instant::now() + recheck_interval,
+        recheck_interval,
+    );
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            batch = &mut wait => {
+                require_anchor(provider, anchor).await?;
+                return Ok(batch);
+            }
+            _ = recheck.tick() => require_anchor(provider, anchor).await?,
+        }
     }
 }
 
@@ -223,14 +261,26 @@ impl<Finality: WriteFinality> ProcessL1Event for L1ExecuteWatcher<Finality> {
     type SolEvent = BlockExecution;
     type WatchedEvent = BlockExecution;
 
+    fn anchor_confirmed_scan(&self) -> bool {
+        true
+    }
+
     async fn process_event(
         &mut self,
-        _provider: &NodeProvider,
+        provider: &NodeProvider,
         batch_execute: BlockExecution,
-        _log: Log,
+        log: Log,
     ) -> Result<(), L1WatcherError> {
+        let anchor = log.block_number.zip(log.block_hash).ok_or_else(|| {
+            L1WatcherError::Other(anyhow::anyhow!("execution log has no mined block hash"))
+        })?;
         self.inner
-            .process_execution(batch_execute, update_executed_finality, "normal")
+            .process_execution(
+                batch_execute,
+                update_executed_finality,
+                "normal",
+                Some((provider, anchor)),
+            )
             .await
     }
 }
@@ -306,7 +356,114 @@ impl<Finality: WriteFinality> ProcessL1Event for L1FinalizedExecuteWatcher<Final
                 batch_execute,
                 update_finalized_executed_finality,
                 "finalized",
+                None,
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod confirmed_scan_tests {
+    use super::*;
+    use alloy::network::EthereumWallet;
+    use alloy::providers::ProviderBuilder;
+    use alloy::transports::mock::Asserter;
+
+    #[tokio::test]
+    async fn execution_wait_rechecks_log_before_advancing_frontier() {
+        let calls = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(calls.clone()),
+        )
+        .await
+        .unwrap();
+        let (ready, pending) = tokio::sync::oneshot::channel::<u64>();
+        let old = B256::repeat_byte(10);
+        let replacement = B256::repeat_byte(11);
+        let wait = wait_for_canonical_execution(
+            &provider,
+            (100, old),
+            async { pending.await.expect("batch arrived") },
+            Duration::from_secs(5),
+        );
+        tokio::pin!(wait);
+        assert!(matches!(
+            futures::poll!(wait.as_mut()),
+            std::task::Poll::Pending
+        ));
+        let mut block: alloy::rpc::types::Block = Default::default();
+        block.header.inner.number = 100;
+        block.header.hash = replacement;
+        calls.push_success(&block);
+        ready.send(7).unwrap();
+        assert!(
+            wait.await
+                .unwrap_err()
+                .to_string()
+                .contains("reconcile before restart")
+        );
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn orphaned_execution_fails_while_commit_is_still_missing() {
+        let calls = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(calls.clone()),
+        )
+        .await
+        .unwrap();
+        let mut replacement: alloy::rpc::types::Block = Default::default();
+        replacement.header.inner.number = 100;
+        replacement.header.hash = B256::repeat_byte(11);
+        calls.push_success(&replacement);
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_canonical_execution(
+                &provider,
+                (100, B256::repeat_byte(10)),
+                std::future::pending::<u64>(),
+                Duration::from_millis(10),
+            ),
+        )
+        .await
+        .expect("periodic canonical check must finish")
+        .unwrap_err();
+        assert!(error.to_string().contains("reconcile before restart"));
+        assert!(calls.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ready_commit_only_checks_anchor_once() {
+        let calls = Asserter::new();
+        let provider = NodeProvider::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .wallet(EthereumWallet::default())
+                .connect_mocked_client(calls.clone()),
+        )
+        .await
+        .unwrap();
+        let mut canonical: alloy::rpc::types::Block = Default::default();
+        canonical.header.inner.number = 100;
+        canonical.header.hash = B256::repeat_byte(10);
+        calls.push_success(&canonical);
+        let batch = wait_for_canonical_execution(
+            &provider,
+            (100, canonical.header.hash),
+            async { 7u64 },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch, 7);
+        assert!(calls.read_q().is_empty());
     }
 }

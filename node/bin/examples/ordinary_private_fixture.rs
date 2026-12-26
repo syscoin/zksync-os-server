@@ -233,11 +233,11 @@ fn canonical_genesis(
     let bytes = std::fs::read(path)?;
     let digest = B256::from_slice(&Sha256::digest(&bytes));
     let reference = matches!(digest,
-        value if value == b256!("98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef")
-              || value == b256!("b2cc63b0b21cf636bdc6aa4b42684a31372caa57f1385316d5f17d4ab5ec4fe8"));
+        value if value == b256!("1e07e95eaf051f00389325420cb8dec7e77b276773da830b0de18c2296482da9")
+              || value == b256!("ff82efb759e80d6a3aeb389aac2ccc026d06c3871b4b0ad986b9fe0763bd54b6"));
     let priced = matches!(digest,
-        value if value == b256!("087d97da2daa6ae6d94373ca1d2c2b56cf41acbc4c16ceccb86e6f0f53e5d903")
-              || value == b256!("e548260418c564f6756b88465d1dd4f8b25501ba40caf78332506c1b791477f7"));
+        value if value == b256!("262c52554e32136ab80b51f4c25f665ebfd7854203d65cf6c693a9c4d3b8c295")
+              || value == b256!("df9d93cdaa56eb11b8d75c30f70b45a6fcd37625d684b2cdd45d8ab5f7260a2b"));
     ensure!(
         (reference && !direct) || (priced && !reference_fees),
         "unrecognized frame fixture for the fee profile"
@@ -625,7 +625,6 @@ async fn main() -> Result<()> {
             "expected the complete sealed priced history"
         );
     }
-    let mut state = state;
     for height in 1..=replay.latest_record() {
         let r = replay
             .get_replay_record_by_key(height, None)
@@ -797,6 +796,10 @@ async fn rpc_reads_only_applied_blocks_while_the_wal_is_ahead() -> Result<()> {
     }
     let storage = Storage::new(root, state.clone(), repo, replay.clone(), tree);
     let rpc = storage.replay_storage();
+    let provider = ZkProviderFactory::new(storage.clone(), storage.repo.clone(), 31337);
+    assert!(provider.frame_state(0, header.hash()).is_some());
+    assert!(provider.frame_state(0, !header.hash()).is_none());
+    assert!(provider.frame_state(1, !header.hash()).is_none());
     assert_eq!(replay.latest_record(), 1);
     assert_eq!(rpc.latest_record(), 0);
     assert!(rpc.get_context(1).is_none());
@@ -810,6 +813,8 @@ async fn rpc_reads_only_applied_blocks_while_the_wal_is_ahead() -> Result<()> {
         U256::from_be_bytes(header.hash().0)
     );
     storage.states.write().unwrap().push(state);
+    // A snapshot alone does not advance the canonical repository used by Frame admission.
+    assert!(provider.frame_state(1, !header.hash()).is_none());
     assert_eq!(rpc.latest_record(), 1);
     assert_eq!(rpc.canonical_hash(1), Some(!header.hash()));
     assert!(rpc.get_context(1).is_some());

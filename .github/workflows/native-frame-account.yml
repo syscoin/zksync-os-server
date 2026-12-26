@@ -7,6 +7,7 @@ on:
       - contracts/test/**
       - contracts/test-frame-account.sh
       - contracts/frame-bootstrap.py
+      - lib/batch_verification/src/verifier/fixtures/syscoin-5757/**
       - .github/workflows/native-frame-account.yml
   workflow_dispatch:
 
@@ -24,15 +25,15 @@ jobs:
       - uses: foundry-rs/foundry-toolchain@b00af27efadbc7b4ca8b82abbd903b17cc874d2a # v1.9.0
         with:
           version: v1.7.1
-      - name: Check the Solidity compiler and run the account tests
+      - name: Verify the pinned Solidity compiler
         run: |
           export SOLC="$RUNNER_TEMP/solc-0.8.28"
-          curl --fail --silent --show-error --location \
+          curl --fail --silent --show-error --location --retry 3 --connect-timeout 10 --max-time 60 \
             https://raw.githubusercontent.com/ethereum/solc-bin/gh-pages/linux-amd64/solc-linux-amd64-v0.8.28+commit.7893614a \
             --output "$SOLC"
           echo "9a0fb7e0db2c0641dbae1c5cc645dc686820c83af516226abb1c0a2f76636f25  $SOLC" | sha256sum --check
           chmod +x "$SOLC"
-          contracts/test-frame-account.sh
+          # Run both suites after the pinned Pali signer is available.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: ethereum/execution-specs
@@ -42,12 +43,23 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: syscoin/pali-wallet
-          ref: 9dba728df540abb453b9f7536b7c78ce1ab67e97
+          ref: 5f4e331167346055c3c9e2abb0a3835c7b982961
           path: reference-wallet
           persist-credentials: false
           sparse-checkout: |
             scripts/shrincs-dev
             source/wallet
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: syscoin/go-ethereum
+          ref: e4b293dd2592618c07c243181f0b1a16e9307f22
+          path: reference-sysgeth
+          persist-credentials: false
+          sparse-checkout: crypto/shrincs
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.4'
+          cache: false
       - name: Execute Pali transactions on the pinned Ethereum reference VM
         run: |
           export SOLC="$RUNNER_TEMP/solc-0.8.28"
@@ -61,34 +73,70 @@ jobs:
           deps="$RUNNER_TEMP/frame-wallet-deps"
           mkdir "$deps"
           cp reference-wallet/yarn.lock "$deps/"
-          node -e 'let {ethers} = require("./reference-wallet/package.json").dependencies; process.stdout.write(JSON.stringify({dependencies:{ethers}}))' > "$deps/package.json"
+          # Keep the wallet's WebSocket override so the reduced manifest matches yarn.lock.
+          node > "$deps/package.json" <<'NODE'
+          const { dependencies: { ethers }, resolutions } = require("./reference-wallet/package.json")
+          const key = "**/ethers/ws"
+          if (!resolutions[key]) throw new Error("Missing Pali ethers WebSocket resolution")
+          process.stdout.write(JSON.stringify({ dependencies: { ethers }, resolutions: { [key]: resolutions[key] } }))
+          NODE
           yarn --cwd "$deps" install --frozen-lockfile --ignore-scripts --non-interactive
           ln -s "$deps/node_modules" reference-wallet/node_modules
           "$EELS_PYTHON" contracts/test/eels/run.py --emit-template "$SOLC" > "$RUNNER_TEMP/account-template.hex"
           hash=$(cast keccak "$(cat "$RUNNER_TEMP/account-template.hex")")
           python3 contracts/frame-bootstrap.py --solc "$SOLC" > "$RUNNER_TEMP/frame-bootstrap.json"
           test "$(jq -r '.perAccount.frameAccount.initCodePrefix' "$RUNNER_TEMP/frame-bootstrap.json")" = "$(cat "$RUNNER_TEMP/account-template.hex")"
-          echo "2234b3b7048d0aea2c32b0bf8a2c0c28b029aa4035858879a0e31630a502f7ab  $RUNNER_TEMP/frame-bootstrap.json" | sha256sum --check
+          echo "471248bb6f7a0cc5c3411674c2ba3ada21756064d00a73bac4db0d1012f7c746  $RUNNER_TEMP/frame-bootstrap.json" | sha256sum --check
+          registered=lib/batch_verification/src/verifier/fixtures/syscoin-5757
+          jq -e --slurpfile expected "$registered/account.json" \
+            '(.sharedDeployments.frameAccountImplementation | del(.initCode)) == $expected[0]' \
+            "$RUNNER_TEMP/frame-bootstrap.json"
+          for chain in 57 5700; do
+            python3 contracts/frame-bootstrap.py --chain-id "$chain" --solc "$SOLC" > "$RUNNER_TEMP/nevm-$chain.json"
+          done
+          echo "18b5dcddb4aef370e1b0de7c3448e8ceb92f0ab4813add7feadb3dfcbe6e4913  $RUNNER_TEMP/nevm-57.json" | sha256sum --check
+          echo "d6b6c95b45f601221e0e9b366580601577b881b401be14abc4dfd48258efad01  $RUNNER_TEMP/nevm-5700.json" | sha256sum --check
+          node contracts/test/check-nevm-guardian.mjs "$RUNNER_TEMP" reference-wallet
+          FRAME_MESSAGE_VECTOR=$(node reference-wallet/scripts/shrincs-dev/eip8141-message-fixture.mjs)
+          test -n "$FRAME_MESSAGE_VECTOR"
+          export FRAME_MESSAGE_VECTOR
+          contracts/test-frame-account.sh
+          node contracts/test/check-frame-messages.mjs "$RUNNER_TEMP" reference-wallet "$RUNNER_TEMP/messages.json"
+          (
+            cd reference-sysgeth
+            export GOPROXY=off GOTOOLCHAIN=local
+            go test -mod=readonly ./crypto/shrincs
+            go run -mod=readonly "$GITHUB_WORKSPACE/contracts/test/check-frame-messages.go" "$RUNNER_TEMP/messages.json"
+          )
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy > "$RUNNER_TEMP/native-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/native-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-node-fixture.json"
-          echo "98803830f674b066c9b8156a74012e62411919702fc0b4face236b71a3fdccef  $RUNNER_TEMP/native-node-fixture.json" | sha256sum --check
+          echo "1e07e95eaf051f00389325420cb8dec7e77b276773da830b0de18c2296482da9  $RUNNER_TEMP/native-node-fixture.json" | sha256sum --check
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-value > "$RUNNER_TEMP/value-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/value-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-value-fixture.json"
-          echo "b2cc63b0b21cf636bdc6aa4b42684a31372caa57f1385316d5f17d4ab5ec4fe8  $RUNNER_TEMP/native-value-fixture.json" | sha256sum --check
+          echo "ff82efb759e80d6a3aeb389aac2ccc026d06c3871b4b0ad986b9fe0763bd54b6  $RUNNER_TEMP/native-value-fixture.json" | sha256sum --check
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-priced > "$RUNNER_TEMP/priced-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/priced-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-priced-fixture.json"
-          echo "087d97da2daa6ae6d94373ca1d2c2b56cf41acbc4c16ceccb86e6f0f53e5d903  $RUNNER_TEMP/native-priced-fixture.json" | sha256sum --check
+          echo "262c52554e32136ab80b51f4c25f665ebfd7854203d65cf6c693a9c4d3b8c295  $RUNNER_TEMP/native-priced-fixture.json" | sha256sum --check
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-priced-value > "$RUNNER_TEMP/priced-value-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/priced-value-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-priced-value-fixture.json"
-          echo "e548260418c564f6756b88465d1dd4f8b25501ba40caf78332506c1b791477f7  $RUNNER_TEMP/native-priced-value-fixture.json" | sha256sum --check
+          echo "df9d93cdaa56eb11b8d75c30f70b45a6fcd37625d684b2cdd45d8ab5f7260a2b  $RUNNER_TEMP/native-priced-value-fixture.json" | sha256sum --check
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-priced-value-5757 > "$RUNNER_TEMP/5757-frames.json"
           EELS_CHAIN_ID=5757 contracts/test/eels/run.sh "$RUNNER_TEMP/5757-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/5757-node-fixture.json"
-          echo "3aa809d9a6b696c2f1754348820e12513aad6dd52da11797ba590cac00627933  $RUNNER_TEMP/5757-node-fixture.json" | sha256sum --check
+          echo "20fe22514236d9f9e715dac5543c13f3b2e96a2b0a5776f2d2e539dd41275774  $RUNNER_TEMP/5757-node-fixture.json" | sha256sum --check
+          jq -er '.transactions[0].raw' "$RUNNER_TEMP/5757-node-fixture.json" | cmp - "$registered/payment.hex"
+          node contracts/test/check-registered-withdrawal.mjs reference-wallet "$registered"
+          for role in owner approver notice-approver birth replace retire-solo retire-dual required-solo freeze-only timeout-solo timeout-dual; do
+            fixture="$RUNNER_TEMP/guardian-$role.json"
+            node reference-wallet/scripts/shrincs-dev/eip8141-guardian-fixture.mjs \
+              "$RUNNER_TEMP/account-template.hex" "$role" reference > "$fixture"
+            jq -e --arg role "$role" '.suite == "guardian" and .scenario == $role' "$fixture"
+            EELS_CHAIN_ID=5757 contracts/test/eels/run.sh "$fixture" reference-wallet/scripts/shrincs-dev/private-signer.wasm
+          done
           if EELS_CHAIN_ID=31337 contracts/test/eels/run.sh "$RUNNER_TEMP/5757-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm > "$RUNNER_TEMP/domain-check.log" 2>&1; then
             echo 'Unexpectedly accepted a fixture for a different signing domain' >&2
             exit 1

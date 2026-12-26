@@ -1,25 +1,28 @@
-use ethers::{
-    prelude::*,
-    types::transaction::eip2718::TypedTransaction,
-    types::U256,
+use alloy::{
+    primitives::{Address, U256},
+    providers::{DynProvider, Provider},
+    rpc::types::TransactionRequest,
 };
 
 pub enum GasMode {
-    Fixed(U256),
+    Fixed(u64),
     EstimateOnce,
 }
 
-pub async fn resolve<P: JsonRpcClient + 'static>(
-    provider: &Provider<P>,
+pub async fn resolve(
+    provider: &DynProvider,
     from: Address,
     amount: U256,
     mode: GasMode,
-) -> anyhow::Result<U256> {
+) -> anyhow::Result<u64> {
     match mode {
         GasMode::Fixed(v) => Ok(v),
         GasMode::EstimateOnce => {
-            let tx: TypedTransaction = TransactionRequest::pay(from, amount).from(from).into();
-            Ok(provider.estimate_gas(&tx, None).await?)
+            let tx = TransactionRequest::default()
+                .from(from)
+                .to(from)
+                .value(amount);
+            Ok(provider.estimate_gas(tx).await?)
         }
     }
 }

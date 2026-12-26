@@ -137,7 +137,14 @@ impl TryFrom<v3::ReplayRecord> for StorageReplayRecord {
             transactions: value
                 .transactions
                 .into_iter()
-                .map(|tx| tx.try_into_recovered())
+                .map(|tx| {
+                    if let ZkEnvelope::System(system) = &tx {
+                        system.validate_replay_payload().map_err(|reason| {
+                            RecoveryError::from_source(alloy_rlp::Error::Custom(reason))
+                        })?;
+                    }
+                    tx.try_into_recovered()
+                })
                 .collect::<Result<Vec<_>, _>>()?,
             previous_block_timestamp: value.previous_block_timestamp,
             // Replay wire formats omit node semver, so the receiver stamps its own binary version.

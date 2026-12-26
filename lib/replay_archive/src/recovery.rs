@@ -221,11 +221,7 @@ pub async fn recover_replay_records_to_rocksdb_with_optional_decryption(
                     )
                 })?
                 .with_context(|| format!("failed to recover replay record #{block_number}"))?;
-            anyhow::ensure!(
-                replay_record.block_context.block_number == block_number,
-                "replay record path block number {block_number} does not match record block number {}",
-                replay_record.block_context.block_number
-            );
+            check_record_context(&replay_record, block_number, chain_id)?;
             let previous_block_hash = replay_record.block_context.block_hashes.0[255]
                 .to_be_bytes()
                 .into();
@@ -284,6 +280,7 @@ pub async fn recover_replay_records_to_rocksdb_with_optional_decryption(
         .buffered(decrypt_concurrency.get());
     while let Some(record) = records.next().await {
         let (block_number, block_hash, replay_record) = record?;
+        check_record_context(&replay_record, block_number, chain_id)?;
         anyhow::ensure!(
             replay_storage
                 .write(Sealed::new_unchecked(replay_record, block_hash), false)
@@ -305,6 +302,27 @@ pub async fn recover_replay_records_to_rocksdb_with_optional_decryption(
         "Finished replay archive RocksDB recovery"
     );
     Ok(recovered_count)
+}
+
+// SYSCOIN: The genesis header hash is shared across deployments. Check the
+// decoded chain on both passes before RocksDB supplies its configured chain ID.
+fn check_record_context(
+    record: &ReplayRecord,
+    block_number: u64,
+    chain_id: u64,
+) -> anyhow::Result<()> {
+    let context = &record.block_context;
+    anyhow::ensure!(
+        context.block_number == block_number,
+        "replay record path block number {block_number} does not match record block number {}",
+        context.block_number
+    );
+    anyhow::ensure!(
+        context.chain_id == chain_id,
+        "replay record #{block_number} has chain ID {}, expected {chain_id}",
+        context.chain_id
+    );
+    Ok(())
 }
 
 fn log_recovery_progress(count: usize, log: impl FnOnce()) {
@@ -662,6 +680,100 @@ mod tests {
         assert_eq!(downloaded, 1);
         assert_eq!(tokio::fs::read(&record_path).await.unwrap(), b"second");
         assert!(!tokio::fs::try_exists(partial_path).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn recovery_rejects_other_chain_genesis_before_opening_wal() {
+        let input = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let db = target.path().join("replay");
+        let genesis_hash = B256::with_last_byte(1);
+        let block_hash = B256::with_last_byte(2);
+        let mut genesis = test_replay_record(0, B256::ZERO);
+        genesis.block_context.chain_id = 57057;
+        let mut next = test_replay_record(1, genesis_hash);
+        next.block_context.chain_id = 5757;
+        write_downloaded_replay_record(input.path(), 0, genesis_hash, &genesis).await;
+        write_downloaded_replay_record(input.path(), 1, block_hash, &next).await;
+
+        let error = recover_replay_records_to_rocksdb(input.path(), &db, 1, block_hash)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("chain ID"), "{error:#}");
+        assert!(!db.exists());
+    }
+
+    #[tokio::test]
+    async fn archive_restart_repairs_genesis_before_recovery() {
+        use crate::{FileSystemReplayArchiver, ReplayArchiver, ensure_archived_genesis};
+
+        let wal = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let genesis_hash = B256::with_last_byte(1);
+        let genesis = test_replay_record(0, B256::ZERO);
+        let block_hash = B256::with_last_byte(2);
+        let next = test_replay_record(1, genesis_hash);
+        {
+            // SYSCOIN: Stop after the synchronous WAL write and before archive initialization.
+            let db = BlockReplayStorage::new_without_genesis(wal.path(), 0);
+            db.write(Sealed::new_unchecked(genesis.clone(), genesis_hash), false)
+                .await
+                .unwrap();
+        }
+        let db = BlockReplayStorage::new_without_genesis(wal.path(), 0);
+        let storage = FileSystemReplayArchiveStorage::init(
+            root.path().to_path_buf(),
+            "replacement".to_owned(),
+        )
+        .await
+        .unwrap();
+        let archive = FileSystemReplayArchiver::new(storage);
+        let context = genesis.block_context;
+        assert!(
+            ensure_archived_genesis(&archive, &db, block_hash, &context)
+                .await
+                .is_err()
+        );
+        let mut other = context;
+        other.timestamp += 1;
+        assert!(
+            ensure_archived_genesis(&archive, &db, genesis_hash, &other)
+                .await
+                .is_err()
+        );
+        assert!(!archive.contains_replay_record(0, block_hash).await.unwrap());
+        assert!(
+            !archive
+                .contains_replay_record(0, genesis_hash)
+                .await
+                .unwrap()
+        );
+
+        // Archiving a later block alone cannot make its parent available for restore.
+        archive
+            .ensure_replay_record(block_hash, next.clone())
+            .await
+            .unwrap();
+        let incomplete = tempfile::tempdir().unwrap();
+        let err = recover_replay_records_to_rocksdb(root.path(), incomplete.path(), 1, block_hash)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("block #0"), "{err:#}");
+
+        for _ in 0..2 {
+            ensure_archived_genesis(&archive, &db, genesis_hash, &context)
+                .await
+                .unwrap();
+        }
+        let restored = tempfile::tempdir().unwrap();
+        let count = recover_replay_records_to_rocksdb(root.path(), restored.path(), 1, block_hash)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        let reopened = BlockReplayStorage::new_without_genesis(restored.path(), 0);
+        assert_eq!(reopened.canonical_hash(0), Some(genesis_hash));
+        assert_eq!(reopened.get_replay_record(0), Some(genesis));
+        assert_eq!(reopened.get_replay_record(1), Some(next));
     }
 
     #[tokio::test]

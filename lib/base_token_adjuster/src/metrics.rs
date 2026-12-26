@@ -30,9 +30,9 @@ pub(crate) struct BaseTokenAdjusterMetrics {
     /// Used to report token multiplier setter's address. Gauge is always set to one.
     #[metrics(labels = ["address"])]
     pub l1_updater_address: LabeledFamily<String, Gauge, 1>,
-    /// Ratio of ETH:base token, that is set on L1.
+    /// Settlement currency to base token ratio set on L1.
     pub ratio_l1: Gauge<f64>,
-    /// L1 Transaction fee in Ether (i.e. total cost of `setTokenMultiplier`).
+    /// L1 transaction fee in whole units of the settlement currency.
     #[metrics(buckets = Buckets::exponential(0.0001..=100.0, 3.0))]
     pub l1_transaction_fee_ether: Histogram<f64>,
     /// Total L1 gas used by L1 transaction (i.e. `setTokenMultiplier`).
