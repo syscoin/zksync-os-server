@@ -13,7 +13,13 @@ Use a fresh database per v33 genesis. Both profiles use Ethereum JSON-RPC and th
 
 Build the backend and frontend locally for the target architecture. Compose uses these local tags with pulling disabled.
 
-Run `./build-backend.sh` from this directory with Git read access to the [private zkSYS backend](https://github.com/syscoin/zksys-blockscout/commit/b87d9f52ad0f07ccdf0fd59582d7a0ebf9bf6731). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-b87d9f52ad0f` for both networks. The public fork and stock upstream images lack this two-chain Frame projection. Keep the backend image private.
+Run `./build-backend.sh` from this directory with Git read access to the [shared private Blockscout backend](https://github.com/syscoin/zksys-blockscout/commit/4e19fe6d314c4f726a36f1ea03cf98024feecc3f). It fetches the pinned Frame-aware Blockscout v12.1.0 source, builds with `CHAIN_TYPE=default` and API v1 reads, and tags `local/zksys-blockscout:12.1.0-v33-4e19fe6d314c` for these profiles. Keep the backend image private.
+
+### NEVM staging
+
+The same backend and frontend images also serve NEVM 57 and 5700. Follow the [NEVM staging guide](https://github.com/syscoin/zksys-blockscout/blob/4e19fe6d314c4f726a36f1ea03cf98024feecc3f/syscoin/nevm/README.md) in that exact checkout. Set each network's `BACKEND_IMAGE` and `FRONTEND_IMAGE` inputs to `local/zksys-blockscout:12.1.0-v33-4e19fe6d314c` and `local/zksys-frontend:2.13.1-11430fb4ed8b` with the documented network prefix.
+
+Use the NEVM Compose files for a fresh Tanenbaum reindex first. This directory's Compose files and history checks require the rollup RPC. Keep each instance's RPC, storage, credentials and public host independent. NEVM pays native fees only. Only the two rollup profiles below enable multiple gas currencies.
 
 ### Frame fees
 
