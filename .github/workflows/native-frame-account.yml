@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: syscoin/pali-wallet
-          ref: e376eeea977244480f815a7731d4fe4e6fdabece
+          ref: ce6345fe463bbb8a3500a95337627cf48dfaf5c1
           path: reference-wallet
           persist-credentials: false
           sparse-checkout: |
@@ -52,7 +52,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: syscoin/go-ethereum
-          ref: 6156bc8fbd660e7b10e24b7c370723bf09193f0b
+          ref: e4b293dd2592618c07c243181f0b1a16e9307f22
           path: reference-sysgeth
           persist-credentials: false
           sparse-checkout: crypto/shrincs
