@@ -7,8 +7,8 @@ use reth_network::events::PeerEvent;
 use reth_network::test_utils::Peer;
 use reth_network::{NetworkEvent, Peers, PeersInfo, test_utils::Testnet};
 use reth_network_peers::PeerId;
+use reth_provider::BlockReader;
 use reth_provider::test_utils::MockEthProvider;
-use reth_provider::{BlockReader, HeaderProvider};
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
@@ -366,7 +366,7 @@ trait PeerExt {
 
 impl<C> PeerExt for Peer<C>
 where
-    C: BlockReader + HeaderProvider + Clone + 'static,
+    C: BlockReader + Clone + 'static,
 {
     fn add_zks_sub_protocol<P: ZksProtocolVersionSpec>(
         &mut self,

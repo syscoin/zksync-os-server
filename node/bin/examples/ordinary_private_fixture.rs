@@ -796,6 +796,10 @@ async fn rpc_reads_only_applied_blocks_while_the_wal_is_ahead() -> Result<()> {
     }
     let storage = Storage::new(root, state.clone(), repo, replay.clone(), tree);
     let rpc = storage.replay_storage();
+    let provider = ZkProviderFactory::new(storage.clone(), storage.repo.clone(), 31337);
+    assert!(provider.frame_state(0, header.hash()).is_some());
+    assert!(provider.frame_state(0, !header.hash()).is_none());
+    assert!(provider.frame_state(1, !header.hash()).is_none());
     assert_eq!(replay.latest_record(), 1);
     assert_eq!(rpc.latest_record(), 0);
     assert!(rpc.get_context(1).is_none());
@@ -809,6 +813,8 @@ async fn rpc_reads_only_applied_blocks_while_the_wal_is_ahead() -> Result<()> {
         U256::from_be_bytes(header.hash().0)
     );
     storage.states.write().unwrap().push(state);
+    // A snapshot alone does not advance the canonical repository used by Frame admission.
+    assert!(provider.frame_state(1, !header.hash()).is_none());
     assert_eq!(rpc.latest_record(), 1);
     assert_eq!(rpc.canonical_hash(1), Some(!header.hash()));
     assert!(rpc.get_context(1).is_some());

@@ -84,13 +84,19 @@ def main() -> None:
         run("-p", "zksync_os_multivm", "-p", "zksync_os_server", "-p", "zksync_os_mempool",
             "-p", "zksync_os_network", "--features", MULTIVM_FEATURE, "--lib", "--", "--include-ignored",
             "frame_fee_admission", "replay_profile_tests", "frame_holds",
+            "sender_snapshot_separates_pending_and_queued_transactions",
             "canonical_replays_only_advance_the_registered_chain",
             "batcher::direct_poda::tests", "batcher::direct_range::tests",
             "prover_api::direct_receipts::tests", "direct_finality_tests")
         run("-p", "zksync_os_rpc", "--features", MULTIVM_FEATURE,
-            "--lib", "--", "--include-ignored", "--test-threads=1", "estimate_tank", "sandbox::")
-        run("-p", "zksync_os_network", "--test", "e2e",
-            "canonical_record_rejects_unselected_context_and_local_archive_tags")
+            "--lib", "--", "--include-ignored", "--test-threads=1", "estimate_tank", "sandbox::",
+            "simulate_block_overrides_reject_beacon_withdrawals")
+        run("-p", "zksync_os_server", "--features", MULTIVM_FEATURE,
+            "--example", "ordinary_private_fixture", "rpc_reads_only_applied_blocks_while_the_wal_is_ahead")
+        run("-p", "zksync_os_network", "--test", "e2e", "--", "--test-threads=1",
+            "canonical_record_rejects_unselected_context_and_local_archive_tags",
+            "streams_exact_canonical_frame_to_external_node",
+            "external_node_rejects_untrusted_replay_peer_before_requesting_data")
 
 
 if __name__ == "__main__":

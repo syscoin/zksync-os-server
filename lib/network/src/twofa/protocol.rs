@@ -160,8 +160,8 @@ impl ConnectionHandler for Zks2faConnectionHandler {
         peer_id: PeerId,
         conn: ProtocolConnection,
     ) -> Self::Connection {
-        // This handler runs before eth Status completes. Do not let an untrusted peer obtain a
-        // verifier challenge signature or submit verification work during that window.
+        // Only trusted peers may obtain a verifier challenge signature or submit work.
+        // Check the authenticated peer ID before registering the connection.
         if matches!(&self.role, Twofa2Role::ExternalNode(_)) && !self.state.is_trusted(&peer_id) {
             tracing::warn!(%peer_id, "rejecting zks_2fa connection from untrusted peer");
             drop(conn);

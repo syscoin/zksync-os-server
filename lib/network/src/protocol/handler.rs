@@ -184,9 +184,8 @@ impl<P: ZksProtocolVersionSpec, Replay: ReadReplay + Clone> ConnectionHandler
         conn: ProtocolConnection,
     ) -> Self::Connection {
         let events_sender = self.state.events_sender();
-        // Reth can poll satellite protocols during the eth Status handshake. Its trusted-only
-        // disconnect runs later, so an EN must reject replay from the authenticated RLPx peer ID
-        // here, before the replay task can ask for or forward a record.
+        // Even after eth Status succeeds, only trusted peers may supply replays to an EN.
+        // Check the authenticated RLPx peer ID before asking for or forwarding a record.
         if matches!(&self.role, ProtocolRole::ExternalNode(_)) && !self.state.is_trusted(&peer_id) {
             tracing::warn!(%peer_id, "rejecting replay connection from untrusted peer");
             drop(conn);
