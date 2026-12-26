@@ -12,16 +12,16 @@ use std::{
 use tokio::time::interval;
 
 struct TxStats {
-    count:  u64,
-    hist:   Histogram<u64>,
+    count: u64,
+    hist: Histogram<u64>,
     recent: VecDeque<(Instant, u64)>,
 }
 
 impl TxStats {
     fn new() -> anyhow::Result<Self> {
         Ok(Self {
-            count:  0,
-            hist:   Histogram::new_with_max(60_000, 3)?,
+            count: 0,
+            hist: Histogram::new_with_max(60_000, 3)?,
             recent: VecDeque::new(),
         })
     }
@@ -40,20 +40,24 @@ impl TxStats {
         self.recent.retain(|(t, _)| *t + window >= now);
         let mut v: Vec<u64> = self.recent.iter().map(|(_, x)| *x).collect();
         v.sort_unstable();
-        if v.is_empty() { 0 } else { v[v.len() / 2] }
+        if v.is_empty() {
+            0
+        } else {
+            v[v.len() / 2]
+        }
     }
 }
 
 #[derive(Clone)]
 pub struct Metrics {
-    submit:  Arc<Mutex<TxStats>>,
+    submit: Arc<Mutex<TxStats>>,
     include: Arc<Mutex<TxStats>>,
 }
 
 impl Metrics {
     pub fn new() -> anyhow::Result<Self> {
         Ok(Self {
-            submit:  Arc::new(Mutex::new(TxStats::new()?)),
+            submit: Arc::new(Mutex::new(TxStats::new()?)),
             include: Arc::new(Mutex::new(TxStats::new()?)),
         })
     }
@@ -81,7 +85,7 @@ impl Metrics {
             tick.tick().await;
             let now = Instant::now();
 
-            while tps_q.front().map_or(false, |(t, _)| *t + window < now) {
+            while tps_q.front().is_some_and(|(t, _)| *t + window < now) {
                 tps_q.pop_front();
             }
 

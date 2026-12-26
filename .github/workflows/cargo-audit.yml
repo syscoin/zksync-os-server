@@ -43,6 +43,8 @@ jobs:
           # `rkyv` 0.7.46 is only in Cargo.lock as an unused optional dependency of `rust_decimal` (via
           # `byte-unit` <- `openraft`); no feature combination in this workspace enables it, so it is never compiled.
           ignore: 'RUSTSEC-2025-0055,RUSTSEC-2023-0071,RUSTSEC-2026-0235'
+      - name: Check the standalone loadbase lockfile
+        run: cargo +stable audit --file loadbase/Cargo.lock
   cargo-deny:
     runs-on: ubuntu-latest
     steps:
