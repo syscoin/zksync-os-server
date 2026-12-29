@@ -122,6 +122,7 @@ pub trait OtsApi {
     fn get_block_details_by_hash(&self, block_hash: BlockHash) -> RpcResult<BlockDetails>;
 
     /// Get paginated transactions for a certain block. Also remove some verbose fields like logs.
+    /// SYSCOIN: page_size is limited to 500.
     #[method(name = "getBlockTransactions", blocking)]
     fn get_block_transactions(
         &self,
@@ -131,6 +132,8 @@ pub trait OtsApi {
     ) -> RpcResult<OtsBlockTransactions>;
 
     /// Gets paginated inbound/outbound transaction calls for a certain address.
+    /// SYSCOIN: page_size is limited to 500. The final block is returned whole,
+    /// so its matching transactions can take the response past that target.
     #[method(name = "searchTransactionsBefore", blocking)]
     fn search_transactions_before(
         &self,
@@ -140,6 +143,8 @@ pub trait OtsApi {
     ) -> RpcResult<TransactionsWithReceipts>;
 
     /// Gets paginated inbound/outbound transaction calls for a certain address.
+    /// SYSCOIN: page_size is limited to 500. The final block is returned whole,
+    /// so its matching transactions can take the response past that target.
     #[method(name = "searchTransactionsAfter", blocking)]
     fn search_transactions_after(
         &self,

@@ -1040,6 +1040,14 @@ pub type EthResult<Ok> = Result<Ok, EthError>;
 /// General `eth` namespace errors
 #[derive(Debug, thiserror::Error)]
 pub enum EthError {
+    #[error("page size {page_size} exceeds maximum {max_page_size}")]
+    PageSizeTooLarge {
+        page_size: usize,
+        max_page_size: usize,
+    },
+    #[error("unable to reserve memory for the requested RPC page")]
+    PageAllocation(#[from] std::collections::TryReserveError),
+
     /// Block could not be found by its id (hash/number/tag).
     #[error("block not found")]
     BlockNotFound(BlockId),

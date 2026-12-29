@@ -32,6 +32,35 @@ const API_LEVEL: u64 = 8;
 /// which works for simple cases that we currently use Otterscan for.
 const MAX_BLOCKS_TO_SCAN: u64 = 1000;
 
+// SYSCOIN: a small numeric request must not control infallible allocation size.
+const MAX_TRANSACTIONS_PAGE_SIZE: usize = 500;
+
+fn validate_page_size(page_size: usize) -> EthResult<()> {
+    if page_size > MAX_TRANSACTIONS_PAGE_SIZE {
+        return Err(EthError::PageSizeTooLarge {
+            page_size,
+            max_page_size: MAX_TRANSACTIONS_PAGE_SIZE,
+        });
+    }
+    Ok(())
+}
+
+fn reserve_page<T>(page_size: usize) -> EthResult<Vec<T>> {
+    validate_page_size(page_size)?;
+    let mut result = Vec::new();
+    result.try_reserve_exact(page_size)?;
+    Ok(result)
+}
+
+fn block_page_range(
+    transaction_count: usize,
+    page_number: usize,
+    page_size: usize,
+) -> std::ops::Range<usize> {
+    let end = transaction_count.saturating_sub(page_number.saturating_mul(page_size));
+    end.saturating_sub(page_size)..end
+}
+
 pub struct OtsNamespace<RpcStorage> {
     storage: RpcStorage,
 }
@@ -117,6 +146,7 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
         page_number: usize,
         page_size: usize,
     ) -> EthResult<OtsBlockTransactions> {
+        validate_page_size(page_size)?;
         let block_id = block_number.into();
         let block = self
             .storage
@@ -126,19 +156,20 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
         let transaction_count = block.transactions.len();
 
         // Crop page
-        let page_end = transaction_count.saturating_sub(page_number * page_size);
-        let page_start = page_end.saturating_sub(page_size);
+        let page = block_page_range(transaction_count, page_number, page_size);
 
         // Crop transactions
-        let transactions = block
-            .transactions
-            .hashes()
-            .skip(page_start)
-            .take(page_size)
-            .collect::<Vec<_>>();
+        let mut transactions = reserve_page(page.len())?;
+        transactions.extend(
+            block
+                .transactions
+                .hashes()
+                .skip(page.start)
+                .take(page.len()),
+        );
 
-        let mut full_transactions = Vec::with_capacity(transactions.len());
-        let mut receipts = Vec::with_capacity(transactions.len());
+        let mut full_transactions = reserve_page(transactions.len())?;
+        let mut receipts = reserve_page(transactions.len())?;
         for tx_hash in transactions {
             let StoredTxData { tx, receipt, meta } = self
                 .storage
@@ -166,8 +197,8 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
         block_number_iter: impl IntoIterator<Item = BlockNumber>,
         page_size: usize,
     ) -> EthResult<(Vec<ZkApiTransaction>, Vec<OtsTransactionReceipt>, bool)> {
-        let mut txs = Vec::with_capacity(page_size);
-        let mut receipts = Vec::with_capacity(page_size);
+        let mut txs = reserve_page(page_size)?;
+        let mut receipts = reserve_page(page_size)?;
         let mut has_more = false;
         for block_number in block_number_iter {
             if txs.len() >= page_size {
@@ -192,6 +223,10 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
                     continue;
                 }
 
+                // The block-only cursor requires completing this block, even past page_size.
+                // Growth depends on stored block contents, never on an unchecked request value.
+                txs.try_reserve(1)?;
+                receipts.try_reserve(1)?;
                 let receipt = build_api_receipt(tx_hash, receipt, &tx, &meta);
                 txs.push(build_api_tx(tx, Some(&meta)));
                 receipts.push(otterscan_receipt(receipt, block.header.timestamp, true));
@@ -206,6 +241,7 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
         block_number: LenientBlockNumberOrTag,
         page_size: usize,
     ) -> EthResult<TransactionsWithReceipts> {
+        validate_page_size(page_size)?;
         let block_id = block_number.into();
         let mut upper_block_number = self
             .storage
@@ -235,6 +271,7 @@ impl<RpcStorage: ReadRpcStorage> OtsNamespace<RpcStorage> {
         block_number: LenientBlockNumberOrTag,
         page_size: usize,
     ) -> EthResult<TransactionsWithReceipts> {
+        validate_page_size(page_size)?;
         let block_id = block_number.into();
         // Logic below uses inclusive lower bound so we add +1 here to adjust the boundary
         let lower_block_number = self
@@ -455,6 +492,46 @@ pub(super) fn otterscan_receipt(
 mod tests {
     use super::*;
     use alloy::primitives::B256;
+
+    #[test]
+    fn page_size_validation_precedes_reservation() {
+        for count in [0, 1, MAX_TRANSACTIONS_PAGE_SIZE] {
+            let page = reserve_page::<u8>(count).unwrap();
+            assert!(page.is_empty());
+            assert!(page.capacity() >= count);
+        }
+        for count in [MAX_TRANSACTIONS_PAGE_SIZE + 1, usize::MAX] {
+            let error = reserve_page::<u8>(count).to_rpc_result().unwrap_err();
+            assert_eq!(error.code(), -32602);
+            assert!(error.message().contains("maximum 500"));
+        }
+    }
+
+    #[test]
+    fn reservation_failure_is_a_normal_rpc_error() {
+        // Capacity overflow is allocation-free; do not exercise allocator exhaustion.
+        let error = Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err();
+        let error = Err::<(), _>(EthError::from(error))
+            .to_rpc_result()
+            .unwrap_err();
+        assert_eq!(error.code(), -32603);
+        assert_eq!(
+            error.message(),
+            "unable to reserve memory for the requested RPC page"
+        );
+    }
+
+    #[test]
+    fn block_pages_cover_each_transaction_once_including_partial_last_page() {
+        assert_eq!(block_page_range(5, 0, 2), 3..5);
+        assert_eq!(block_page_range(5, 1, 2), 1..3);
+        assert_eq!(block_page_range(5, 2, 2), 0..1);
+        assert_eq!(block_page_range(5, 3, 2), 0..0);
+        assert_eq!(block_page_range(5, usize::MAX, 2), 0..0);
+        assert_eq!(block_page_range(5, 0, 0), 5..5);
+        assert_eq!(block_page_range(5, 0, MAX_TRANSACTIONS_PAGE_SIZE), 0..5);
+        assert_eq!(block_page_range(0, 0, 1), 0..0);
+    }
 
     fn meta(paid: Option<u64>, asset: Option<FrameFeeAsset>) -> TxMeta {
         TxMeta {

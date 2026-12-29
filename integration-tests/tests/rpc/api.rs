@@ -15,6 +15,7 @@ use zksync_os_integration_tests::contracts::Counter::CounterInstance;
 use zksync_os_integration_tests::contracts::{Counter, EventEmitter};
 use zksync_os_integration_tests::{CURRENT_TO_L1, TestEnvironment, Tester, test_multisetup};
 use zksync_os_provider::NodeProvider;
+use zksync_os_rpc_api::ots::{OtsBlockTransactions, TransactionsWithReceipts};
 use zksync_os_rpc_api::types::BatchStorageProof;
 use zksync_os_server::config::FeeConfig;
 
@@ -508,5 +509,192 @@ async fn get_storage_proof(tester: Tester) -> anyhow::Result<()> {
     let empty = wait_for_proof(&tester, contract_address, &[], increment_batch_number).await?;
     assert!(empty.storage_proofs.is_empty());
 
+    Ok(())
+}
+
+#[test_multisetup([CURRENT_TO_L1])]
+async fn otterscan_page_limits(tester: Tester) -> anyhow::Result<()> {
+    for method in [
+        "ots_searchTransactionsBefore",
+        "ots_searchTransactionsAfter",
+    ] {
+        let error = tester
+            .l2_provider
+            .raw_request::<_, serde_json::Value>(
+                method.into(),
+                serde_json::json!([Address::ZERO, "0xf4240", 501]),
+            )
+            .await
+            .expect_err("page size must be checked before reading blocks");
+        let response = error.as_error_resp().expect("JSON-RPC rejection");
+        assert_eq!(response.code, -32602);
+        assert!(response.message.contains("maximum 500"));
+        for size in [0, 1, 500] {
+            let page: TransactionsWithReceipts = tester
+                .l2_provider
+                .raw_request(
+                    method.into(),
+                    serde_json::json!([Address::ZERO, "0xf4240", size]),
+                )
+                .await?;
+            assert!(page.txs.is_empty());
+            assert!(page.receipts.is_empty());
+        }
+    }
+    let error = tester
+        .l2_provider
+        .raw_request::<_, serde_json::Value>(
+            "ots_getBlockTransactions".into(),
+            serde_json::json!(["0xf4240", 0, 501]),
+        )
+        .await
+        .expect_err("page size must precede block lookup");
+    let response = error.as_error_resp().expect("JSON-RPC rejection");
+    assert_eq!(response.code, -32602);
+    assert!(response.message.contains("maximum 500"));
+    Ok(())
+}
+
+#[test_multisetup([CURRENT_TO_L1])]
+async fn otterscan_pagination_preserves_complete_blocks(
+    env: TestEnvironment,
+) -> anyhow::Result<()> {
+    let mut config = env.default_config().await?;
+    config.sequencer_config.block_time = Duration::from_secs(60);
+    config.sequencer_config.max_transactions_in_block = 5;
+    let tester = env.launch(config).await?;
+    let recipient = Address::repeat_byte(0x55);
+    let gas_price = tester.l2_provider.get_gas_price().await? * 10;
+    let mut pending = Vec::new();
+    for nonce in 0..5 {
+        pending.push(
+            tester
+                .l2_provider
+                .send_transaction(
+                    TransactionRequest::default()
+                        .to(recipient)
+                        .value(U256::from(1))
+                        .nonce(nonce)
+                        .gas_price(gas_price)
+                        .gas_limit(1_000_000),
+                )
+                .await?,
+        );
+    }
+    let mut hashes = Vec::new();
+    let mut block_number = None;
+    for tx in pending {
+        let receipt = tx.expect_successful_receipt().await?;
+        let current = receipt.block_number.expect("included transaction");
+        assert_eq!(
+            *block_number.get_or_insert(current),
+            current,
+            "fixture transfers must share a block"
+        );
+        hashes.push(receipt.transaction_hash);
+    }
+    let block_number = block_number.unwrap();
+    // Seal the following block by count too, rather than waiting for its timer.
+    let mut following = Vec::new();
+    for nonce in 5..10 {
+        following.push(
+            tester
+                .l2_provider
+                .send_transaction(
+                    TransactionRequest::default()
+                        .to(Address::repeat_byte(0x66))
+                        .value(U256::from(1))
+                        .nonce(nonce)
+                        .gas_price(gas_price)
+                        .gas_limit(1_000_000),
+                )
+                .await?,
+        );
+    }
+    for tx in following {
+        let receipt = tx.expect_successful_receipt().await?;
+        assert!(receipt.block_number.unwrap() > block_number);
+    }
+
+    for method in [
+        "ots_searchTransactionsBefore",
+        "ots_searchTransactionsAfter",
+    ] {
+        let page: TransactionsWithReceipts = tester
+            .l2_provider
+            .raw_request(method.into(), serde_json::json!([recipient, "0x0", 1]))
+            .await?;
+        assert_eq!(
+            page.txs.len(),
+            5,
+            "the final block must not be split at the requested target"
+        );
+        assert_eq!(page.receipts.len(), page.txs.len());
+        let values = serde_json::to_value(&page)?;
+        for hash in &hashes {
+            assert!(
+                values["txs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tx| tx["hash"] == serde_json::json!(hash))
+            );
+        }
+        for (tx, receipt) in values["txs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(values["receipts"].as_array().unwrap())
+        {
+            assert_eq!(tx["hash"], receipt["transactionHash"]);
+        }
+        let next: TransactionsWithReceipts = tester
+            .l2_provider
+            .raw_request(
+                method.into(),
+                serde_json::json!([recipient, format!("{block_number:#x}"), 1]),
+            )
+            .await?;
+        assert!(
+            next.txs.is_empty(),
+            "a block cursor must not repeat or skip a partial block"
+        );
+    }
+    for (number, expected) in [
+        (0, 3..5),
+        (1, 1..3),
+        (2, 0..1),
+        (3, 0..0),
+        (usize::MAX, 0..0),
+    ] {
+        let page: OtsBlockTransactions = tester
+            .l2_provider
+            .raw_request(
+                "ots_getBlockTransactions".into(),
+                serde_json::json!([format!("{block_number:#x}"), number, 2]),
+            )
+            .await?;
+        assert_eq!(page.fullblock.transaction_count, 5);
+        assert_eq!(
+            page.fullblock
+                .block
+                .transactions
+                .hashes()
+                .collect::<Vec<_>>(),
+            hashes[expected].to_vec()
+        );
+        assert_eq!(page.receipts.len(), page.fullblock.block.transactions.len());
+    }
+    for size in [0, 1, 500] {
+        let page: OtsBlockTransactions = tester
+            .l2_provider
+            .raw_request(
+                "ots_getBlockTransactions".into(),
+                serde_json::json!([format!("{block_number:#x}"), 0, size]),
+            )
+            .await?;
+        assert_eq!(page.fullblock.block.transactions.len(), size.min(5));
+        assert_eq!(page.receipts.len(), size.min(5));
+    }
     Ok(())
 }
