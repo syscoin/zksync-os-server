@@ -218,21 +218,26 @@ async fn send_raw_transaction_sync_timeout(tester: Tester) -> anyhow::Result<()>
     Ok(())
 }
 
-#[test_multisetup([CURRENT_TO_L1])]
-async fn estimate_gas_with_high_prices(env: TestEnvironment) -> anyhow::Result<()> {
-    // Tests the estimations are accurate with high fee overrides.
-    // Following config has high pubdata price, that makes base token transfer to take >21000 gas.
-    let fee_config = FeeConfig {
+fn high_price_estimation_fees() -> FeeConfig {
+    FeeConfig {
         native_price_usd: 3e-9, // doesn't matter
         pubdata_price_override: Some(U128::from(10_000_000_000_000u64)),
         native_price_override: Some(U128::from(1_000_000u64)),
         base_fee_override: Some(U128::from(100_000_000u64)),
         native_per_gas: 100, // doesn't matter
         pubdata_price_cap: None,
-    };
+    }
+}
+
+#[test_multisetup([CURRENT_TO_L1])]
+async fn estimate_gas_with_high_prices(env: TestEnvironment) -> anyhow::Result<()> {
     let mut config = env.default_config().await?;
-    config.fee_config = fee_config.clone();
+    config.fee_config = high_price_estimation_fees();
     config.rpc_config.estimate_gas_pubdata_price_factor = 1.0;
+    // SYSCOIN: these artificial pubdata prices need more than the default
+    // 10M simulation budget. Only the operator may raise that ceiling.
+    const RPC_GAS_CAP: usize = 100_000_000;
+    config.rpc_config.eth_call_gas = RPC_GAS_CAP;
     let tester = env.launch(config).await?;
 
     // Random address.
@@ -241,6 +246,7 @@ async fn estimate_gas_with_high_prices(env: TestEnvironment) -> anyhow::Result<(
     let tx = TransactionRequest::default().to(to).value(U256::ONE);
 
     let gas = tester.l2_provider.estimate_gas(tx.clone()).await?;
+    assert!(gas > 10_000_000 && gas <= RPC_GAS_CAP as u64);
     tracing::info!("Estimated gas: {gas}");
 
     let receipt = tester
@@ -251,6 +257,35 @@ async fn estimate_gas_with_high_prices(env: TestEnvironment) -> anyhow::Result<(
         .await?;
     tracing::info!("Got receipt, gas used: {}", receipt.gas_used);
 
+    Ok(())
+}
+
+#[test_multisetup([CURRENT_TO_L1])]
+async fn estimate_gas_cannot_bypass_rpc_cap(env: TestEnvironment) -> anyhow::Result<()> {
+    let mut config = env.default_config().await?;
+    config.fee_config = high_price_estimation_fees();
+    config.rpc_config.estimate_gas_pubdata_price_factor = 1.0;
+    let cap = config.rpc_config.eth_call_gas as u64;
+    assert_eq!(cap, 10_000_000);
+    let tester = env.launch(config).await?;
+
+    for requested in [None, Some(cap), Some(cap + 1), Some(u64::MAX)] {
+        let mut tx = TransactionRequest::default()
+            .to(address!("0xa5d85D1D865F89a23A95d4F5F74850f289Dbc5f9"))
+            .value(U256::ONE);
+        tx.gas = requested;
+        let error = tester
+            .l2_provider
+            .estimate_gas(tx)
+            .await
+            .expect_err("caller gas must not raise the configured simulation ceiling");
+        assert!(
+            error
+                .to_string()
+                .contains("OutOfNativeResourcesDuringValidation"),
+            "requested={requested:?}: {error}"
+        );
+    }
     Ok(())
 }
 
