@@ -360,6 +360,25 @@ async fn wait_for_proof(
 #[test_multisetup([CURRENT_TO_L1])]
 #[tracing::instrument]
 async fn get_storage_proof(tester: Tester) -> anyhow::Result<()> {
+    // Missing batches must not bypass request admission or turn an over-limit request into null.
+    for count in [0, 1, 256] {
+        assert!(
+            tester
+                .l2_zk_provider
+                .get_storage_proof(Address::ZERO, vec![B256::ZERO; count], u64::MAX)
+                .await?
+                .is_none()
+        );
+    }
+    let error = tester
+        .l2_zk_provider
+        .get_storage_proof(Address::ZERO, vec![B256::ZERO; 257], u64::MAX)
+        .await
+        .expect_err("total keys must be checked before batch access");
+    let response = error.as_error_resp().expect("JSON-RPC rejection");
+    assert_eq!(response.code, -32602);
+    assert!(response.message.contains("maximum is 256"));
+
     let bridgehub_address = tester.l2_zk_provider.get_bridgehub_contract().await?;
     tracing::info!(?bridgehub_address);
     let chain_id = tester.l2_provider.get_chain_id().await?;
@@ -461,6 +480,33 @@ async fn get_storage_proof(tester: Tester) -> anyhow::Result<()> {
         storage_view.storage_values,
         [Some(B256::left_padding_from(&[42])), None]
     );
+
+    let repeated_keys = [
+        queried_keys[1],
+        queried_keys[0],
+        queried_keys[1],
+        queried_keys[0],
+    ];
+    let repeated = wait_for_proof(
+        &tester,
+        contract_address,
+        &repeated_keys,
+        increment_batch_number,
+    )
+    .await?;
+    let repeated_view = repeated.verify(contract_address, &repeated_keys)?;
+    assert_eq!(repeated_view.storage_commitment, new_batch_commitment);
+    assert_eq!(
+        repeated_view.storage_values,
+        [
+            None,
+            storage_view.storage_values[0],
+            None,
+            storage_view.storage_values[0]
+        ]
+    );
+    let empty = wait_for_proof(&tester, contract_address, &[], increment_batch_number).await?;
+    assert!(empty.storage_proofs.is_empty());
 
     Ok(())
 }

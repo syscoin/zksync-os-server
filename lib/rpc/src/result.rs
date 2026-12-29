@@ -42,7 +42,16 @@ macro_rules! impl_to_rpc_result {
     };
 }
 
-impl_to_rpc_result!(ZksError);
+impl<Ok> ToRpcResult<Ok, ZksError> for Result<Ok, ZksError> {
+    fn to_rpc_result(self) -> RpcResult<Ok> {
+        self.map_err(|err| match err {
+            ZksError::ProofKeysLimit { .. } => invalid_params_rpc_err(err.to_string()),
+            ZksError::ProofBusy => rpc_error_with_code(RATE_LIMIT_ERROR_CODE, err.to_string()),
+            _ => internal_rpc_err(err.to_string()),
+        })
+    }
+}
+
 impl_to_rpc_result!(UnstableError);
 
 impl<Ok> ToRpcResult<Ok, EthError> for Result<Ok, EthError> {

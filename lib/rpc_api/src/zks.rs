@@ -91,8 +91,11 @@ pub trait ZksApi {
     #[method(name = "batchNumber")]
     fn batch_number(&self) -> RpcResult<u64>;
 
-    #[method(name = "getProof", blocking)]
-    fn get_proof(
+    /// Returns storage proofs for at most 256 keys, counting duplicates.
+    /// Capacity exhaustion returns retryable error -32005.
+    // SYSCOIN: reserve proof capacity before blocking work is scheduled.
+    #[method(name = "getProof")]
+    async fn get_proof(
         &self,
         account: Address,
         keys: Vec<B256>,
