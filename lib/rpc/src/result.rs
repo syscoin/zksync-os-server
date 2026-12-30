@@ -57,9 +57,11 @@ impl_to_rpc_result!(UnstableError);
 impl<Ok> ToRpcResult<Ok, EthError> for Result<Ok, EthError> {
     fn to_rpc_result(self) -> RpcResult<Ok> {
         self.map_err(|err| match err {
-            EthError::BlockNotFound(_)
+            EthError::PageSizeTooLarge { .. }
+            | EthError::BlockNotFound(_)
             | EthError::NonceMaxValue
             | EthError::InvalidRewardPercentiles => invalid_params_rpc_err(err.to_string()),
+            EthError::PageAllocation(_) => internal_rpc_err(err.to_string()),
             EthError::RpcStorage(RpcStorageError::BlockNotFound(_)) => {
                 invalid_params_rpc_err(err.to_string())
             }
