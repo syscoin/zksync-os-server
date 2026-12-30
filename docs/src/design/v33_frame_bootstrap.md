@@ -102,8 +102,8 @@ callbacks. An application that expects the proxy to act on an allowance
 must use a different integration.
 
 Both implementation addresses and all derived proxy addresses change with this
-revision. Recompute the address before funding. Keep the old profile for any
-existing deposits. The registered 5757 deposit replay uses the original
+revision. For launch, derive each address from the current manifest for its
+chain and role before funding. The registered 5757 deposit replay uses the original
 implementation and signed transactions. The reference workflow checks that
 replay separately from new address derivation.
 
@@ -388,8 +388,7 @@ is absent. The `nevm-ordinary-review-v1` manifest follows this convention.
 It retains the zero management tip limit. Setting `accountProfile` to
 `nevm-guardian-v1` opts new accounts into the Guardian implementation.
 This changes the proxy creation code and therefore the funding address
-even with the same salt and initial owner. Retain the original profile
-for access to prior addresses.
+even with the same salt and initial owner.
 
 A protected account pays for queueing before the second signer approves the
 payment. The installed single-key limit bounds the entire fee for that request
