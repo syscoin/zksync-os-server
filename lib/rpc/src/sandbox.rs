@@ -232,55 +232,86 @@ impl FinishedCalls {
     }
 }
 
-// A failed atomic group rolls back earlier successes but keeps their
-// individual success statuses. Native proofs, skipped actions and failures
-// before EVM entry have no call frame, so pair only successful body calls.
-fn mark_atomic_rollbacks(
+// The tracer reports EVM outcomes, while receipts also reflect post-call
+// checks. A failed RequireTrue action can therefore leave a successful CALL
+// root, or no such root if it failed before entry or reverted inside the EVM.
+pub(super) fn mark_atomic_rollbacks(
     roots: &mut [CallFrame],
     frame: &zksync_os_types::FrameEnvelope,
     statuses: impl ExactSizeIterator<Item = u8>,
 ) -> anyhow::Result<()> {
+    // Keep decoding and acceptance in the pinned VM. A pre-upgrade pin
+    // rejects this bit structurally before ever reaching trace reconciliation.
+    const REQUIRE_TRUE: u8 = 0x08;
     let wire = FrameTransaction::decode(frame.raw())
         .map_err(|_| anyhow::anyhow!("invalid Frame during replay"))?;
     anyhow::ensure!(
         wire.frames().len() == statuses.len(),
         "Frame receipt length mismatch"
     );
-    let mut calls = roots
-        .iter_mut()
-        .filter(|c| c.typ == "CALL" && c.error.is_none());
-    let mut pending = Vec::<&mut CallFrame>::new();
+    let mut actions = Vec::new();
+    let mut group_start = 0;
     for (action, status) in wire.frames().zip(statuses) {
         let joins_next = action.flags & ATOMIC_BATCH != 0;
-        if status == Status::Failed as u8 {
-            for prior in pending.drain(..) {
-                prior.error = Some("atomic batch reverted".into());
+        let failed = status == Status::Failed as u8;
+        if failed {
+            for (_, _, error) in &mut actions[group_start..] {
+                *error = Some("atomic batch reverted");
             }
-        } else if status == Status::Success as u8
-            && matches!(action.mode, FrameMode::Default | FrameMode::Sender)
+        }
+        if matches!(action.mode, FrameMode::Default | FrameMode::Sender)
+            && (status == Status::Success as u8 || (failed && action.flags & REQUIRE_TRUE != 0))
         {
-            let call = calls
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("missing Frame body call"))?;
-            let target = action
-                .target
-                .map(|a| Address::from(*a))
-                .unwrap_or(frame.claimed_sender());
-            anyhow::ensure!(
-                call.to == Some(target)
-                    && call.input.as_ref() == action.data
-                    && call.value == Some(action.value),
-                "Frame body call differs from replay"
-            );
-            if joins_next {
-                pending.push(call);
-            }
+            actions.push((action, failed, failed.then_some("Frame RequireTrue failed")));
         }
         if !joins_next {
-            pending.clear();
+            group_start = actions.len();
         }
     }
-    anyhow::ensure!(calls.next().is_none(), "extra Frame body call");
+
+    let mut calls: Vec<_> = roots
+        .iter_mut()
+        .filter(|c| c.typ == "CALL" && c.error.is_none())
+        .collect();
+    anyhow::ensure!(calls.len() <= actions.len(), "extra Frame body call");
+    // Repeated calls can have identical target, value and calldata. Count
+    // possible suffix alignments (capped at two) rather than greedily assigning
+    // a later unflagged success to an earlier failed check. At most 64 frames.
+    let mut ways = vec![vec![0u8; calls.len() + 1]; actions.len() + 1];
+    ways[actions.len()][calls.len()] = 1;
+    let abi_true = B256::with_last_byte(1);
+    for (i, (action, optional, _)) in actions.iter().enumerate().rev() {
+        let target = action
+            .target
+            .map(|a| Address::from(*a))
+            .unwrap_or(frame.claimed_sender());
+        for j in 0..=calls.len() {
+            let skip = if *optional { ways[i + 1][j] } else { 0 };
+            let take = if let Some(call) = calls.get(j)
+                && ways[i + 1][j + 1] != 0
+                && call.to == Some(target)
+                && call.value == Some(action.value)
+                && call.input.as_ref() == action.data
+                && (action.flags & REQUIRE_TRUE == 0
+                    || (call.output.as_ref().map(AsRef::as_ref) == Some(abi_true.as_slice()))
+                        != *optional)
+            {
+                ways[i + 1][j + 1]
+            } else {
+                0
+            };
+            ways[i][j] = (skip + take).min(2);
+        }
+    }
+    anyhow::ensure!(ways[0][0] == 1, "missing or ambiguous Frame body call");
+    let mut j = 0;
+    for (i, (_, optional, error)) in actions.into_iter().enumerate() {
+        if optional && ways[i + 1][j] != 0 {
+            continue;
+        }
+        calls[j].error = error.map(str::to_owned);
+        j += 1;
+    }
     Ok(())
 }
 

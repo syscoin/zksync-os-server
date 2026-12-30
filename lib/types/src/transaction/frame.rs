@@ -333,6 +333,100 @@ mod tests {
     use crate::{L2Envelope, ZkEnvelope, ZksyncOsEncode};
     use alloy::consensus::transaction::SignerRecoverable;
     use zksync_os_interface::traits::EncodedTx;
+
+    // Structural vector without proofs. The first action stands alone, the
+    // next three form an atomic group, and the last repeats the checked call
+    // without RequireTrue. None of these cases supplies an admission witness.
+    fn require_true_wire() -> Vec<u8> {
+        alloy::hex::decode(include_str!("../../tests/fixtures/require-true.hex").trim()).unwrap()
+    }
+
+    #[test]
+    fn require_true_flag_is_signed_and_changes_identity() {
+        let mut raw = require_true_wire();
+        let frame = FrameTransaction::decode(&raw).unwrap();
+        assert_eq!(frame.frames().nth(2).unwrap().flags, 0x0c);
+        let signature = B256::from(frame.signature_hash());
+        let id = B256::from(frame.transaction_hash());
+        // Independently generated from ethers.encodeRlp and keccak256.
+        assert_eq!(
+            signature,
+            alloy::primitives::b256!(
+                "2985a00f50302317c85adf3c3033d159af1a0100f0071428fc6394ffd7a4647f"
+            )
+        );
+        assert_eq!(
+            id,
+            alloy::primitives::b256!(
+                "e674670e58519f41ef0b3a2422bf504b861ef8dda550c8260da4a648d1b75dba"
+            )
+        );
+        assert_eq!(raw[55], 0x0c);
+        raw[55] = 0x04;
+        let unflagged = FrameEnvelope::parse_general(raw.into()).unwrap();
+        assert_ne!(signature, unflagged.signing_hash);
+        assert_ne!(id, unflagged.id);
+    }
+
+    #[test]
+    fn require_true_rejects_unsupported_envelopes() {
+        let mut raw = require_true_wire();
+        // Keep the ordinary control valid while varying a single field.
+        raw[55] = 0x04;
+        assert!(FrameEnvelope::parse_general(raw.clone().into()).is_ok());
+        // RequireTrue on a self-call without an explicit target.
+        raw[33] = 0x08;
+        assert!(FrameEnvelope::parse_general(raw.clone().into()).is_err());
+        raw[33] = 0x80;
+        for flags in [0x09, 0x0a, 0x0b, 0x0d, 0x18] {
+            raw[55] = flags;
+            assert!(FrameEnvelope::parse_general(raw.clone().into()).is_err());
+        }
+        raw[44] = 0x80;
+        raw[55] = 0x08;
+        raw[82] = 0x80;
+        for mode in [0x80, 0x01, 0x03] {
+            raw[54] = mode;
+            assert!(FrameEnvelope::parse_general(raw.clone().into()).is_err());
+        }
+        raw[54] = 0x02;
+        raw[57..77].fill(0x11);
+        assert!(FrameEnvelope::parse_general(raw.into()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the pre-release v33 RequireTrue OS checkout"]
+    fn require_true_survives_rpc_wire_storage_and_fee_projection() {
+        for flags in [0x08, 0x0c] {
+            let mut raw = require_true_wire();
+            if flags == 0x08 {
+                raw[44] = 0x80;
+            }
+            raw[55] = flags;
+            let frame = FrameEnvelope::parse_general(raw.clone().into()).unwrap();
+            let json = serde_json::to_value(&frame).unwrap();
+            assert_eq!(json["frames"][2]["flags"], format!("0x{flags:x}"));
+            assert_eq!(json["frames"][2]["value"], "0x9");
+            assert_eq!(frame.value(), U256::from(18));
+            assert_eq!(
+                serde_json::from_value::<FrameEnvelope>(json).unwrap(),
+                frame
+            );
+            let mut control = raw.clone();
+            control[55] = if flags == 8 { 0x80 } else { 4 };
+            let other = FrameEnvelope::parse_general(control.into()).unwrap();
+            assert_eq!(frame.gas_limit(), other.gas_limit());
+            assert_eq!(frame.charged_fee(1, 50000), other.charged_fee(1, 50000));
+            let id = frame.id;
+            let tx = ZkEnvelope::L2(L2Envelope::Frame(frame))
+                .try_into_recovered()
+                .unwrap();
+            let restored = crate::ZkTransaction::from_storage_bytes(&tx.storage_bytes()).unwrap();
+            assert_eq!(restored.hash(), &id);
+            assert_eq!(restored.inner.encoded_2718(), raw);
+        }
+    }
+
     #[test]
     fn exact_final_fee_preserves_tight_cap_and_nonintegral_average() {
         use alloy::rlp::PayloadView;
