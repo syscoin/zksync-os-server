@@ -4,6 +4,7 @@ use crate::log_proof_utils::{
     MessageRootProofExtension, assemble_log_proof, build_message_root_proof_extension,
 };
 use crate::result::ToRpcResult;
+use crate::storage_proof::{StorageProofKeys, StorageProofLimiter};
 use crate::{EthCallHandler, ReadRpcStorage};
 use alloy::primitives::{Address, B256, BlockNumber, TxHash, U64, U256, keccak256};
 use alloy::providers::DynProvider;
@@ -22,11 +23,11 @@ use zksync_os_batch_types::chain_batch_root::{
 use zksync_os_contract_interface::IBridgehub;
 use zksync_os_genesis::{GenesisInput, GenesisInputSource};
 use zksync_os_interface::traits::ReadStorage;
-use zksync_os_merkle_tree_api::flat::StorageSlotProof;
+use zksync_os_merkle_tree_api::MAX_TREE_DEPTH;
 use zksync_os_mini_merkle_tree::MiniMerkleTree;
 use zksync_os_rpc_api::{
     types::{
-        AddressScopedKey, BatchStorageProof, BlockMetadata, ImtEndTimeoutAnchor, ImtInclusionProof,
+        BatchStorageProof, BlockMetadata, ImtEndTimeoutAnchor, ImtInclusionProof,
         ImtInclusionResponse, ImtLeaf, ImtProof, L1VerificationData, L2ToL1LogProof,
         LogProofTarget, StateCommitmentPreimage,
     },
@@ -133,6 +134,7 @@ fn checked_imt_proof(
     })
 }
 
+#[derive(Clone)]
 pub struct ZksNamespace<RpcStorage> {
     bridgehub_address: Address,
     bytecode_supplier_address: Address,
@@ -142,6 +144,7 @@ pub struct ZksNamespace<RpcStorage> {
     /// Queries the deployed L1 MessageRoot when an interop proof needs its aggregation segments.
     l1_provider: DynProvider,
     commitment_tree_reader: Arc<InteropCommitmentTreeReader<RpcStorage>>,
+    proof_limiter: StorageProofLimiter,
 }
 
 impl<RpcStorage> ZksNamespace<RpcStorage> {
@@ -163,6 +166,7 @@ impl<RpcStorage> ZksNamespace<RpcStorage> {
             l2_chain_id,
             l1_provider,
             commitment_tree_reader: Arc::new(InteropCommitmentTreeReader::new(eth_call_handler)),
+            proof_limiter: StorageProofLimiter::default(),
         }
     }
 }
@@ -315,6 +319,7 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
         keys: &[B256],
         batch_number: u64,
     ) -> ZksResult<Option<BatchStorageProof>> {
+        let keys = StorageProofKeys::new(keys)?;
         let Some(batch) = self.storage.batch().get_batch_by_number(batch_number)? else {
             return Ok(None);
         };
@@ -354,33 +359,21 @@ impl<RpcStorage: ReadRpcStorage> ZksNamespace<RpcStorage> {
             B256::from_slice(&blocks_hasher.finalize())
         };
 
-        let address_for_keys = B160::from_be_bytes(address.into_array());
-        let flat_keys: Vec<_> = keys
-            .iter()
-            .map(|account_key| {
-                let flat_key = derive_flat_storage_key(&address_for_keys, &account_key.0.into());
-                B256::new(flat_key.as_u8_array())
-            })
-            .collect();
+        let flat_keys = keys.flat_keys(address);
+        let tree = self.storage.tree();
+        if tree.tree_depth() > MAX_TREE_DEPTH {
+            return Err(anyhow::anyhow!(
+                "storage tree depth exceeds the supported proof resource bound"
+            )
+            .into());
+        }
         // We query tree version by the *block* number because the tree is updated on each block,
         // rather than once per batch.
-        let Some((flat_proofs, tree_output)) = self
-            .storage
-            .tree()
-            .prove_flat(last_block_number, &flat_keys)?
+        let Some((flat_proofs, tree_output)) = tree.prove_flat(last_block_number, &flat_keys)?
         else {
             return Ok(None);
         };
-
-        // Swap flat keys in the proofs back to address-scoped keys
-        let storage_proofs: Vec<_> = flat_proofs
-            .into_iter()
-            .zip(keys)
-            .map(|(proof, &key)| StorageSlotProof {
-                key: AddressScopedKey(key),
-                proof: proof.proof,
-            })
-            .collect();
+        let storage_proofs = keys.expand(flat_proofs)?;
 
         let state_commitment_preimage = StateCommitmentPreimage {
             next_free_slot: U64::from(tree_output.leaf_count),
@@ -730,13 +723,18 @@ impl<RpcStorage: ReadRpcStorage> ZksApiServer for ZksNamespace<RpcStorage> {
         Ok(self.storage.batch().latest_batch())
     }
 
-    fn get_proof(
+    async fn get_proof(
         &self,
         account: Address,
         keys: Vec<B256>,
         batch_number: u64,
     ) -> RpcResult<Option<BatchStorageProof>> {
-        self.get_proof_impl(account, &keys, batch_number)
+        let namespace = self.clone();
+        self.proof_limiter
+            .run(keys.len(), move || {
+                namespace.get_proof_impl(account, &keys, batch_number)
+            })
+            .await
             .to_rpc_result()
     }
 
@@ -778,6 +776,11 @@ pub type ZksResult<Ok> = Result<Ok, ZksError>;
 /// General `zks` namespace errors
 #[derive(Debug, thiserror::Error)]
 pub enum ZksError {
+    #[error("storage proof requested {requested} keys; maximum is {limit} (including duplicates)")]
+    ProofKeysLimit { requested: usize, limit: usize },
+    #[error("storage proof capacity is exhausted; retry later")]
+    ProofBusy,
+
     /// Historical block could not be found on this node (e.g., pruned).
     #[error("historical block {0} is not available")]
     BlockNotAvailable(BlockNumber),
