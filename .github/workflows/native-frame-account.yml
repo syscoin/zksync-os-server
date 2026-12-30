@@ -84,7 +84,9 @@ jobs:
           ref: 8194f315df9a267c0f589e6c69e3622f118f2b83
           path: profile-wallet
           persist-credentials: false
-          sparse-checkout: source/wallet
+          sparse-checkout: |
+            scripts/shrincs-dev
+            source/wallet
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: syscoin/go-ethereum
@@ -118,17 +120,24 @@ jobs:
           NODE
           yarn --cwd "$deps" install --frozen-lockfile --ignore-scripts --non-interactive
           ln -s "$deps/node_modules" reference-wallet/node_modules
+          ln -s "$deps/node_modules" profile-wallet/node_modules
           "$EELS_PYTHON" contracts/test/eels/run.py --emit-template "$SOLC" > "$RUNNER_TEMP/account-template.hex"
           hash=$(cast keccak "$(cat "$RUNNER_TEMP/account-template.hex")")
-          python3 contracts/frame-bootstrap.py --solc "$SOLC" > "$RUNNER_TEMP/frame-bootstrap.json"
+          python3 contracts/frame-bootstrap.py --chain-id 5757 --profile shared --solc "$SOLC" > "$RUNNER_TEMP/frame-bootstrap.json"
+          python3 contracts/frame-bootstrap.py --solc "$SOLC" | cmp - "$RUNNER_TEMP/frame-bootstrap.json"
           test "$(jq -r '.perAccount.frameAccount.initCodePrefix' "$RUNNER_TEMP/frame-bootstrap.json")" = "$(cat "$RUNNER_TEMP/account-template.hex")"
           echo "addf957cfa297fac8ea5748f9eb3877c404e806b25c5a6eb706e7fdabbf00eb8  $RUNNER_TEMP/frame-bootstrap.json" | sha256sum --check
           for chain in 57 5700; do
-            python3 contracts/frame-bootstrap.py --chain-id "$chain" --solc "$SOLC" > "$RUNNER_TEMP/nevm-$chain.json"
+            python3 contracts/frame-bootstrap.py --chain-id "$chain" --profile ordinary --solc "$SOLC" > "$RUNNER_TEMP/nevm-ordinary-$chain.json"
+            python3 contracts/frame-bootstrap.py --chain-id "$chain" --profile guardian --solc "$SOLC" > "$RUNNER_TEMP/nevm-$chain.json"
+            python3 contracts/frame-bootstrap.py --chain-id "$chain" --solc "$SOLC" | cmp - "$RUNNER_TEMP/nevm-$chain.json"
           done
+          echo "421888a689cea049f411131cdf05484c356aa09839106d19a9e426b60c84d608  $RUNNER_TEMP/nevm-ordinary-57.json" | sha256sum --check
+          echo "e9da321284f4a3aaed744e1002e44293219100e26e116f0eb07176addf4aac0a  $RUNNER_TEMP/nevm-ordinary-5700.json" | sha256sum --check
           echo "0294682c518c83dd53d2b3f8ba70b228ef493fbc9950d32dc9f5bf7e0f8031c5  $RUNNER_TEMP/nevm-57.json" | sha256sum --check
           echo "dbbde3abddae395dd54dcc4b5fcfef1263b22f91ef446569a3452f6e1d28865d  $RUNNER_TEMP/nevm-5700.json" | sha256sum --check
           node contracts/test/check-nevm-guardian.mjs "$RUNNER_TEMP" profile-wallet
+          node contracts/test/check-frame-profiles.mjs "$RUNNER_TEMP" profile-wallet
           FRAME_MESSAGE_VECTOR=$(node reference-wallet/scripts/shrincs-dev/eip8141-message-fixture.mjs)
           test -n "$FRAME_MESSAGE_VECTOR"
           export FRAME_MESSAGE_VECTOR
