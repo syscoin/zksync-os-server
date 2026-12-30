@@ -1006,9 +1006,9 @@ mod tests {
             &alloy::primitives::hex!(
                 "06f86c82167dc08094" "1111111111111111111111111111111111111111" "f848"
                 "ca028080c482c350808080"
-                "ce020480c482c35080808479430cff"
+                "ce020480c482c3508080844e9b1d08"
                 "de0204942222222222222222222222222222222222222222c482c350808080"
-                "ce028080c482c35080808479430cff"
+                "ce028080c482c3508080844e9b1d08"
                 "c684ffffffff80c0"
             ),
         ))
@@ -1023,9 +1023,9 @@ mod tests {
         };
         let mut calls = [
             call(sender, Bytes::new()),
-            call(sender, Bytes::from_static(&[0x79, 0x43, 0x0c, 0xff])),
+            call(sender, Bytes::from_static(&[0x4e, 0x9b, 0x1d, 0x08])),
             call(Address::repeat_byte(0x22), Bytes::new()),
-            call(sender, Bytes::from_static(&[0x79, 0x43, 0x0c, 0xff])),
+            call(sender, Bytes::from_static(&[0x4e, 0x9b, 0x1d, 0x08])),
         ];
         // The token CALL itself succeeded with false. Its caller reverted.
         let token = CallFrame {
