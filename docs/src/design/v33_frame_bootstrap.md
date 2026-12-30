@@ -2,14 +2,36 @@
 
 This is the wallet-account bootstrap inventory for zkSYS **5757**, settling directly on NEVM **57**. It does not change the genesis overlay, proof parameters, settlement/deposit contracts, protocol-owned predeploys, or legacy networks. It is not a deployment receipt.
 
-With the compiler and Foundry pinned by the Native frame account workflow, generate the offline review manifest:
+Use the compiler and Foundry pinned by the Native frame account workflow to
+generate the five offline review manifests. Select the chain and account
+profile together before deriving a funding address.
 
 ```sh
-python3 contracts/frame-bootstrap.py --solc /path/to/solc-0.8.28 > frame-bootstrap.json
+solc=/path/to/solc-0.8.28
+python3 contracts/frame-bootstrap.py --solc "$solc" --chain-id 5757 --profile shared > frame-bootstrap.json
+for chain in 57 5700; do
+  python3 contracts/frame-bootstrap.py --solc "$solc" --chain-id "$chain" --profile ordinary > "nevm-ordinary-$chain.json"
+  python3 contracts/frame-bootstrap.py --solc "$solc" --chain-id "$chain" --profile guardian > "nevm-$chain.json"
+done
 ```
 
-Check the manifest SHA-256 against `.github/workflows/native-frame-account.yml`.
-The compact candidate derives implementation `0xdeef7ecc03f37e06cdd4535bafcb9a62ea070797`.
+Check each SHA-256 against `.github/workflows/native-frame-account.yml`.
+Omitting both options still selects 5757 shared. For compatibility, omitting
+`--profile` on 57 or 5700 still generates the Guardian manifest.
+
+| Chain IDs | Profile | Implementation |
+| --- | --- | --- |
+| 5757 | shared | `0xdeef7ecc03f37e06cdd4535bafcb9a62ea070797` |
+| 57 and 5700 | ordinary | `0xdeef7ecc03f37e06cdd4535bafcb9a62ea070797` |
+| 57 and 5700 | guardian | `0x53a368f6e7aaa269d4338be64f25e81cc3d66a8b` |
+
+The ordinary NEVM profiles share implementation and proxy bytecode with
+5757. Each manifest carries its own execution chain ID, which enters the
+initial owner commitment. Only the 5757 manifest includes `settlementChainId`.
+CI checks the pinned Pali profile selection and all five predicted proxy
+addresses offline with one synthetic owner and deployment salt. These
+test addresses must never receive funds.
+
 The recovery creation prefix before constructor arguments has Keccak-256
 `0x4268f0a4914164960e8c655b0a4e8d5bce8421b43299f5dbbf2ae9cac126194e`.
 
@@ -359,14 +381,15 @@ has its own entry. `estimatedFeeCount` counts historical gas-product estimates
 across all entries. A missing transaction body with no recorded charge
 also counts as an estimate in the unknown group.
 
-## Separate NEVM Guardian profile
+## NEVM account selection
 
-The opt-in `nevm-guardian-v1` implementation applies to new NEVM accounts.
-Generate a review manifest with `python3 contracts/frame-bootstrap.py --chain-id 57`
-or `--chain-id 5700`. Both use implementation
-`0x53a368f6e7aaa269d4338be64f25e81cc3d66a8b`. This changes the proxy creation
-code and therefore the funding address even with the same salt and initial
-owner. Retain the original profile for access to prior addresses. The NEVM tip cap applies only to the separate NEVM Guardian profile.
+On NEVM, Pali selects the ordinary implementation when `accountProfile`
+is absent. The `nevm-ordinary-review-v1` manifest follows this convention.
+It retains the zero management tip limit. Setting `accountProfile` to
+`nevm-guardian-v1` opts new accounts into the Guardian implementation.
+This changes the proxy creation code and therefore the funding address
+even with the same salt and initial owner. Retain the original profile
+for access to prior addresses.
 
 A protected account pays for queueing before the second signer approves the
 payment. The installed single-key limit bounds the entire fee for that request

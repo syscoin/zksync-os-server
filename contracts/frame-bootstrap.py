@@ -25,10 +25,10 @@ def keccak(cast, value):
     return bytes.fromhex(result[2:])
 
 
-def compile_evm(solc, relative_path, *, nevm=False):
+def compile_evm(solc, relative_path, *, nevm_guardian=False):
     source = ROOT / relative_path
     content = source.read_text()
-    if nevm:
+    if nevm_guardian:
         # Strict Yul has no compiler defines. Specialize one constant only,
         # leaving the zkSYS deployment and its CREATE2 addresses unchanged.
         marker = "let nevmManagementTipCap := 0"
@@ -68,7 +68,18 @@ def main():
     parser.add_argument("--solc", default="solc")
     parser.add_argument("--cast", default="cast")
     parser.add_argument("--chain-id", type=int, choices=(5757, 57, 5700), default=5757)
+    parser.add_argument(
+        "--profile", choices=("ordinary", "guardian", "shared"),
+        help="NEVM ordinary or guardian (default), zkSYS shared only (default)",
+    )
     args = parser.parse_args()
+    nevm = args.chain_id in (57, 5700)
+    profile = args.profile or ("guardian" if nevm else "shared")
+    if nevm and profile == "shared":
+        parser.error("NEVM requires --profile ordinary or guardian")
+    if not nevm and profile != "shared":
+        parser.error("zkSYS requires --profile shared")
+
     compiler = subprocess.check_output([args.solc, "--version"], text=True)
     if not any(line.startswith("Version: 0.8.28+commit.7893614a.") for line in compiler.splitlines()):
         parser.error("the reference Solidity compiler 0.8.28+commit.7893614a is required")
@@ -76,8 +87,9 @@ def main():
     def k(value):
         return keccak(args.cast, value)
 
-    nevm = args.chain_id in (57, 5700)
-    impl, runtime = compile_evm(args.solc, "yul/pali/PaliFrameAccount.yul", nevm=nevm)
+    impl, runtime = compile_evm(
+        args.solc, "yul/pali/PaliFrameAccount.yul", nevm_guardian=profile == "guardian"
+    )
     proxy, _ = compile_evm(args.solc, "yul/pali/PaliFrameAccountProxy.yul")
     recovery, _ = compile_evm(args.solc, "src/pali/PaliFrameRecovery.sol")
     if not runtime:
@@ -87,16 +99,25 @@ def main():
     runtime_hash = k(runtime)
     template = proxy + impl_address.rjust(32, b"\x00") + runtime_hash
 
+    # Ordinary NEVM uses the same code as zkSYS. Pali selects it by absence
+    # of accountProfile, and only zkSYS has a settlement chain.
+    if profile == "guardian":
+        metadata = {
+            "accountProfile": "nevm-guardian-v1",
+            "maxManagementTipWeiPerGas": NEVM_MANAGEMENT_TIP_CAP,
+        }
+    elif profile == "ordinary":
+        metadata = {"maxManagementTipWeiPerGas": 0}
+    else:
+        metadata = {"settlementChainId": 57}
+
     # This is wallet infrastructure only. The separately reviewed protocol
     # genesis, verifier and settlement contracts are NOT generated here.
     print(json.dumps({
-        "schema": "nevm-guardian-review-v1" if nevm else "zksys-v33-frame-bootstrap-review-v1",
+        "schema": f"nevm-{profile}-review-v1" if nevm else "zksys-v33-frame-bootstrap-review-v1",
         "deploymentAuthorized": False,
         "chainId": args.chain_id,
-        **({
-            "accountProfile": "nevm-guardian-v1",
-            "maxManagementTipWeiPerGas": NEVM_MANAGEMENT_TIP_CAP,
-        } if nevm else {"settlementChainId": 57}),
+        **metadata,
         "prerequisites": {
             "create2Factory": {"address": h(FACTORY), "runtimeHash": h(k(FACTORY_CODE))},
             "nativeShrincsProofVerifier": "0x0000000000000000000000000000000000000102",
