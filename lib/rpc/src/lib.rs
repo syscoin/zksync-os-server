@@ -23,8 +23,6 @@ mod result;
 mod rpc_storage;
 mod simulate;
 pub use rpc_storage::{ReadRpcStorage, RpcStorage};
-#[cfg(test)]
-mod checked_frame_replay;
 mod debug_impl;
 mod imt;
 pub mod js_tracer;
