@@ -1016,11 +1016,13 @@ pub struct RpcConfig {
     #[config(default_t = "0.0.0.0:3050".into())]
     pub address: String,
 
-    /// Gas limit of transactions executed via eth_call
+    /// SYSCOIN: maximum gas per simulated call, including explicit gas and estimates.
     #[config(default_t = 10000000)]
     pub eth_call_gas: usize,
 
-    /// Maximum execution time of a single JS tracer run
+    /// SYSCOIN: retained for internal JavaScript tracer tests. Custom JavaScript
+    /// tracers are disabled on RPC; these limits do not make that execution safe.
+    /// Cooperative execution deadline for the internal tracer.
     #[config(default_t = 10 * TimeUnit::Seconds)]
     pub js_tracer_timeout: Duration,
 

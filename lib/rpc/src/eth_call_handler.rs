@@ -43,6 +43,8 @@ pub struct EthCallHandler<RpcStorage> {
     pub(crate) config: RpcConfig,
     pub(crate) storage: RpcStorage,
     pub(crate) chain_id: u64,
+    // SYSCOIN: all HTTP, WS and debug clones share the same VM work limit.
+    simulation_slots: std::sync::Arc<tokio::sync::Semaphore>,
     /// Last block context constructed by sequencer but not necessarily executed yet.
     last_constructed_block_context: watch::Receiver<Option<BlockContext>>,
     /// Optional policy client. When set, `eth_call` and `eth_estimateGas`
@@ -138,7 +140,25 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
             chain_id,
             last_constructed_block_context,
             policy_client,
+            simulation_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(1, usize::from),
+            )),
         }
+    }
+
+    // SYSCOIN: never queue a blocking worker behind another simulation. Hold
+    // admission until the VM returns, including when the RPC client disconnects.
+    pub(crate) fn reserve_simulation(
+        &self,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, EthCallError> {
+        self.simulation_slots
+            .try_acquire()
+            .map_err(|_| EthCallError::SimulationBusy)
+    }
+
+    pub(crate) fn simulation_gas(&self, requested: Option<u64>) -> u64 {
+        let ceiling = self.config.eth_call_gas as u64;
+        requested.unwrap_or(ceiling).min(ceiling)
     }
 
     pub(crate) fn create_tx_from_request(
@@ -211,7 +231,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
                     hash: B256::ZERO,
                     initiator: from,
                     to: to.into_to().unwrap_or_default(),
-                    gas_limit: request.gas.unwrap_or(self.config.eth_call_gas as u64),
+                    gas_limit,
                     gas_per_pubdata_byte_limit: REQUIRED_L1_TO_L2_GAS_PER_PUBDATA_BYTE,
                     max_fee_per_gas: gas_price,
                     max_priority_fee_per_gas: max_priority_fee_per_gas.unwrap_or_default(),
@@ -313,7 +333,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
 
     fn prepare_execution_env(
         &self,
-        request: TransactionRequest,
+        mut request: TransactionRequest,
         block: Option<BlockId>,
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> Result<ExecutionEnv, EthCallError> {
@@ -322,6 +342,9 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         }
 
         let block_context = self.resolve_block_context(block)?;
+        // SYSCOIN: apply the cap before constructing either L1 or L2 envelopes.
+        // eth_fillTransaction uses the same builder without executing a call.
+        request.gas = Some(self.simulation_gas(request.gas));
         let transaction = self.create_tx_from_request(request, &block_context, false)?;
 
         Ok(ExecutionEnv {
@@ -337,6 +360,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> Result<Bytes, EthCallError> {
+        let _permit = self.reserve_simulation()?;
         let mut execution_env = self.prepare_execution_env(request, block, block_overrides)?;
         execution_env.block_context.eip1559_basefee = U256::from(0);
 
@@ -390,6 +414,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> Result<GethTrace, EthCallError> {
+        let _permit = self.reserve_simulation()?;
         let execution_env = self.prepare_execution_env(request, block, block_overrides)?;
         let storage_view = self
             .storage
@@ -421,6 +446,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> Result<JsonValue, EthCallError> {
+        let _permit = self.reserve_simulation()?;
         let execution_env = self.prepare_execution_env(request, block, block_overrides)?;
         let storage_view = self
             .storage
@@ -490,6 +516,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         block: Option<BlockId>,
         state_override: Option<StateOverride>,
     ) -> Result<U256, EthCallError> {
+        let _permit = self.reserve_simulation()?;
         if self.chain_id == zk_os_api_0_5_6::frame_profile::ZKSYS_CHAIN_ID
             && estimate_tank::priced(&request)
         {
@@ -520,7 +547,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         storage_view: &mut V,
     ) -> Result<ZkTransaction, EthCallError> {
         let block_gas_limit = block_context.gas_limit;
-        let mut highest_gas_limit = request.gas.unwrap_or(block_gas_limit).min(block_gas_limit);
+        let mut highest_gas_limit = self.simulation_gas(request.gas).min(block_gas_limit);
 
         let effective_gas_price = request
             .gas_price
@@ -774,6 +801,8 @@ fn max_gas_from_balance<V: ViewState>(
 /// Error types returned by `eth_call` implementation
 #[derive(Debug, thiserror::Error)]
 pub enum EthCallError {
+    #[error("RPC simulation capacity reached")]
+    SimulationBusy,
     /// Policy service rejected the simulation request at the RPC admit
     /// boundary.
     #[error("simulation denied by policy service")]

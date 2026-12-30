@@ -75,10 +75,12 @@ pub struct RpcConfig {
     /// JSON-RPC address to listen on. Only http is currently supported.
     pub address: String,
 
-    /// Gas limit of transactions executed via eth_call
+    /// SYSCOIN: maximum gas per simulated call, including explicit gas and estimates.
     pub eth_call_gas: usize,
 
-    /// Maximum execution time of a single JS tracer run
+    /// SYSCOIN: retained for internal JavaScript tracer tests. Custom JavaScript
+    /// tracers are disabled on RPC; these limits do not make that execution safe.
+    /// Cooperative execution deadline for the internal tracer.
     pub js_tracer_timeout: Duration,
 
     /// Maximum memory growth (in bytes) allowed during a single JS tracer run, measured via

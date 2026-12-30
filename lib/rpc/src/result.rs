@@ -64,7 +64,8 @@ impl<Ok> ToRpcResult<Ok, EthError> for Result<Ok, EthError> {
 impl<Ok> ToRpcResult<Ok, DebugError> for Result<Ok, DebugError> {
     fn to_rpc_result(self) -> RpcResult<Ok> {
         self.map_err(|err| match err {
-            DebugError::UnsupportedDefaultTracer
+            DebugError::CustomTracerDisabled
+            | DebugError::UnsupportedDefaultTracer
             | DebugError::UnsupportedTracer(_)
             | DebugError::UnsupportedTxIndex
             | DebugError::InvalidTracerConfig
@@ -124,6 +125,9 @@ impl<Ok> ToRpcResult<Ok, EthFilterError> for Result<Ok, EthFilterError> {
 impl<Ok> ToRpcResult<Ok, EthCallError> for Result<Ok, EthCallError> {
     fn to_rpc_result(self) -> RpcResult<Ok> {
         self.map_err(|err| match err {
+            EthCallError::SimulationBusy => {
+                rpc_error_with_code(RATE_LIMIT_ERROR_CODE, err.to_string())
+            }
             EthCallError::Revert(revert) => rpc_err(
                 EthRpcErrorCode::ExecutionError.code(),
                 revert.to_string(),
@@ -334,5 +338,29 @@ impl fmt::Display for RevertError {
             write!(f, ": {error}")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod simulation_error_tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_simulation_capacity_is_retryable_for_call_and_debug() {
+        let direct = Err::<(), _>(EthCallError::SimulationBusy)
+            .to_rpc_result()
+            .unwrap_err();
+        let debug = Err::<(), _>(DebugError::Call(EthCallError::SimulationBusy))
+            .to_rpc_result()
+            .unwrap_err();
+        assert_eq!(direct.code(), RATE_LIMIT_ERROR_CODE);
+        assert_eq!(debug, direct);
+        let disabled = Err::<(), _>(DebugError::CustomTracerDisabled)
+            .to_rpc_result()
+            .unwrap_err();
+        assert_eq!(
+            disabled.code(),
+            jsonrpsee::types::error::INVALID_PARAMS_CODE
+        );
     }
 }

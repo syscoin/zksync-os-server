@@ -14,6 +14,20 @@ use std::ops::Range;
 use zksync_os_rpc_api::debug::DebugApiServer;
 use zksync_os_storage_api::{RepositoryError, StateError};
 
+// SYSCOIN: Boa cannot interrupt arbitrary initialization or callbacks. Only
+// dispatch native tracers through RPC, even on an otherwise private listener.
+fn call_tracer(opts: GethDebugTracingOptions) -> DebugResult<CallConfig> {
+    match opts.tracer {
+        Some(GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer)) => opts
+            .tracer_config
+            .into_call_config()
+            .map_err(|_| DebugError::InvalidTracerConfig),
+        Some(GethDebugTracerType::JsTracer(_)) => Err(DebugError::CustomTracerDisabled),
+        Some(other) => Err(DebugError::UnsupportedTracer(other)),
+        None => Err(DebugError::UnsupportedDefaultTracer),
+    }
+}
+
 pub struct DebugNamespace<RpcStorage> {
     storage: RpcStorage,
     eth_call_handler: EthCallHandler<RpcStorage>,
@@ -31,13 +45,9 @@ impl<RpcStorage: ReadRpcStorage> DebugNamespace<RpcStorage> {
         &self,
         block_id: BlockId,
         txs_range: Option<Range<usize>>,
-        opts: Option<GethDebugTracingOptions>,
+        call_config: CallConfig,
     ) -> DebugResult<Vec<TraceResult>> {
-        let opts = opts.unwrap_or_default();
-        let Some(tracer) = opts.tracer else {
-            return Err(DebugError::UnsupportedDefaultTracer);
-        };
-
+        let _permit = self.eth_call_handler.reserve_simulation()?;
         let Some(block) = self.storage.get_block_by_id(block_id)? else {
             return Err(DebugError::BlockNotFound);
         };
@@ -68,53 +78,18 @@ impl<RpcStorage: ReadRpcStorage> DebugNamespace<RpcStorage> {
             txs.push(tx);
         }
         let prev_state_view = self.storage.state_view_at(block.number - 1)?;
-        match tracer {
-            GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer) => {
-                let call_config = opts
-                    .tracer_config
-                    .clone()
-                    .into_call_config()
-                    .map_err(|_| DebugError::InvalidTracerConfig)?;
-
-                match sandbox::call_trace(txs, block_context, prev_state_view, call_config) {
-                    Ok(calls) => Ok(calls
-                        .into_iter()
-                        .zip(&block.body.transactions)
-                        .map(|(call, tx_hash)| {
-                            TraceResult::new_success(GethTrace::CallTracer(call), Some(*tx_hash))
-                        })
-                        .collect()),
-                    Err(err) => {
-                        tracing::error!(?err, "Failed to trace transaction");
-                        Err(DebugError::InternalError)
-                    }
-                }
+        match sandbox::call_trace(txs, block_context, prev_state_view, call_config) {
+            Ok(calls) => Ok(calls
+                .into_iter()
+                .zip(&block.body.transactions)
+                .map(|(call, tx_hash)| {
+                    TraceResult::new_success(GethTrace::CallTracer(call), Some(*tx_hash))
+                })
+                .collect()),
+            Err(err) => {
+                tracing::error!(?err, "Failed to trace transaction");
+                Err(DebugError::InternalError)
             }
-            GethDebugTracerType::JsTracer(js) => {
-                let limits = crate::js_tracer::tracer::JsTracerLimits::from_config(
-                    &self.eth_call_handler.config,
-                );
-                match crate::js_tracer::tracer::trace_block(
-                    txs,
-                    block_context,
-                    prev_state_view,
-                    js,
-                    limits,
-                ) {
-                    Ok(outputs) => Ok(outputs
-                        .into_iter()
-                        .zip(&block.body.transactions)
-                        .map(|(value, tx_hash)| {
-                            TraceResult::new_success(GethTrace::JS(value), Some(*tx_hash))
-                        })
-                        .collect()),
-                    Err(err) => {
-                        tracing::error!(?err, "Failed to trace transaction with JS tracer");
-                        Err(DebugError::InternalError)
-                    }
-                }
-            }
-            other => Err(DebugError::UnsupportedTracer(other)),
         }
     }
 
@@ -123,6 +98,7 @@ impl<RpcStorage: ReadRpcStorage> DebugNamespace<RpcStorage> {
         requested_tx_hash: TxHash,
         opts: Option<GethDebugTracingOptions>,
     ) -> DebugResult<GethTrace> {
+        let config = call_tracer(opts.unwrap_or_default())?;
         let Some(tx_meta) = self
             .storage
             .repository()
@@ -135,7 +111,7 @@ impl<RpcStorage: ReadRpcStorage> DebugNamespace<RpcStorage> {
         self.debug_trace_block_by_id_impl(
             block_number.into(),
             Some(0..tx_meta.tx_index_in_block as usize + 1),
-            opts,
+            config,
         )
         // We only need last transaction's traces
         .map(|mut traces| traces.pop().unwrap())
@@ -164,40 +140,14 @@ impl<RpcStorage: ReadRpcStorage> DebugNamespace<RpcStorage> {
         if tx_index.is_some() {
             return Err(DebugError::UnsupportedTxIndex);
         }
-        let Some(tracer) = tracing_options.tracer else {
-            return Err(DebugError::UnsupportedDefaultTracer);
-        };
-        match (tracer, state_overrides, block_overrides) {
-            (
-                GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::CallTracer),
-                state_overrides,
-                block_overrides,
-            ) => {
-                let call_config: CallConfig = tracing_options
-                    .tracer_config
-                    .into_call_config()
-                    .map_err(|_| DebugError::InvalidTracerConfig)?;
-                Ok(self.eth_call_handler.call_trace_impl(
-                    request,
-                    block_id,
-                    call_config,
-                    state_overrides,
-                    block_overrides.map(Box::new),
-                )?)
-            }
-            (GethDebugTracerType::JsTracer(js_cfg), state_overrides, block_overrides) => {
-                let value = self.eth_call_handler.call_js_tracer_impl(
-                    request,
-                    block_id,
-                    js_cfg,
-                    state_overrides,
-                    block_overrides.map(Box::new),
-                )?;
-
-                Ok(GethTrace::JS(value))
-            }
-            (other, ..) => Err(DebugError::UnsupportedTracer(other)),
-        }
+        let config = call_tracer(tracing_options)?;
+        Ok(self.eth_call_handler.call_trace_impl(
+            request,
+            block_id,
+            config,
+            state_overrides,
+            block_overrides.map(Box::new),
+        )?)
     }
 }
 
@@ -235,7 +185,8 @@ impl<RpcStorage: ReadRpcStorage> DebugApiServer for DebugNamespace<RpcStorage> {
         block: BlockHash,
         opts: Option<GethDebugTracingOptions>,
     ) -> RpcResult<Vec<TraceResult>> {
-        self.debug_trace_block_by_id_impl(block.into(), None, opts)
+        call_tracer(opts.unwrap_or_default())
+            .and_then(|config| self.debug_trace_block_by_id_impl(block.into(), None, config))
             .to_rpc_result()
     }
 
@@ -244,7 +195,8 @@ impl<RpcStorage: ReadRpcStorage> DebugApiServer for DebugNamespace<RpcStorage> {
         block: BlockNumberOrTag,
         opts: Option<GethDebugTracingOptions>,
     ) -> RpcResult<Vec<TraceResult>> {
-        self.debug_trace_block_by_id_impl(block.into(), None, opts)
+        call_tracer(opts.unwrap_or_default())
+            .and_then(|config| self.debug_trace_block_by_id_impl(block.into(), None, config))
             .to_rpc_result()
     }
 
@@ -299,6 +251,8 @@ pub enum DebugError {
     /// Unsupported default tracer
     #[error("default struct log tracer is not supported")]
     UnsupportedDefaultTracer,
+    #[error("custom JavaScript tracers are disabled")]
+    CustomTracerDisabled,
     /// Unsupported tracer type
     #[error("tracer {} is not supported", .0.as_str())]
     UnsupportedTracer(GethDebugTracerType),
@@ -324,4 +278,28 @@ pub enum DebugError {
     State(#[from] StateError),
     #[error(transparent)]
     Call(#[from] EthCallError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_only_admits_the_native_call_tracer() {
+        assert!(call_tracer(GethDebugTracingOptions::call_tracer(CallConfig::default())).is_ok());
+        for source in ["{}", "({result: function() { return 1; }})"] {
+            let opts = GethDebugTracingOptions {
+                tracer: Some(GethDebugTracerType::JsTracer(source.into())),
+                ..Default::default()
+            };
+            assert!(matches!(
+                call_tracer(opts),
+                Err(DebugError::CustomTracerDisabled)
+            ));
+        }
+        assert!(matches!(
+            call_tracer(Default::default()),
+            Err(DebugError::UnsupportedDefaultTracer)
+        ));
+    }
 }

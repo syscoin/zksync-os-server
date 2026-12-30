@@ -48,6 +48,7 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         opts: SimulatePayload,
         block: Option<BlockId>,
     ) -> Result<Vec<SimulatedBlock<ZkApiBlock>>, EthCallError> {
+        let _permit = self.reserve_simulation()?;
         let SimulatePayload {
             block_state_calls,
             trace_transfers,
@@ -230,9 +231,8 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
             .map(|mut request| {
                 use alloy::network::TransactionBuilder;
 
-                if request.gas.is_none() {
-                    request.set_gas_limit(default_gas_limit);
-                }
+                let gas = self.simulation_gas(request.gas.or(Some(default_gas_limit)));
+                request.set_gas_limit(gas);
 
                 let from = request.from.unwrap_or_default();
                 let state_nonce = next_nonces.entry(from).or_insert_with(|| {

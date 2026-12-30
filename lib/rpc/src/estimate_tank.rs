@@ -81,9 +81,8 @@ impl<RpcStorage: ReadRpcStorage> EthCallHandler<RpcStorage> {
         let sender = request.from.unwrap_or_default();
         let chain = ChainConfig::new(context.chain_id, false, DEFAULT_MAX_TX_GAS_LIMIT)
             .map_err(|_| estimate_error("invalid fee estimate chain config"))?;
-        let top = request
-            .gas
-            .unwrap_or(context.gas_limit)
+        let top = self
+            .simulation_gas(request.gas)
             .min(context.gas_limit)
             .min(chain.max_tx_gas_limit());
         request.set_gas_limit(top);
@@ -449,6 +448,64 @@ mod tests {
             "value": U256::from(value),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn simulation_ceiling_applies_before_l1_mint_and_l2_execution() {
+        let handler = fixture(None, CREDIT);
+        for (gas, expected) in [
+            (None, 100_000),
+            (Some(0), 0),
+            (Some(22_000), 22_000),
+            (Some(100_000), 100_000),
+            (Some(100_001), 100_000),
+            (Some(u64::MAX), 100_000),
+        ] {
+            for kind in [None, Some(L1PriorityTxType::TX_TYPE)] {
+                let mut req = request(0);
+                req.transaction_type = kind;
+                req.nonce = Some(0);
+                req.gas = gas;
+                let mut tx = handler
+                    .prepare_execution_env(req, Some(BlockId::number(BLOCK)), None)
+                    .unwrap()
+                    .transaction;
+                assert_eq!(tx.gas_limit(), expected);
+                if let ZkEnvelope::L1(inner) = tx.inner.inner_mut() {
+                    assert_eq!(
+                        inner.inner.to_mint,
+                        U256::from(expected) * U256::from(inner.inner.max_fee_per_gas)
+                    );
+                } else {
+                    assert!(kind.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simulation_capacity_is_shared_and_returned_on_error() {
+        let mut handler = fixture(None, CREDIT);
+        handler.simulation_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let other = handler.clone();
+        let held = handler.reserve_simulation().unwrap();
+        let block = Some(BlockId::number(BLOCK));
+        assert!(matches!(
+            other.call_impl(request(0), block, None, None),
+            Err(EthCallError::SimulationBusy)
+        ));
+        assert!(matches!(
+            other.estimate_gas_impl(request(0), block, None),
+            Err(EthCallError::SimulationBusy)
+        ));
+        drop(held);
+        let mut unsupported = request(0);
+        unsupported.transaction_type = Some(6);
+        assert!(matches!(
+            other.call_impl(unsupported, block, None, None),
+            Err(EthCallError::FrameRequestUnsupported)
+        ));
+        assert!(handler.reserve_simulation().is_ok());
     }
 
     fn on_vm_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {

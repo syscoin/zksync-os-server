@@ -1,12 +1,12 @@
 use alloy::eips::BlockId;
-use alloy::network::{Ethereum, ReceiptResponse, TransactionBuilder};
+use alloy::network::{Ethereum, ReceiptResponse};
 use alloy::primitives::{Address, Bytes, U128, U256};
 use alloy::providers::PendingTransactionBuilder;
 use alloy::providers::ext::DebugApi;
 use alloy::rpc::types::TransactionRequest;
 use alloy::rpc::types::trace::geth::{
     CallConfig, CallFrame, GethDebugTracerType, GethDebugTracingCallOptions,
-    GethDebugTracingOptions, GethTrace,
+    GethDebugTracingOptions,
 };
 use alloy::sol_types::{Revert, SolCall, SolError};
 use std::collections::HashMap;
@@ -105,19 +105,6 @@ fn assert_pubdata_exhaustion_call_frame(call_frame: &CallFrame) {
         call_frame.revert_reason.is_none(),
         "post-execution revert should not invent a revert reason"
     );
-}
-
-fn custom_js_trace_value(trace: GethTrace) -> serde_json::Value {
-    match trace {
-        GethTrace::JS(value) => value,
-        // `GethTrace` is untagged, so object-shaped JS tracer results can deserialize as a mux
-        // trace after the upstream reth/alloy upgrade. Serialize it back into the original JSON
-        // payload before asserting on the contents.
-        GethTrace::MuxTracer(value) => {
-            serde_json::to_value(value).expect("mux tracer result should serialize back to JSON")
-        }
-        other => panic!("expected JS trace result, got {other:?}"),
-    }
 }
 
 #[test_multisetup([CURRENT_TO_L1])]
@@ -590,219 +577,25 @@ async fn call_trace_block(tester: Tester) -> anyhow::Result<()> {
 }
 
 #[test_multisetup([CURRENT_TO_L1])]
-async fn debug_trace_call_js_tracer(tester: Tester) -> anyhow::Result<()> {
-    let secondary_data = U256::from(7);
-    let calculate_value = U256::from(3);
-    let secondary_contract =
-        TracingSecondary::deploy(tester.l2_provider.clone(), secondary_data).await?;
-    let primary_contract =
-        TracingPrimary::deploy(tester.l2_provider.clone(), *secondary_contract.address()).await?;
-
-    let mut call_request = primary_contract
-        .calculate(calculate_value)
-        .into_transaction_request();
-
-    let js_str = r#"
-        {
-           data: [],
-           fault: function(log) {},
-           step: function(log) {},
-           enter: function (frame) {this.data.push(frame.getTo()); },
-           result: function(ctx, db) { return this.data; }
-        }"#;
-
+async fn rpc_rejects_custom_javascript_before_lookup(tester: Tester) -> anyhow::Result<()> {
     let mut opts = GethDebugTracingCallOptions::default();
-    opts.tracing_options.tracer = Some(GethDebugTracerType::JsTracer(js_str.to_string()));
-    call_request.max_priority_fee_per_gas = Some(1);
-    call_request.max_fee_per_gas = Some(u128::MAX);
-    call_request.set_from(tester.l2_wallet.default_signer().address());
-
-    let trace = tester
-        .l2_provider
-        .debug_trace_call(call_request, BlockId::latest(), opts)
-        .await?;
-
-    let addresses = custom_js_trace_value(trace)
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
-                .collect::<Vec<_>>()
-        })
-        .expect("tracer result missing addresses");
-
-    let expected_primary = format!("{:#x}", primary_contract.address()).to_lowercase();
-    let expected_secondary = format!("{:#x}", secondary_contract.address()).to_lowercase();
-
-    assert!(
-        addresses.iter().any(|addr| addr == &expected_primary),
-        "primary contract address not found in tracer output"
-    );
-    assert!(
-        addresses.iter().any(|addr| addr == &expected_secondary),
-        "secondary contract address not found in tracer output"
-    );
-
-    Ok(())
-}
-
-#[test_multisetup([CURRENT_TO_L1])]
-async fn debug_trace_call_js_tracer_with_db(tester: Tester) -> anyhow::Result<()> {
-    let secondary_data = U256::from(7);
-    let calculate_value = U256::from(3);
-    let secondary_contract =
-        TracingSecondary::deploy(tester.l2_provider.clone(), secondary_data).await?;
-    let primary_contract =
-        TracingPrimary::deploy(tester.l2_provider.clone(), *secondary_contract.address()).await?;
-
-    let mut call_request = primary_contract
-        .calculate(calculate_value)
-        .into_transaction_request();
-
-    let js_str = r#"
-        {
-            data: [],
-            write: function (log) { this.data.push([log.address, log.key, log.value]); },
-            result: function(ctx, db) { let [address, key, value] = this.data[this.data.length-1]; return [db.getState(address, key), value]; }
-        }"#;
-
-    let mut opts = GethDebugTracingCallOptions::default();
-    opts.tracing_options.tracer = Some(GethDebugTracerType::JsTracer(js_str.to_string()));
-    call_request.max_priority_fee_per_gas = Some(1);
-    call_request.max_fee_per_gas = Some(u128::MAX);
-    call_request.set_from(tester.l2_wallet.default_signer().address());
-
-    let trace = tester
-        .l2_provider
-        .debug_trace_call(call_request, BlockId::latest(), opts)
-        .await?;
-
-    let values = custom_js_trace_value(trace)
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_lowercase()))
-                .collect::<Vec<_>>()
-        })
-        .expect("tracer result missing addresses");
-
-    assert_eq!(values.len(), 2, "expected exactly two values from tracer");
-    assert_eq!(
-        values[0], values[1],
-        "db.getState must return the same value as stored as a sanity check"
-    );
-    let res = secondary_data * calculate_value;
-    assert_eq!(
-        format!("{res:#x}").to_lowercase(),
-        format!(
-            "{:#x}",
-            u128::from_str_radix(values[0].trim_start_matches("0x"), 16)?
-        )
-        .to_lowercase(),
-        "stored value must match the expected one"
-    );
-
-    Ok(())
-}
-
-#[test_multisetup([CURRENT_TO_L1])]
-async fn debug_trace_call_stack(tester: Tester) -> anyhow::Result<()> {
-    let secondary_data = U256::from(7);
-    let calculate_value = U256::from(3);
-    let secondary_contract =
-        TracingSecondary::deploy(tester.l2_provider.clone(), secondary_data).await?;
-    let primary_contract =
-        TracingPrimary::deploy(tester.l2_provider.clone(), *secondary_contract.address()).await?;
-
-    let mut call_request = primary_contract
-        .calculate(calculate_value)
-        .into_transaction_request();
-
-    let js_str = r#"
-        {
-          setup: function () {
-            this.logs = [];
-          },
-
-          _bytesToHex: function (bytes) {
-            var s = "0x";
-            for (var i = 0; i < bytes.length; i++) {
-              var h = bytes[i].toString(16);
-              if (h.length === 1) h = "0" + h;
-              s += h;
-            }
-            return s;
-          },
-
-          step: function (log, db) {
-            var op = log.op.toString();
-            var topicCount = { LOG0:0, LOG1:1, LOG2:2, LOG3:3, LOG4:4 }[op];
-            if (topicCount === undefined) return;
-
-            let stack = [];
-            for (let i = 0; i < log.stack.length(); i++) {
-              stack.push(log.stack.peek(i).toString(16));
-            }
-
-            this.logs.push({
-              depth: log.getDepth(),
-              pc: log.getPC(),
-              stack: stack,
-            });
-          },
-
-          result: function () {
-            return { type: "events", logs: this.logs };
-          }
-        }"#;
-
-    let mut opts = GethDebugTracingCallOptions::default();
-    opts.tracing_options.tracer = Some(GethDebugTracerType::JsTracer(js_str.to_string()));
-    call_request.max_priority_fee_per_gas = Some(1);
-    call_request.max_fee_per_gas = Some(u128::MAX);
-    call_request.set_from(tester.l2_wallet.default_signer().address());
-
-    let trace = tester
-        .l2_provider
-        .debug_trace_call(call_request, BlockId::latest(), opts)
-        .await?;
-
-    let stacks = custom_js_trace_value(trace)
-        .as_object()
-        .expect("tracer result missing addresses")
-        .get("logs")
-        .expect("geth tracer result missing data")
-        .as_array()
-        .expect("tracer logs is not an array")
-        .iter()
-        .map(|entry| {
-            entry
-                .as_object()
-                .expect("tracer log entry is not an object")
-                .get("stack")
-                .expect("tracer log entry missing stack")
-                .as_array()
-                .expect("tracer log stack is not an array")
-                .iter()
-                .map(|value| {
-                    value
-                        .as_str()
-                        .expect("tracer stack value is not a string")
-                        .to_lowercase()
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-
-    let expected = secondary_data * calculate_value;
-    assert!(!stacks.is_empty(), "tracer logs are empty");
-    assert!(
-        stacks.iter().flatten().any(|value| {
-            U256::from_str_radix(value.trim_start_matches("0x"), 16)
-                .is_ok_and(|stack_value| stack_value == expected)
-        }),
-        "expected value {expected:#x} not found in traced log stacks: {stacks:?}"
-    );
-
+    opts.tracing_options.tracer = Some(GethDebugTracerType::JsTracer("{}".into()));
+    let provider = &tester.l2_provider;
+    let disabled = "custom JavaScript tracers are disabled";
+    let err = provider
+        .debug_trace_transaction(Default::default(), opts.tracing_options.clone())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(disabled), "{err}");
+    let err = provider
+        .debug_trace_block_by_number(0_u64.into(), opts.tracing_options.clone())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(disabled), "{err}");
+    let err = provider
+        .debug_trace_call(TransactionRequest::default(), BlockId::latest(), opts)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(disabled), "{err}");
     Ok(())
 }

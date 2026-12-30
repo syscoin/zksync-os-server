@@ -185,7 +185,8 @@ pub trait EthApi {
 
     /// `eth_simulateV1` executes an arbitrary number of transactions on top of the requested state.
     /// The transactions are packed into individual blocks. Overrides can be provided.
-    #[method(name = "simulateV1")]
+    // SYSCOIN: simulations must not occupy the async RPC workers.
+    #[method(name = "simulateV1", blocking)]
     fn simulate_v1(
         &self,
         opts: SimulatePayload,
@@ -203,7 +204,8 @@ pub trait EthApi {
     ) -> RpcResult<Bytes>;
 
     /// Fills defaults on a given unsigned transaction.
-    #[method(name = "fillTransaction")]
+    // SYSCOIN: omitted gas invokes the same VM estimate as eth_estimateGas.
+    #[method(name = "fillTransaction", blocking)]
     fn fill_transaction(
         &self,
         request: TransactionRequest,
