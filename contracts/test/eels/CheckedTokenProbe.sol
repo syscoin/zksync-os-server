@@ -23,7 +23,8 @@ contract CheckedTokenProbe {
             // move another asset while this contract is the immediate caller.
             address token = abi.decode(input[4:36], (address));
             bytes memory inner = abi.encodeWithSignature("transfer(address,uint256)", address(this), 99);
-            (bool ok,) = msg.sender.call(abi.encodeWithSignature("executeChecked(address,bytes)", token, inner));
+            bytes4 tag = bytes4(keccak256("PaliFrameAccount.executeChecked.packed.v1"));
+            (bool ok,) = msg.sender.call(abi.encodePacked(tag, token, inner));
             require(!ok, "nested transfer accepted");
             return abi.encode(true);
         }

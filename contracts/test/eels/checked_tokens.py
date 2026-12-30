@@ -1,4 +1,4 @@
-"""Check executeChecked on the pinned Bogota VM after authorization.
+"""Check the packed executeChecked entry on the pinned Bogota VM after authorization.
 
 Run with the same EELS_PYTHON and SOLC as run.sh, passing the solc path as
 the only argument. Tests isolate the account body from native proof checks
@@ -22,7 +22,11 @@ from ethereum_types.numeric import U64, U256, Uint
 
 from run import PreState, account_artifacts, address, compile_evm, unhex
 
-PROXY, TOKEN, SECOND, DEST = (address(x * 20) for x in ("11", "22", "33", "44"))
+PROXY, DEST = address("11" * 20), address("44" * 20)
+# Truncating TOKEN by a byte would still resolve to it under CALLDATALOAD's
+# implicit zero padding. SECOND exercises a leading zero in a packed target.
+TOKEN, SECOND = address("22" * 19 + "00"), address("00" + "33" * 19)
+TAG = keccak256(b"PaliFrameAccount.executeChecked.packed.v1")[:4]
 NONCE = 7
 BEFORE = (1 << 128) | 3
 ROTATED = BEFORE + 1 + ((NONCE + 1) << 64)
@@ -37,8 +41,8 @@ def selector(signature):
 
 
 def wrap(target, payload):
-    return (selector("executeChecked(address,bytes)") + target.rjust(32, b"\0")
-            + word(64) + word(len(payload)) + payload + bytes(-len(payload) % 32))
+    assert len(target) == 20
+    return TAG + target + payload
 
 
 def frame(data, flags=0, mode=FrameMode.SENDER, value=0):
@@ -48,6 +52,7 @@ def frame(data, flags=0, mode=FrameMode.SENDER, value=0):
 def main(solc):
     if not __debug__:
         raise RuntimeError("Run with assertions enabled")
+    assert TAG.hex() == "4e9b1d08"
     _, implementation, runtime, _ = account_artifacts(solc)
     proxy = unhex("363d3d373d3d3d363d73") + implementation + unhex("5af43d82803e903d91602b57fd5bf3")
     probe = compile_evm(solc, Path(__file__).with_name("CheckedTokenProbe.sol"))
@@ -100,19 +105,20 @@ def main(solc):
             run(group, (1, 1, 0, 2), response=response)
         print(operation, "passed proxy caller, calldata, atomic rollback and nested call checks")
 
-    # The account treats the payload as opaque. Exercise the selector-independent
-    # path and both sides of ABI padding boundaries, including the wallet ceiling.
-    for size in (0, 1, 31, 32, 33, 63, 64, 65, 24575, 24576):
+    # Exercise exact payload boundaries and zero bytes at both ends.
+    # No part of the payload has length, padding or selector semantics here.
+    for size in (0, 1, 3, 4, 7, 8, 9, 31, 32, 33, 63, 64, 65, 24575, 24576):
         payload = b"\x53" * size
         run((rotate, frame(wrap(TOKEN, payload))), (1, 1), expected=((TOKEN, keccak256(PROXY + payload)),))
+    for payload in (b"\x00", b"\x00\x12\x34\x00", TAG, word(64) + word(0), bytes(24576)):
+        run((rotate, frame(wrap(TOKEN, payload))), (1, 1), expected=((TOKEN, keccak256(PROXY + payload)),))
     data = wrap(TOKEN, b"\x12\x34")
+    for length in range(1, 24):
+        run((rotate, frame(data[:length])), (1, 0))
     for bad in (
-        data[:-1], data + b"\0", data + word(0), data[:-1] + b"\x01",
         wrap(bytes(20), b""), wrap(PROXY, b""), wrap(DEST, b""),
-        data[:4] + b"\x01" + data[5:], b"\xff" * 4 + data[4:],
-        data[:36] + word(32) + data[68:], data[:36] + word(96) + word(0) + data[68:],
-        data[:68] + word(1) + data[100:], data[:68] + word(2**256 - 1) + data[100:],
-        wrap(TOKEN, bytes(24577)),
+        b"\xff" * 4 + data[4:], wrap(TOKEN, bytes(24577)),
+        selector("executeChecked(address,bytes)") + TOKEN.rjust(32, b"\0") + word(64) + word(0),
     ):
         run((rotate, frame(bad)), (1, 0))
     # Authorization flags never belong on a checked application frame.
@@ -124,10 +130,10 @@ def main(solc):
     run((frame(data),), (0,), {1: ROTATED - (1 << 64)})
     # Seed the nonce stamp independently of the current policy. Each guard
     # must still reject the request even with an apparently valid rollover.
-    run((frame(data),), (1,), {1: ROTATED}, expected=((TOKEN, keccak256(PROXY + data[100:102])),))
+    run((frame(data),), (1,), {1: ROTATED}, expected=((TOKEN, keccak256(PROXY + data[24:])),))
     for denied in ({2: 1}, {3: 1}, {5: 1}, {6: 1 << 241}, {1: ROTATED | (1200 << 160)}):
         run((frame(data),), (0,), {1: ROTATED, **denied})
-    print("executeChecked passed generic input, ABI bounds, caller and policy checks")
+    print("executeChecked passed packed data boundaries, caller and policy checks")
 
 
 if __name__ == "__main__":

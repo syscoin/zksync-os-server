@@ -9,7 +9,7 @@ python3 contracts/frame-bootstrap.py --solc /path/to/solc-0.8.28 > frame-bootstr
 ```
 
 Check the manifest SHA-256 against `.github/workflows/native-frame-account.yml`.
-The compact candidate derives implementation `0x55adf1ac3ffdba56062ee4ee503fd35fbb7a940d`.
+The compact candidate derives implementation `0xdeef7ecc03f37e06cdd4535bafcb9a62ea070797`.
 The recovery creation prefix before constructor arguments has Keccak-256
 `0x4268f0a4914164960e8c655b0a4e8d5bce8421b43299f5dbbf2ae9cac126194e`.
 
@@ -98,9 +98,14 @@ would leave the other checks unchanged.
 ## Checked calls
 
 The wallet chooses which calls require a boolean success result. For these it
-encodes `executeChecked(address,bytes)` in a zero-value SENDER frame targeting
-the account. The account forwards up to 24 KiB of original calldata to another
-contract as the owner. It reverts unless the call succeeds and returns exactly
+encodes a single `executeChecked` operation in a zero-value SENDER frame
+targeting the account. The first four bytes are `0x4e9b1d08`, derived from
+`bytes4(keccak256("PaliFrameAccount.executeChecked.packed.v1"))`. The next
+20 bytes are the target address. The remainder is the original calldata,
+up to 24 KiB, with no padding or length prefix. The frame already delimits
+the payload. Dapps supply ordinary calls through `wallet_sendCalls`.
+
+The account forwards the payload to another contract as the owner. It reverts unless the call succeeds and returns exactly
 one 32-byte word equal to 1. The account never interprets the inner selector.
 Call methods with no return value directly.
 
@@ -421,7 +426,7 @@ also counts as an estimate in the unknown group.
 The opt-in `nevm-guardian-v1` implementation applies to new NEVM accounts.
 Generate a review manifest with `python3 contracts/frame-bootstrap.py --chain-id 57`
 or `--chain-id 5700`. Both use implementation
-`0x1edd0e82c0dd909c5e444df3b2619218191cf54d`. This changes the proxy creation
+`0x53a368f6e7aaa269d4338be64f25e81cc3d66a8b`. This changes the proxy creation
 code and therefore the funding address even with the same salt and initial
 owner. Retain the original profile for access to prior addresses. The NEVM tip cap applies only to the separate NEVM Guardian profile.
 

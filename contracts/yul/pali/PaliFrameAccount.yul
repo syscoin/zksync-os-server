@@ -15,7 +15,7 @@ object "PaliFrameAccount" {
             if iszero(calldatasize()) { stop() }
             if callvalue() { revert(0, 0) }
             switch shr(224, calldataload(0))
-            case 0x7ef4a65b { executeChecked() } // executeChecked(address,bytes)
+            case 0x4e9b1d08 { executeChecked() } // bytes4(keccak256("PaliFrameAccount.executeChecked.packed.v1"))
             case 0x1626ba7e { // isValidSignature(bytes32,bytes)
                 if validMessage() { answer(shl(224, 0x1626ba7e)) }
                 answer(shl(224, 0xffffffff))
@@ -240,15 +240,13 @@ object "PaliFrameAccount" {
                 if iszero(rotatedThisTx()) { revert(0, 0) }
                 if and(frameParam(3, txParam(10)), not(4)) { revert(0, 0) }
                 if or(or(or(sload(2), sload(3)), sload(5)), or(frozen(), needsKey())) { revert(0, 0) }
-                let target := addressArgument(4)
+                // A 20-byte target immediately follows the tag. Every remaining
+                // byte belongs to the call, including any trailing zeros.
+                if or(lt(calldatasize(), 24), gt(calldatasize(), add(24, 0x6000))) { revert(0, 0) }
+                let target := shr(96, calldataload(4))
                 if or(or(iszero(target), eq(target, address())), iszero(extcodesize(target))) { revert(0, 0) }
-                // Match the wallet's 24 KiB input ceiling and reject noncanonical
-                // offsets, nonzero padding and trailing data before copying.
-                let size := calldataload(68)
-                if or(iszero(eq(calldataload(36), 64)), gt(size, 0x6000)) { revert(0, 0) }
-                if iszero(eq(calldatasize(), add(100, and(add(size, 31), not(31))))) { revert(0, 0) }
-                if calldataload(add(100, size)) { revert(0, 0) }
-                calldatacopy(0, 100, size)
+                let size := sub(calldatasize(), 24)
+                calldatacopy(0, 24, size)
                 if iszero(call(gas(), target, 0, 0, size, 0, 32)) { revert(0, 0) }
                 if iszero(and(eq(returndatasize(), 32), eq(mload(0), 1))) { revert(0, 0) }
                 stop()
