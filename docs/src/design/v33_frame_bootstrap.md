@@ -9,7 +9,7 @@ python3 contracts/frame-bootstrap.py --solc /path/to/solc-0.8.28 > frame-bootstr
 ```
 
 Check the manifest SHA-256 against `.github/workflows/native-frame-account.yml`.
-The compact candidate derives implementation `0x42e0ec216f2d3e9a7a6d8b2f7c90107b4b2f3b88`.
+The compact candidate derives implementation `0x55adf1ac3ffdba56062ee4ee503fd35fbb7a940d`.
 The recovery creation prefix before constructor arguments has Keccak-256
 `0x4268f0a4914164960e8c655b0a4e8d5bce8421b43299f5dbbf2ae9cac126194e`.
 
@@ -32,6 +32,22 @@ uses a different key, witness and claim for leanSPHINCS at `0x81a3`.
 An Ethereum deployment needs its own authentication checks, gas calculations
 and verified deployment manifest. A verifier address supplied at registration
 would leave the other checks unchanged.
+
+## Checked calls
+
+The wallet chooses which calls require a boolean success result. For these it
+encodes `executeChecked(address,bytes)` in a zero-value SENDER frame targeting
+the account. The account forwards up to 24 KiB of original calldata to another
+contract as the owner. It reverts unless the call succeeds and returns exactly
+one 32-byte word equal to 1. The account never interprets the inner selector.
+Call methods with no return value directly.
+
+Only an authenticated self frame after rotation in the same transaction can
+use this operation. It is disabled under Guardian protection. Use the standard
+`0x04` join flag between application frames and leave the rotation outside
+the group. A failed check restores all application state, including prior
+allowances. The fees, transaction nonce and owner rotation persist. A successful
+return alone cannot establish that a swap delivered the expected amount.
 
 ## Receiving tokens
 
@@ -343,7 +359,7 @@ also counts as an estimate in the unknown group.
 The opt-in `nevm-guardian-v1` implementation applies to new NEVM accounts.
 Generate a review manifest with `python3 contracts/frame-bootstrap.py --chain-id 57`
 or `--chain-id 5700`. Both use implementation
-`0x94a37c5f507f3401ebb3d3527e4666bfa0a0c9f8`. This changes the proxy creation
+`0x1edd0e82c0dd909c5e444df3b2619218191cf54d`. This changes the proxy creation
 code and therefore the funding address even with the same salt and initial
 owner. Retain the original profile for access to prior addresses. The NEVM tip cap applies only to the separate NEVM Guardian profile.
 
