@@ -9,7 +9,7 @@ python3 contracts/frame-bootstrap.py --solc /path/to/solc-0.8.28 > frame-bootstr
 ```
 
 Check the manifest SHA-256 against `.github/workflows/native-frame-account.yml`.
-The compact candidate derives implementation `0x71e9258f6075db445bb4efef14c1336610e0d0c3`.
+The compact candidate derives implementation `0x42e0ec216f2d3e9a7a6d8b2f7c90107b4b2f3b88`.
 The recovery creation prefix before constructor arguments has Keccak-256
 `0x4268f0a4914164960e8c655b0a4e8d5bce8421b43299f5dbbf2ae9cac126194e`.
 
@@ -32,6 +32,24 @@ uses a different key, witness and claim for leanSPHINCS at `0x81a3`.
 An Ethereum deployment needs its own authentication checks, gas calculations
 and verified deployment manifest. A verifier address supplied at registration
 would leave the other checks unchanged.
+
+## Receiving tokens
+
+A deployed Frame account has code. Safe ERC-721 and ERC-1155 transfers therefore
+ask it to acknowledge delivery. The receiver handles single NFTs and single or
+batched ERC-1155 transfers even under a freeze. Receiving needs no signature,
+changes no spending permissions and does not rotate keys. Acknowledging a token
+does not establish its authenticity. Unsolicited tokens can arrive.
+
+The proxy reports ERC-165, ERC-721 Receiver, ERC-1155 Receiver and ERC-1271.
+An ERC-1271 interface check describes the available method. The current policy
+still decides whether a particular signature is valid.
+
+Both implementation addresses and all derived proxy addresses change with this
+revision. Recompute the address before funding. Keep the old profile for any
+existing deposits. The registered 5757 deposit replay uses the original
+implementation and signed transactions. The reference workflow checks that
+replay separately from new address derivation.
 
 ## Sign-in and destination confirmation
 
@@ -312,10 +330,9 @@ also counts as an estimate in the unknown group.
 The opt-in `nevm-guardian-v1` implementation applies to new NEVM accounts.
 Generate a review manifest with `python3 contracts/frame-bootstrap.py --chain-id 57`
 or `--chain-id 5700`. Both use implementation
-`0xd647d14747ae99d41f6e5462a55a19da5d706770`. This changes the proxy creation
+`0x94a37c5f507f3401ebb3d3527e4666bfa0a0c9f8`. This changes the proxy creation
 code and therefore the funding address even with the same salt and initial
-owner. Retain the original profile for access to prior addresses. The default
-5757 manifest and the 5757 rules below stay unchanged.
+owner. Retain the original profile for access to prior addresses. The NEVM tip cap applies only to the separate NEVM Guardian profile.
 
 A protected account pays for queueing before the second signer approves the
 payment. The installed single-key limit bounds the entire fee for that request

@@ -190,7 +190,47 @@ object "PaliFrameAccount" {
                 activity(8, calldataload(164), 0)
                 stop()
             }
+            // Receiving tokens does not exercise spending authority. These selectors stay
+            // available under every policy, including a freeze. VERIFY takes priority above.
+            case 0x01ffc9a7 { // supportsInterface(bytes4)
+                if lt(calldatasize(), 36) { revert(0, 0) }
+                let id := calldataload(4)
+                answer(or(
+                    or(eq(id, shl(224, 0x01ffc9a7)), eq(id, shl(224, 0x1626ba7e))),
+                    or(eq(id, shl(224, 0x150b7a02)), eq(id, shl(224, 0x4e2312e0)))
+                ))
+            }
+            case 0x150b7a02 { // onERC721Received
+                checkTransfer(128)
+                pop(tailLength(100, 128, 1))
+                answer(shl(224, 0x150b7a02))
+            }
+            case 0xf23a6e61 { // onERC1155Received
+                checkTransfer(160)
+                pop(tailLength(132, 160, 1))
+                answer(shl(224, 0xf23a6e61))
+            }
+            case 0xbc197c81 { // onERC1155BatchReceived
+                checkTransfer(160)
+                if iszero(eq(tailLength(68, 160, 32), tailLength(100, 160, 32))) { revert(0, 0) }
+                pop(tailLength(132, 160, 1))
+                answer(shl(224, 0xbc197c81))
+            }
             default { revert(0, 0) }
+
+            function checkTransfer(head) {
+                if lt(calldatasize(), add(36, head)) { revert(0, 0) }
+                pop(addressArgument(4))
+                pop(addressArgument(36))
+            }
+            // Bound dynamic ABI fields without copying arbitrary token data or iterating over IDs.
+            function tailLength(at, head, stride) -> length {
+                let offset := calldataload(at)
+                let limit := sub(calldatasize(), 36)
+                if or(lt(offset, head), gt(offset, limit)) { revert(0, 0) }
+                length := calldataload(add(4, offset))
+                if gt(length, div(sub(limit, offset), stride)) { revert(0, 0) }
+            }
 
             function shrincsVerifier() -> target { target := 0x0102 }
             function verify() {

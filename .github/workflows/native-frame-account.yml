@@ -51,6 +51,20 @@ jobs:
             source/wallet
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          repository: syscoin/zksync-os-server
+          ref: 0ef628029b92c70380f99627d4c8cf4a31930bb4
+          path: registered-server
+          persist-credentials: false
+          sparse-checkout: contracts
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: syscoin/pali-wallet
+          ref: a15d6b604345333eab91fa959a639414df2695fa
+          path: profile-wallet
+          persist-credentials: false
+          sparse-checkout: source/wallet
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
           repository: syscoin/go-ethereum
           ref: e4b293dd2592618c07c243181f0b1a16e9307f22
           path: reference-sysgeth
@@ -86,17 +100,13 @@ jobs:
           hash=$(cast keccak "$(cat "$RUNNER_TEMP/account-template.hex")")
           python3 contracts/frame-bootstrap.py --solc "$SOLC" > "$RUNNER_TEMP/frame-bootstrap.json"
           test "$(jq -r '.perAccount.frameAccount.initCodePrefix' "$RUNNER_TEMP/frame-bootstrap.json")" = "$(cat "$RUNNER_TEMP/account-template.hex")"
-          echo "471248bb6f7a0cc5c3411674c2ba3ada21756064d00a73bac4db0d1012f7c746  $RUNNER_TEMP/frame-bootstrap.json" | sha256sum --check
-          registered=lib/batch_verification/src/verifier/fixtures/syscoin-5757
-          jq -e --slurpfile expected "$registered/account.json" \
-            '(.sharedDeployments.frameAccountImplementation | del(.initCode)) == $expected[0]' \
-            "$RUNNER_TEMP/frame-bootstrap.json"
+          echo "2122adfbca367ba1eea344bddb734155de14a0eb0c2b4f3995a5704b0dd95189  $RUNNER_TEMP/frame-bootstrap.json" | sha256sum --check
           for chain in 57 5700; do
             python3 contracts/frame-bootstrap.py --chain-id "$chain" --solc "$SOLC" > "$RUNNER_TEMP/nevm-$chain.json"
           done
-          echo "18b5dcddb4aef370e1b0de7c3448e8ceb92f0ab4813add7feadb3dfcbe6e4913  $RUNNER_TEMP/nevm-57.json" | sha256sum --check
-          echo "d6b6c95b45f601221e0e9b366580601577b881b401be14abc4dfd48258efad01  $RUNNER_TEMP/nevm-5700.json" | sha256sum --check
-          node contracts/test/check-nevm-guardian.mjs "$RUNNER_TEMP" reference-wallet
+          echo "4f24f33751071de7c9cec397968be0311f0c821d92eb7a8cc58b4d59eb6c6d3a  $RUNNER_TEMP/nevm-57.json" | sha256sum --check
+          echo "33d7b5c320eede00e7170f2f698105bb86b1a6a6b31a204d00a5870574ba8c99  $RUNNER_TEMP/nevm-5700.json" | sha256sum --check
+          node contracts/test/check-nevm-guardian.mjs "$RUNNER_TEMP" profile-wallet
           FRAME_MESSAGE_VECTOR=$(node reference-wallet/scripts/shrincs-dev/eip8141-message-fixture.mjs)
           test -n "$FRAME_MESSAGE_VECTOR"
           export FRAME_MESSAGE_VECTOR
@@ -111,25 +121,24 @@ jobs:
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy > "$RUNNER_TEMP/native-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/native-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-node-fixture.json"
-          echo "1e07e95eaf051f00389325420cb8dec7e77b276773da830b0de18c2296482da9  $RUNNER_TEMP/native-node-fixture.json" | sha256sum --check
+          echo "56fc5db5725acffeb84340060674227fa79e6e3195efdb3324913d1a69e3e3d9  $RUNNER_TEMP/native-node-fixture.json" | sha256sum --check
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-value > "$RUNNER_TEMP/value-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/value-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-value-fixture.json"
-          echo "ff82efb759e80d6a3aeb389aac2ccc026d06c3871b4b0ad986b9fe0763bd54b6  $RUNNER_TEMP/native-value-fixture.json" | sha256sum --check
+          echo "81f302fee585011aac01a23248d7e710cfcd5b8de8b2073bba23b3d39128619d  $RUNNER_TEMP/native-value-fixture.json" | sha256sum --check
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-priced > "$RUNNER_TEMP/priced-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/priced-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-priced-fixture.json"
-          echo "262c52554e32136ab80b51f4c25f665ebfd7854203d65cf6c693a9c4d3b8c295  $RUNNER_TEMP/native-priced-fixture.json" | sha256sum --check
+          echo "dbc3a91636067404dcf52da76f3b5a6c41deedfe3b49115bcc663922032df7d3  $RUNNER_TEMP/native-priced-fixture.json" | sha256sum --check
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-priced-value > "$RUNNER_TEMP/priced-value-frames.json"
           contracts/test/eels/run.sh "$RUNNER_TEMP/priced-value-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/native-priced-value-fixture.json"
-          echo "df9d93cdaa56eb11b8d75c30f70b45a6fcd37625d684b2cdd45d8ab5f7260a2b  $RUNNER_TEMP/native-priced-value-fixture.json" | sha256sum --check
+          echo "6a6552a9843f30b7a06062918b10337070bffe14d5ef1f8484567fbc3d62a69a  $RUNNER_TEMP/native-priced-value-fixture.json" | sha256sum --check
           node reference-wallet/scripts/shrincs-dev/eip8141-native-account-fixture.mjs \
             "$RUNNER_TEMP/account-template.hex" "$hash" --proxy-priced-value-5757 > "$RUNNER_TEMP/5757-frames.json"
           EELS_CHAIN_ID=5757 contracts/test/eels/run.sh "$RUNNER_TEMP/5757-frames.json" reference-wallet/scripts/shrincs-dev/private-signer.wasm "$RUNNER_TEMP/5757-node-fixture.json"
-          echo "20fe22514236d9f9e715dac5543c13f3b2e96a2b0a5776f2d2e539dd41275774  $RUNNER_TEMP/5757-node-fixture.json" | sha256sum --check
-          jq -er '.transactions[0].raw' "$RUNNER_TEMP/5757-node-fixture.json" | cmp - "$registered/payment.hex"
-          node contracts/test/check-registered-withdrawal.mjs reference-wallet "$registered"
+          echo "d9a8a8090f191f407997d4f7530ab0c1a3764ab0ea6ec2a673d6e93ecadf7772  $RUNNER_TEMP/5757-node-fixture.json" | sha256sum --check
+          bash contracts/test/check-registered-frame.sh registered-server reference-wallet "$RUNNER_TEMP/registered"
           for role in owner approver notice-approver birth replace retire-solo retire-dual required-solo freeze-only timeout-solo timeout-dual; do
             fixture="$RUNNER_TEMP/guardian-$role.json"
             node reference-wallet/scripts/shrincs-dev/eip8141-guardian-fixture.mjs \

@@ -9,6 +9,19 @@ const { nevmGuardianDeployment, NEVM_GUARDIAN_PROFILE, NEVM_GUARDIAN_TIP } = awa
 );
 const read = (name) => JSON.parse(readFileSync(resolve(manifests, name)));
 const zk = read('frame-bootstrap.json');
+const { guardianDeployment } = await import(
+  pathToFileURL(resolve(wallet, 'source/wallet/guardianDeployment.mjs'))
+);
+const shared = zk.sharedDeployments.frameAccountImplementation;
+assert.equal(zk.chainId, 5757);
+assert.equal(zk.deploymentAuthorized, false);
+assert.equal(guardianDeployment.chainId, 5757n);
+assert.equal(guardianDeployment.implementation, shared.address);
+assert.equal(guardianDeployment.implementationHash, shared.runtimeHash);
+assert.equal(guardianDeployment.implementationInitHash, shared.initCodeHash);
+assert.equal(guardianDeployment.creationCode, zk.perAccount.frameAccount.initCodePrefix);
+assert.equal(guardianDeployment.creationCodeHash, zk.perAccount.frameAccount.initCodePrefixHash);
+assert.equal(guardianDeployment.recoveryInitCode, zk.perAccount.guardianRecovery.initCodePrefix);
 for (const chainId of [57, 5700]) {
   const manifest = read(`nevm-${chainId}.json`);
   assert.equal(manifest.chainId, chainId);

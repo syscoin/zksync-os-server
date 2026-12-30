@@ -75,7 +75,7 @@ for (const chain of [5757, 57, 5700]) {
   const report = execFileSync('forge', [
     'test', '--json', '--root', '.', '--contracts', 'src', '--use', process.env.SOLC || 'solc',
     '--evm-version', 'cancun', '--chain-id', String(chain),
-    '--match-contract', '^PaliFrame(MessageParityTest|RecoveryTestFreshness)$',
+    '--match-contract', '^PaliFrame(MessageParityTest|RecoveryTestFreshness|ReceiverTest)$',
   ], {
     cwd: new URL('../', import.meta.url),
     encoding: 'utf8',
@@ -94,6 +94,8 @@ for (const chain of [5757, 57, 5700]) {
   const results = Object.assign({}, ...suites.map((suite) => suite.test_results));
   for (const name of [
     'testReadOnlyStatelessMessage()', 'testRotationAndPolicy()', 'testWasmParity()',
+    'testReceiverInterfacesThroughColdProxy()', 'testReceiptWhileProtectedAndFrozen()',
+    'testRejectMalformedReceiptAndUnknownSelector()',
     'testRejectEqualOwnerEvenWithAnotherCommitment()', 'testRejectOldOwnerWithCurrentApprover()',
     'testRejectEqualApproverEvenWithAnotherCommitment()', 'testRejectOldApproverWithCurrentOwner()',
     'testStaleRequestCanBeReplacedAfterExpiry()', 'testInterveningRotationsBelowBothTargetsRemainRecoverable()',
