@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.28;
 
+import {CheckedTokenProbe} from "./eels/CheckedTokenProbe.sol";
 import {RecoveryFixture} from "./PaliFrameRecovery.t.sol";
 
 interface ITokenReceiver {
@@ -119,6 +120,25 @@ contract PaliFrameReceiverTest is RecoveryFixture {
 
     function testFuzzReceiverData(bytes calldata data) public {
         checkAll(data);
+    }
+
+    function testPackedCheckedCallRequiresNativeSelfFrame() public {
+        bytes4 tag = bytes4(keccak256("PaliFrameAccount.executeChecked.packed.v1"));
+        require(tag == 0x4e9b1d08);
+        checkInterface(tag, false);
+        CheckedTokenProbe probe = new CheckedTokenProbe();
+        bytes memory input = abi.encodeWithSignature("approve(address,uint256)", BOB, 19);
+        bytes memory packed = abi.encodePacked(tag, address(probe), input);
+        require(packed.length == 92);
+
+        (bool ok,) = address(account).call(packed);
+        require(!ok, "external caller");
+        // A matching caller on Cancun still lacks an authorized SENDER frame.
+        vm.prank(address(account));
+        (ok,) = address(account).call{gas: 100000}(packed);
+        require(!ok, "self without frame");
+        checkAll(packed);
+        require(vm.load(address(probe), bytes32(0)) == bytes32(0), "unexpected token action");
     }
 
     function testReceiptWhileProtectedAndFrozen() public {
