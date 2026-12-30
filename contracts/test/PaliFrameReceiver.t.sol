@@ -13,6 +13,17 @@ interface ITokenReceiver {
 }
 
 interface ReceiverVm {
+    struct DebugStep {
+        uint256[] stack;
+        bytes memoryInput;
+        uint8 opcode;
+        uint64 depth;
+        bool isOutOfGas;
+        address contractAddr;
+    }
+
+    function startDebugTraceRecording() external;
+    function stopAndReturnDebugTraceRecording() external returns (DebugStep[] memory);
     function cool(address target) external;
     function record() external;
     function accesses(address target) external returns (bytes32[] memory reads, bytes32[] memory writes);
@@ -68,6 +79,44 @@ contract PaliFrameReceiverTest is RecoveryFixture {
         require(reads.length == 0 && writes.length == 0, "receipt must not use account storage");
     }
 
+    function checkPassive(bytes memory data, bytes32 expected) private {
+        // Regular token delivery is a CALL. Exercise the writable path too,
+        // since a STATICCALL alone cannot rule out nested read-only calls.
+        recorder.startDebugTraceRecording();
+        (bool ok, bytes memory result) = address(account).call(data);
+        ReceiverVm.DebugStep[] memory steps = recorder.stopAndReturnDebugTraceRecording();
+        require(ok && result.length == 32 && abi.decode(result, (bytes32)) == expected, "callback response");
+        uint256 delegates;
+        uint256 returnCount;
+        for (uint256 i; i < steps.length; ++i) {
+            ReceiverVm.DebugStep memory step = steps[i];
+            if (step.contractAddr != address(account) && step.contractAddr != implementation) continue;
+            uint8 op = step.opcode;
+            if (op == 0xf4) {
+                ++delegates;
+            } else if (op == 0xf3) {
+                ++returnCount;
+            } else {
+                require(op != 0x54 && op != 0x55 && op != 0x5c && op != 0x5d, "storage access");
+                require(op < 0xa0, "log, Frame authorization or external action");
+            }
+        }
+        // The immutable proxy delegates once. Both the callback and proxy return.
+        require(delegates == 1 && returnCount == 2, "unexpected callback trace");
+    }
+
+    function testCallbacksOnlyAcknowledgeDelivery() public {
+        bytes memory nested = abi.encodeWithSelector(account.setGuardianPolicy.selector);
+        uint256[] memory ids = new uint256[](2);
+        ids[1] = 42;
+        uint256[] memory amounts = new uint256[](2);
+        amounts[1] = 7;
+        checkPassive(abi.encodeWithSelector(ERC165, SINGLE ^ BATCH), bytes32(uint256(1)));
+        checkPassive(abi.encodeWithSelector(NFT, ALICE, BOB, 42, nested), NFT);
+        checkPassive(abi.encodeWithSelector(SINGLE, ALICE, BOB, 42, 7, nested), SINGLE);
+        checkPassive(abi.encodeWithSelector(BATCH, ALICE, BOB, ids, amounts, nested), BATCH);
+    }
+
     function testFuzzReceiverData(bytes calldata data) public {
         checkAll(data);
     }
@@ -89,6 +138,18 @@ contract PaliFrameReceiverTest is RecoveryFixture {
     function rejected(bytes memory data) private view {
         (bool ok,) = address(account).staticcall(data);
         require(!ok, "unexpected selector or malformed call");
+    }
+
+    function testSpecializedTokenHooksRemainUnsupported() public {
+        bytes4 transfer = bytes4(keccak256("onTransferReceived(address,address,uint256,bytes)"));
+        bytes4 approval = bytes4(keccak256("onApprovalReceived(address,uint256,bytes)"));
+        checkInterface(transfer, false);
+        checkInterface(approval, false);
+        rejected(abi.encodeWithSelector(transfer, ALICE, BOB, 1, ""));
+        rejected(abi.encodeWithSelector(approval, ALICE, 1, ""));
+        // ERC-777 looks up the recipient via ERC-1820, independently of ERC-165.
+        bytes4 received = bytes4(keccak256("tokensReceived(address,address,address,uint256,bytes,bytes)"));
+        rejected(abi.encodeWithSelector(received, ALICE, BOB, address(account), 1, "", ""));
     }
 
     function testRejectMalformedReceiptAndUnknownSelector() public view {

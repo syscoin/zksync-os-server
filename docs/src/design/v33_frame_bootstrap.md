@@ -45,6 +45,19 @@ The proxy reports ERC-165, ERC-721 Receiver, ERC-1155 Receiver and ERC-1271.
 An ERC-1271 interface check describes the available method. The current policy
 still decides whether a particular signature is valid.
 
+Ordinary ERC-20 transfers need no callback. ERC-721 safe transfers call
+`onERC721Received`. ERC-1155 uses `onERC1155Received` for single transfers
+and `onERC1155BatchReceived` for batches. The combined receiver ID is
+`0x4e2312e0`. The fourth function, `supportsInterface`, reports these
+interfaces. ERC-1155 batch receipt is independent of wallet transaction batching.
+
+Use ERC-20 `transfer` where supported. The account does not register an
+[ERC-777](https://eips.ethereum.org/EIPS/eip-777) recipient with ERC-1820.
+Native `send` to a deployed proxy reverts. The proxy also rejects
+[ERC-1363](https://eips.ethereum.org/EIPS/eip-1363) transfer and approval
+callbacks. An application that expects the proxy to act on an allowance
+must use a different integration.
+
 Both implementation addresses and all derived proxy addresses change with this
 revision. Recompute the address before funding. Keep the old profile for any
 existing deposits. The registered 5757 deposit replay uses the original

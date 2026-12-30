@@ -16,4 +16,5 @@ suite='^PaliFrame(Recovery|Receiver)Test'
 if [[ -n "${FRAME_MESSAGE_VECTOR:-}" ]]; then
     suite='^PaliFrame(Recovery|Message|Receiver)Test'
 fi
-exec forge test --root . --contracts src --use "$solc" --evm-version cancun --match-contract "$suite" "$@"
+# The passive receiver regression inspects the executed opcodes through the proxy.
+exec forge test -vvv --root . --contracts src --use "$solc" --evm-version cancun --match-contract "$suite" "$@"
