@@ -7,6 +7,7 @@ on:
       - contracts/test/**
       - contracts/test-frame-account.sh
       - contracts/frame-bootstrap.py
+      - contracts/permit2-bootstrap.py
       - lib/batch_verification/src/verifier/fixtures/syscoin-5757/**
       - .github/workflows/native-frame-account.yml
   workflow_dispatch:
@@ -33,7 +34,28 @@ jobs:
             --output "$SOLC"
           echo "9a0fb7e0db2c0641dbae1c5cc645dc686820c83af516226abb1c0a2f76636f25  $SOLC" | sha256sum --check
           chmod +x "$SOLC"
-          # Run both suites after the pinned Pali signer is available.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: Uniswap/permit2
+          ref: a9f1e5cd88aa4899b027861837498353857a1f50
+          path: reference-permit2
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: transmissions11/solmate
+          ref: 8d910d876f51c3b2585c9109409d601f600e68e1
+          path: reference-permit2/lib/solmate
+          persist-credentials: false
+      - name: Reproduce Permit2 and verify all three CREATE2 deployments offline
+        run: |
+          compiler="$RUNNER_TEMP/solc-0.8.17"
+          curl --fail --silent --show-error --location --retry 3 --connect-timeout 10 --max-time 60 \
+            https://raw.githubusercontent.com/ethereum/solc-bin/gh-pages/linux-amd64/solc-linux-amd64-v0.8.17+commit.8df45f5f \
+            --output "$compiler"
+          echo "99f2070b776e9714f1f76c43c229cf99b8978a92938ee8d2364c6de11c1a03d4  $compiler" | sha256sum --check
+          chmod +x "$compiler"
+          python3 contracts/test/check-permit2-bootstrap.py --permit2 reference-permit2 \
+            --solc "$compiler" --test-solc "$RUNNER_TEMP/solc-0.8.28"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: ethereum/execution-specs
