@@ -45,6 +45,68 @@ The recovery creation prefix before constructor arguments has Keccak-256
 
 There is no ERC-4337 EntryPoint, bundler, SimpleAccount or wallet paymaster deployment in this Server profile. In particular, protocol L1 transaction fields historically named `paymaster` are not a reason to deploy a wallet paymaster or to change protocol transaction encoding. Multicall3 is not a prerequisite for Frame auth or guardian recovery; an application may define it independently if it demonstrably needs it. The private `ordinary_private_fixture --prepare-release-genesis` example does not produce the 5757 release image.
 
+## Optional shared Permit2 deployment
+
+For a launch with Permit2, include the separate Permit2 review manifest alongside
+the Frame inventory for that chain. Both use the same CREATE2 factory. Permit2
+is shared once per chain, independent of proxy creation. Frame authentication,
+recovery, genesis and historical wallet manifests remain unchanged. Neither
+manifest authorizes deployment or grants any token or router allowance.
+
+Use the workflow's pinned Foundry and two compiler versions. The Permit2 build
+uses solc 0.8.17 and the rehearsal uses 0.8.28. Prepare the pinned
+[Uniswap source](https://github.com/Uniswap/permit2/tree/a9f1e5cd88aa4899b027861837498353857a1f50)
+and its Solmate submodule outside the server checkout. From the server root run
+
+```sh
+src=$(mktemp -d)
+git clone https://github.com/Uniswap/permit2.git "$src"
+git -C "$src" checkout --detach a9f1e5cd88aa4899b027861837498353857a1f50
+git -C "$src" submodule update --init lib/solmate
+python3 contracts/test/check-permit2-bootstrap.py --permit2 "$src" \
+  --solc /path/to/solc-0.8.17 --test-solc /path/to/solc-0.8.28
+for chain in 57 5700 5757; do
+  python3 contracts/permit2-bootstrap.py --permit2 "$src" --solc /path/to/solc-0.8.17 \
+    --chain-id "$chain" > "permit2-$chain.json" || exit 1
+done
+```
+
+The compiler reads pinned Git blobs. Its creation code must match the
+[verified Permit2 creation bytes](https://etherscan.io/address/0x000000000022D473030F116dDEE9F6B43aC78BA3#code)
+with Keccak-256 `0xe2be1e05eedf35dacd66c65c862f8150ff9ab4b6b24b9bbe62be71b6b16cf0f8`.
+The [upstream salt](https://github.com/Uniswap/permit2/blob/a9f1e5cd88aa4899b027861837498353857a1f50/script/DeployPermit2.s.sol)
+and checked factory yield `0x000000000022D473030F116dDEE9F6B43aC78BA3` on
+NEVM 57, Tanenbaum 5700 and zkSYS V33 5757. The constructor caches the
+chain ID and domain, so each runtime hash differs. Never copy another
+chain's runtime.
+
+Review the intended chain and factory code before any separately authorized
+deployment. For a vacant target the factory input is the 32-byte salt followed
+by the creation code, with zero value. If code is present, require an exact
+match and skip deployment. Stop on any discrepancy. To check an existing or
+new deployment, collect `eth_chainId`, both `eth_getCode` results and Permit2's
+`DOMAIN_SEPARATOR()` at one independently verified block. Save the following
+JSON shape with actual lowercase hex values and rerun the same generator with
+`--check-deployed snapshot.json`.
+
+```json
+{
+  "chainId": 5757,
+  "blockHash": "0x…",
+  "code": {
+    "0x4e59b44847b379578588920ca78fbf26c0b4956c": "0x…",
+    "0x000000000022d473030f116ddee9f6b43ac78ba3": "0x…"
+  },
+  "domainSeparator": "0x…"
+}
+```
+
+An unchecked manifest only describes the expected deployment. The offline
+check validates supplied bytes and leaves block provenance and finality to
+the operator. Before enabling a router, verify its own deployment separately.
+Review and revoke ERC-20 approvals and Permit2 allowances independently.
+A change of signing key cannot cancel stored allowances.
+
 ## Compatibility with Ethereum Frames
 
 The wallet can share the Frame encoder and Guardian policy with a future
