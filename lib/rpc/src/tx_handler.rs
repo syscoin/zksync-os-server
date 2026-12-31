@@ -110,7 +110,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             None
         };
 
-        let (l2_tx, frame_admission) = if tx_bytes.first() == Some(&6) {
+        let (l2_tx, frame_admission, frame_lease) = if tx_bytes.first() == Some(&6) {
             use zk_os_api_0_5_6::frame_profile::{FrameProfile, ZKSYS_CHAIN_ID};
             let chain_id = self.chain_id;
             let genesis = match (chain_id, self.config.local_private_payments_genesis) {
@@ -141,6 +141,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 .acquire(raw.len())
                 .await
                 .map_err(|_| EthSendRawTransactionError::PrivateVerificationBusy)?;
+            let lease = permit.lease();
             // Select the parent only after waiting for a worker. The permit
             // remains owned by the blocking work if the RPC caller disconnects.
             let prepared = *self.last_constructed_block_context.borrow();
@@ -219,13 +220,15 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 let sender = tx.claimed_sender();
                 Ok((L2Transaction::new_unchecked(L2Envelope::Frame(tx), sender), None))
             });
-            work.await
+            let (tx, admission) = work
+                .await
                 .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?
                 .map_err(|error| {
                     error
                         .downcast()
                         .unwrap_or(EthSendRawTransactionError::InvalidTransactionSignature)
-                })?
+                })?;
+            (tx, admission, Some(lease))
         } else {
             if self.frame_profile == zk_os_api_0_5_6::frame_profile::FrameProfile::Canonical {
                 return Err(EthSendRawTransactionError::FrameRejected(anyhow::anyhow!(
@@ -239,6 +242,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                     .try_into_recovered()
                     .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?,
                 None,
+                None,
             )
         };
         let hash = *l2_tx.hash();
@@ -248,11 +252,12 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
 
         if let Some(policy_client) = &self.policy_client {
             // The optional second Frame VM shares authorization's work budget,
-            // including failed policy checks and caller disconnects.
-            let permit = if matches!(l2_tx.inner(), L2Envelope::Frame(_)) {
+            // including failed policy checks and caller disconnects. Keep the
+            // accepted intake lease so later arrivals cannot evict this stage.
+            let permit = if let Some(lease) = frame_lease {
                 Some(
                     self.private_verification
-                        .acquire(tx_bytes.len())
+                        .resume(lease)
                         .await
                         .map_err(|_| EthSendRawTransactionError::PrivateVerificationBusy)?,
                 )

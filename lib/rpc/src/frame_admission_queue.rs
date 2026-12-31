@@ -113,9 +113,13 @@ pub(crate) struct FrameAdmissionQueue {
     budget: Arc<WorkBudget>,
 }
 
-pub(crate) struct FrameAdmissionPermit {
+pub(crate) struct FrameAdmissionLease {
     _request: OwnedSemaphorePermit,
     _bytes: OwnedSemaphorePermit,
+}
+
+pub(crate) struct FrameAdmissionPermit {
+    lease: Arc<FrameAdmissionLease>,
     _worker: OwnedSemaphorePermit,
     budget: Arc<WorkBudget>,
 }
@@ -123,6 +127,12 @@ pub(crate) struct FrameAdmissionPermit {
 pub(crate) struct FrameAdmissionWork(FrameAdmissionPermit);
 
 impl FrameAdmissionPermit {
+    // Retain intake across VM stages and in the running closure if its caller
+    // disconnects. A stage releases only its worker and execution charge.
+    pub(crate) fn lease(&self) -> Arc<FrameAdmissionLease> {
+        self.lease.clone()
+    }
+
     /// Start inside the blocking closure, excluding dispatch and worker waits.
     pub(crate) fn start(self) -> FrameAdmissionWork {
         {
@@ -171,14 +181,24 @@ impl FrameAdmissionQueue {
             .clone()
             .try_acquire_many_owned(bytes)
             .map_err(|_| ())?;
+        self.resume(Arc::new(FrameAdmissionLease {
+            _request: request,
+            _bytes: bytes,
+        }))
+        .await
+    }
+
+    pub(crate) async fn resume(
+        &self,
+        lease: Arc<FrameAdmissionLease>,
+    ) -> Result<FrameAdmissionPermit, ()> {
         // Keep one FIFO dispatcher through both waits. A completion can add
         // debt while a worker is unavailable, so check the budget afterwards.
         let _dispatch = self.dispatch.lock().await;
         let worker = self.workers.clone().acquire_owned().await.map_err(|_| ())?;
         self.budget.wait().await;
         Ok(FrameAdmissionPermit {
-            _request: request,
-            _bytes: bytes,
+            lease,
             _worker: worker,
             budget: self.budget.clone(),
         })
@@ -242,6 +262,110 @@ mod tests {
         assert!(matches!(poll(waiting.as_mut()), Poll::Ready(Ok(_))));
         assert_eq!(queue.requests.available_permits(), 2);
         assert_eq!(queue.bytes.available_permits(), 3);
+    }
+
+    #[test]
+    fn policy_stage_retains_intake_when_later_arrivals_fill_capacity() {
+        let queue = FrameAdmissionQueue::with_limits(3, 6, 1);
+        let mut first = pin!(queue.acquire(2));
+        let Poll::Ready(Ok(first)) = poll(first.as_mut()) else {
+            panic!("first stage")
+        };
+        let lease = first.lease();
+        let first = first.start();
+        let mut later = pin!(queue.acquire(2));
+        assert!(poll(later.as_mut()).is_pending());
+        drop(first);
+        assert_eq!(queue.budget.balance().active, 0);
+        let mut latest = pin!(queue.acquire(2));
+        assert!(poll(latest.as_mut()).is_pending());
+        let mut overflow = pin!(queue.acquire(2));
+        let overflow_result = poll(overflow.as_mut());
+        assert_eq!(queue.requests.available_permits(), 0);
+        assert_eq!(queue.bytes.available_permits(), 0);
+
+        let mut policy = pin!(queue.resume(lease));
+        assert!(poll(policy.as_mut()).is_pending());
+        assert!(matches!(overflow_result, Poll::Ready(Err(()))));
+        let Poll::Ready(Ok(later)) = poll(later.as_mut()) else {
+            panic!("first stage must release its worker before rejoining")
+        };
+        drop(later.start());
+        assert!(poll(policy.as_mut()).is_pending());
+        let Poll::Ready(Ok(latest)) = poll(latest.as_mut()) else {
+            panic!("preserve dispatch order for accepted later arrivals")
+        };
+        drop(latest.start());
+        let Poll::Ready(Ok(policy)) = poll(policy.as_mut()) else {
+            panic!("accepted policy stage must survive full intake")
+        };
+        drop(policy.start());
+        assert_eq!(queue.requests.available_permits(), 3);
+        assert_eq!(queue.bytes.available_permits(), 6);
+        assert_eq!(queue.workers.available_permits(), 1);
+        assert_eq!(queue.budget.balance().active, 0);
+    }
+
+    #[test]
+    fn cancelled_policy_wait_releases_intake_without_holding_worker() {
+        let queue = FrameAdmissionQueue::with_limits(2, 2, 1);
+        let mut first = pin!(queue.acquire(1));
+        let Poll::Ready(Ok(first)) = poll(first.as_mut()) else {
+            panic!("first stage")
+        };
+        let lease = first.lease();
+        let first = first.start();
+        let mut later = pin!(queue.acquire(1));
+        assert!(poll(later.as_mut()).is_pending());
+        drop(first);
+        {
+            let mut policy = pin!(queue.resume(lease));
+            assert!(poll(policy.as_mut()).is_pending());
+            assert_eq!(queue.requests.available_permits(), 0);
+        }
+        assert_eq!(queue.requests.available_permits(), 1);
+        assert_eq!(queue.bytes.available_permits(), 1);
+        let Poll::Ready(Ok(later)) = poll(later.as_mut()) else {
+            panic!("policy cancellation must leave the worker available")
+        };
+        drop(later);
+        assert_eq!(queue.requests.available_permits(), 2);
+        assert_eq!(queue.bytes.available_permits(), 2);
+        assert_eq!(queue.workers.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_policy_caller_retains_running_intake_and_worker() {
+        let queue = FrameAdmissionQueue::with_limits(1, 1, 1);
+        let first = queue.acquire(1).await.unwrap();
+        let lease = first.lease();
+        drop(first.start());
+        let policy = queue.resume(lease).await.unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let caller = tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                let work = policy.start();
+                started_tx.send(()).unwrap();
+                finish_rx.recv().unwrap();
+                drop(work);
+                done_tx.send(()).unwrap();
+            })
+            .await
+        });
+        started_rx.await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(queue.acquire(1).await.is_err());
+        assert_eq!(queue.workers.available_permits(), 0);
+        assert_eq!(queue.budget.balance().active, 1);
+        finish_tx.send(()).unwrap();
+        done_rx.await.unwrap();
+        assert_eq!(queue.requests.available_permits(), 1);
+        assert_eq!(queue.bytes.available_permits(), 1);
+        assert_eq!(queue.workers.available_permits(), 1);
+        assert_eq!(queue.budget.balance().active, 0);
     }
 
     #[tokio::test(start_paused = true)]
