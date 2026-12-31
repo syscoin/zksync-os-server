@@ -73,11 +73,14 @@ for (const chain of [5757, 57, 5700]) {
   const args = coder.encode(['address', 'bytes32'], [implementation.address, implementation.runtimeHash]);
   assert.ok(template.endsWith(args.slice(2)));
   const report = execFileSync('forge', [
-    'test', '--json', '--root', '.', '--contracts', 'src', '--use', process.env.SOLC || 'solc',
+    // The receiver test records executed opcodes even in JSON mode.
+    'test', '-vvv', '--json', '--root', '.', '--contracts', 'src', '--use', process.env.SOLC || 'solc',
     '--evm-version', 'cancun', '--chain-id', String(chain),
-    '--match-contract', '^PaliFrame(MessageParityTest|RecoveryTestFreshness)$',
+    '--match-contract', '^PaliFrame(MessageParityTest|RecoveryTestFreshness|ReceiverTest)$',
   ], {
     cwd: new URL('../', import.meta.url),
+    // Forge includes execution traces in the JSON for passing tests too.
+    maxBuffer: 16 * 1024 * 1024,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'inherit'],
     env: {
@@ -94,6 +97,8 @@ for (const chain of [5757, 57, 5700]) {
   const results = Object.assign({}, ...suites.map((suite) => suite.test_results));
   for (const name of [
     'testReadOnlyStatelessMessage()', 'testRotationAndPolicy()', 'testWasmParity()',
+    'testReceiverInterfacesThroughColdProxy()', 'testReceiptWhileProtectedAndFrozen()',
+    'testCallbacksOnlyAcknowledgeDelivery()', 'testRejectMalformedReceiptAndUnknownSelector()',
     'testRejectEqualOwnerEvenWithAnotherCommitment()', 'testRejectOldOwnerWithCurrentApprover()',
     'testRejectEqualApproverEvenWithAnotherCommitment()', 'testRejectOldApproverWithCurrentOwner()',
     'testStaleRequestCanBeReplacedAfterExpiry()', 'testInterveningRotationsBelowBothTargetsRemainRecoverable()',

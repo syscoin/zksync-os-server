@@ -15,6 +15,7 @@ object "PaliFrameAccount" {
             if iszero(calldatasize()) { stop() }
             if callvalue() { revert(0, 0) }
             switch shr(224, calldataload(0))
+            case 0x4e9b1d08 { executeChecked() } // bytes4(keccak256("PaliFrameAccount.executeChecked.packed.v1"))
             case 0x1626ba7e { // isValidSignature(bytes32,bytes)
                 if validMessage() { answer(shl(224, 0x1626ba7e)) }
                 answer(shl(224, 0xffffffff))
@@ -190,7 +191,66 @@ object "PaliFrameAccount" {
                 activity(8, calldataload(164), 0)
                 stop()
             }
+            // Receiving tokens does not exercise spending authority. These selectors stay
+            // available under every policy, including a freeze. VERIFY takes priority above.
+            case 0x01ffc9a7 { // supportsInterface(bytes4)
+                if lt(calldatasize(), 36) { revert(0, 0) }
+                let id := calldataload(4)
+                answer(or(
+                    or(eq(id, shl(224, 0x01ffc9a7)), eq(id, shl(224, 0x1626ba7e))),
+                    or(eq(id, shl(224, 0x150b7a02)), eq(id, shl(224, 0x4e2312e0)))
+                ))
+            }
+            case 0x150b7a02 { // onERC721Received
+                checkTransfer(128)
+                pop(tailLength(100, 128, 1))
+                answer(shl(224, 0x150b7a02))
+            }
+            case 0xf23a6e61 { // onERC1155Received
+                checkTransfer(160)
+                pop(tailLength(132, 160, 1))
+                answer(shl(224, 0xf23a6e61))
+            }
+            case 0xbc197c81 { // onERC1155BatchReceived
+                checkTransfer(160)
+                if iszero(eq(tailLength(68, 160, 32), tailLength(100, 160, 32))) { revert(0, 0) }
+                pop(tailLength(132, 160, 1))
+                answer(shl(224, 0xbc197c81))
+            }
             default { revert(0, 0) }
+
+            function checkTransfer(head) {
+                if lt(calldatasize(), add(36, head)) { revert(0, 0) }
+                pop(addressArgument(4))
+                pop(addressArgument(36))
+            }
+            // Bound dynamic ABI fields without copying arbitrary token data or iterating over IDs.
+            function tailLength(at, head, stride) -> length {
+                let offset := calldataload(at)
+                let limit := sub(calldatasize(), 36)
+                if or(lt(offset, head), gt(offset, limit)) { revert(0, 0) }
+                length := calldataload(add(4, offset))
+                if gt(length, div(sub(limit, offset), stride)) { revert(0, 0) }
+            }
+
+            // The proxy must remain the caller. Fail inside this SENDER frame
+            // so its atomic group unwinds even if the target returned normally.
+            function executeChecked() {
+                onlySelfFrame()
+                if iszero(rotatedThisTx()) { revert(0, 0) }
+                if and(frameParam(3, txParam(10)), not(4)) { revert(0, 0) }
+                if or(or(or(sload(2), sload(3)), sload(5)), or(frozen(), needsKey())) { revert(0, 0) }
+                // A 20-byte target immediately follows the tag. Every remaining
+                // byte belongs to the call, including any trailing zeros.
+                if or(lt(calldatasize(), 24), gt(calldatasize(), add(24, 0x6000))) { revert(0, 0) }
+                let target := shr(96, calldataload(4))
+                if or(or(iszero(target), eq(target, address())), iszero(extcodesize(target))) { revert(0, 0) }
+                let size := sub(calldatasize(), 24)
+                calldatacopy(0, 24, size)
+                if iszero(call(gas(), target, 0, 0, size, 0, 32)) { revert(0, 0) }
+                if iszero(and(eq(returndatasize(), 32), eq(mload(0), 1))) { revert(0, 0) }
+                stop()
+            }
 
             function shrincsVerifier() -> target { target := 0x0102 }
             function verify() {

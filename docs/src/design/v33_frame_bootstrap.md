@@ -2,14 +2,36 @@
 
 This is the wallet-account bootstrap inventory for zkSYS **5757**, settling directly on NEVM **57**. It does not change the genesis overlay, proof parameters, settlement/deposit contracts, protocol-owned predeploys, or legacy networks. It is not a deployment receipt.
 
-With the compiler and Foundry pinned by the Native frame account workflow, generate the offline review manifest:
+Use the compiler and Foundry pinned by the Native frame account workflow to
+generate the five offline review manifests. Select the chain and account
+profile together before deriving a funding address.
 
 ```sh
-python3 contracts/frame-bootstrap.py --solc /path/to/solc-0.8.28 > frame-bootstrap.json
+solc=/path/to/solc-0.8.28
+python3 contracts/frame-bootstrap.py --solc "$solc" --chain-id 5757 --profile shared > frame-bootstrap.json
+for chain in 57 5700; do
+  python3 contracts/frame-bootstrap.py --solc "$solc" --chain-id "$chain" --profile ordinary > "nevm-ordinary-$chain.json"
+  python3 contracts/frame-bootstrap.py --solc "$solc" --chain-id "$chain" --profile guardian > "nevm-$chain.json"
+done
 ```
 
-Check the manifest SHA-256 against `.github/workflows/native-frame-account.yml`.
-The compact candidate derives implementation `0x71e9258f6075db445bb4efef14c1336610e0d0c3`.
+Check each SHA-256 against `.github/workflows/native-frame-account.yml`.
+Omitting both options still selects 5757 shared. For compatibility, omitting
+`--profile` on 57 or 5700 still generates the Guardian manifest.
+
+| Chain IDs | Profile | Implementation |
+| --- | --- | --- |
+| 5757 | shared | `0xdeef7ecc03f37e06cdd4535bafcb9a62ea070797` |
+| 57 and 5700 | ordinary | `0xdeef7ecc03f37e06cdd4535bafcb9a62ea070797` |
+| 57 and 5700 | guardian | `0x53a368f6e7aaa269d4338be64f25e81cc3d66a8b` |
+
+The ordinary NEVM profiles share implementation and proxy bytecode with
+5757. Each manifest carries its own execution chain ID, which enters the
+initial owner commitment. Only the 5757 manifest includes `settlementChainId`.
+CI checks the pinned Pali profile selection and all five predicted proxy
+addresses offline with one synthetic owner and deployment salt. These
+test addresses must never receive funds.
+
 The recovery creation prefix before constructor arguments has Keccak-256
 `0x4268f0a4914164960e8c655b0a4e8d5bce8421b43299f5dbbf2ae9cac126194e`.
 
@@ -32,6 +54,58 @@ uses a different key, witness and claim for leanSPHINCS at `0x81a3`.
 An Ethereum deployment needs its own authentication checks, gas calculations
 and verified deployment manifest. A verifier address supplied at registration
 would leave the other checks unchanged.
+
+## Checked calls
+
+The wallet chooses which calls require a boolean success result. For these it
+encodes a single `executeChecked` operation in a zero-value SENDER frame
+targeting the account. The first four bytes are `0x4e9b1d08`, derived from
+`bytes4(keccak256("PaliFrameAccount.executeChecked.packed.v1"))`. The next
+20 bytes are the target address. The remainder is the original calldata,
+up to 24 KiB, with no padding or length prefix. The frame already delimits
+the payload. Dapps supply ordinary calls through `wallet_sendCalls`.
+
+The account forwards the payload to another contract as the owner. It reverts unless the call succeeds and returns exactly
+one 32-byte word equal to 1. The account never interprets the inner selector.
+Call methods with no return value directly.
+
+Only an authenticated self frame after rotation in the same transaction can
+use this operation. It is disabled under Guardian protection. Use the standard
+`0x04` join flag between application frames and leave the rotation outside
+the group. A failed check restores all application state, including prior
+allowances. The fees, transaction nonce and owner rotation persist. A successful
+return alone cannot establish that a swap delivered the expected amount.
+
+## Receiving tokens
+
+A deployed Frame account has code. Safe ERC-721 and ERC-1155 transfers therefore
+ask it to acknowledge delivery. The receiver handles single NFTs and single or
+batched ERC-1155 transfers even under a freeze. Receiving needs no signature,
+changes no spending permissions and does not rotate keys. Acknowledging a token
+does not establish its authenticity. Unsolicited tokens can arrive.
+
+The proxy reports ERC-165, ERC-721 Receiver, ERC-1155 Receiver and ERC-1271.
+An ERC-1271 interface check describes the available method. The current policy
+still decides whether a particular signature is valid.
+
+Ordinary ERC-20 transfers need no callback. ERC-721 safe transfers call
+`onERC721Received`. ERC-1155 uses `onERC1155Received` for single transfers
+and `onERC1155BatchReceived` for batches. The combined receiver ID is
+`0x4e2312e0`. The fourth function, `supportsInterface`, reports these
+interfaces. ERC-1155 batch receipt is independent of wallet transaction batching.
+
+Use ERC-20 `transfer` where supported. The account does not register an
+[ERC-777](https://eips.ethereum.org/EIPS/eip-777) recipient with ERC-1820.
+Native `send` to a deployed proxy reverts. The proxy also rejects
+[ERC-1363](https://eips.ethereum.org/EIPS/eip-1363) transfer and approval
+callbacks. An application that expects the proxy to act on an allowance
+must use a different integration.
+
+Both implementation addresses and all derived proxy addresses change with this
+revision. For launch, derive each address from the current manifest for its
+chain and role before funding. The registered 5757 deposit replay uses the original
+implementation and signed transactions. The reference workflow checks that
+replay separately from new address derivation.
 
 ## Sign-in and destination confirmation
 
@@ -307,15 +381,14 @@ has its own entry. `estimatedFeeCount` counts historical gas-product estimates
 across all entries. A missing transaction body with no recorded charge
 also counts as an estimate in the unknown group.
 
-## Separate NEVM Guardian profile
+## NEVM account selection
 
-The opt-in `nevm-guardian-v1` implementation applies to new NEVM accounts.
-Generate a review manifest with `python3 contracts/frame-bootstrap.py --chain-id 57`
-or `--chain-id 5700`. Both use implementation
-`0xd647d14747ae99d41f6e5462a55a19da5d706770`. This changes the proxy creation
-code and therefore the funding address even with the same salt and initial
-owner. Retain the original profile for access to prior addresses. The default
-5757 manifest and the 5757 rules below stay unchanged.
+On NEVM, Pali selects the ordinary implementation when `accountProfile`
+is absent. The `nevm-ordinary-review-v1` manifest follows this convention.
+It retains the zero management tip limit. Setting `accountProfile` to
+`nevm-guardian-v1` opts new accounts into the Guardian implementation.
+This changes the proxy creation code and therefore the funding address
+even with the same salt and initial owner.
 
 A protected account pays for queueing before the second signer approves the
 payment. The installed single-key limit bounds the entire fee for that request
