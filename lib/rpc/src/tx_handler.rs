@@ -37,7 +37,7 @@ pub struct TxHandler<RpcStorage, Mempool> {
     acceptance_state: watch::Receiver<TransactionAcceptanceState>,
     tx_forwarder: Option<TxForwarder>,
     fixture_insertion: tokio::sync::Mutex<()>,
-    private_verification: std::sync::Arc<tokio::sync::Semaphore>,
+    private_verification: crate::frame_admission_queue::FrameAdmissionQueue,
     /// Optional policy client. When set, each incoming tx is simulated
     /// once with the validator wired in (admit + judge inline). Spares
     /// clients a `pending → no receipt` poll loop on a stable deny.
@@ -62,6 +62,8 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
         policy_client: Option<PolicyClient>,
         last_constructed_block_context: watch::Receiver<Option<BlockContext>>,
     ) -> Self {
+        let private_verification =
+            crate::frame_admission_queue::FrameAdmissionQueue::new(config.max_request_size_bytes());
         Self {
             config,
             storage,
@@ -71,7 +73,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             acceptance_state,
             tx_forwarder,
             fixture_insertion: Default::default(),
-            private_verification: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            private_verification,
             policy_client,
             last_constructed_block_context,
         }
@@ -130,16 +132,18 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 }
                 _ => return Err(EthSendRawTransactionError::FailedToDecodeSignedTransaction),
             };
-            let prepared = *self.last_constructed_block_context.borrow();
             let selected_profile = self.frame_profile;
             let fixture = self.config.ordinary_fixture_max_blocks.is_some();
             let raw = tx_bytes.clone();
             let storage = self.storage.clone();
             let permit = self
                 .private_verification
-                .clone()
-                .try_acquire_owned()
+                .acquire(raw.len())
+                .await
                 .map_err(|_| EthSendRawTransactionError::PrivateVerificationBusy)?;
+            // Select the parent only after waiting for a worker. The permit
+            // remains owned by the blocking work if the RPC caller disconnects.
+            let prepared = *self.last_constructed_block_context.borrow();
             let work = tokio::task::spawn_blocking(move || -> anyhow::Result<(L2Transaction, Option<zksync_os_multivm::AdmittedFrame>)> {
                 let _permit = permit;
                 use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
@@ -450,7 +454,7 @@ pub enum EthSendRawTransactionError {
     NotAcceptingTransactions(Vec<NotAcceptingReason>),
     #[error("ordinary fixture block capacity exhausted or reserved by pending transactions")]
     PrivateFixtureCapacity,
-    #[error("private signature verification is busy")]
+    #[error("Frame admission queue is full")]
     PrivateVerificationBusy,
     /// Errors related to the transaction pool
     #[error(transparent)]

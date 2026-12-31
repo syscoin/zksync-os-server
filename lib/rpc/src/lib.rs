@@ -14,6 +14,7 @@ mod eth_fill_transaction_handler;
 mod eth_filter;
 mod eth_impl;
 mod eth_pubsub_impl;
+mod frame_admission_queue;
 mod interop_commitment_tree;
 mod metrics;
 mod ots_impl;
