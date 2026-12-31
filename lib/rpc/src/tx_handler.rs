@@ -145,7 +145,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             // remains owned by the blocking work if the RPC caller disconnects.
             let prepared = *self.last_constructed_block_context.borrow();
             let work = tokio::task::spawn_blocking(move || -> anyhow::Result<(L2Transaction, Option<zksync_os_multivm::AdmittedFrame>)> {
-                let _permit = permit;
+                let _permit = permit.start();
                 use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
                 use zksync_os_interface::traits::ReadStorage as _;
                 // Public registration is checked when the listener starts. The parent's
@@ -247,6 +247,18 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
         }
 
         if let Some(policy_client) = &self.policy_client {
+            // The optional second Frame VM shares authorization's work budget,
+            // including failed policy checks and caller disconnects.
+            let permit = if matches!(l2_tx.inner(), L2Envelope::Frame(_)) {
+                Some(
+                    self.private_verification
+                        .acquire(tx_bytes.len())
+                        .await
+                        .map_err(|_| EthSendRawTransactionError::PrivateVerificationBusy)?,
+                )
+            } else {
+                None
+            };
             // `last_constructed_block_context` is None until the sequencer has
             // prepared its first block. In that startup window, fall back to a
             // synthesized pending block context derived from current state so
@@ -267,6 +279,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             // To be worth implementing it would also need to cover `eth_call` and
             // `eth_estimateGas`, which currently run under `#[method(blocking)]`.
             let sim = tokio::task::spawn_blocking(move || {
+                let _permit = permit.map(|permit| permit.start());
                 let pending = pending_context(&storage, chain_id, last_block_ctx)?;
                 let block_context = pending.block_context;
                 let storage_view = storage.state_view_at(pending.parent_block_number)?;

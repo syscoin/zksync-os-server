@@ -70,7 +70,7 @@ tikv-jemalloc-ctl = { workspace = true, optional = true }
 
 [dev-dependencies]
 httpmock.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
 
 [features]
 jemalloc = ["dep:tikv-jemalloc-ctl", "tikv-jemalloc-ctl/stats"]
