@@ -999,6 +999,50 @@ mod tests {
     }
 
     #[test]
+    fn reverted_sender_self_call_rolls_back_its_group_but_keeps_rotation() {
+        // Structural SENDER trace with short calldata tags. A separate rotation
+        // precedes an atomic self-call, external call and cleanup self-call.
+        let tx = zksync_os_types::FrameEnvelope::parse_general(Bytes::from_static(
+            &alloy::primitives::hex!(
+                "06f86c82167dc08094" "1111111111111111111111111111111111111111" "f848"
+                "ca028080c482c350808080"
+                "ce020480c482c3508080844e9b1d08"
+                "de0204942222222222222222222222222222222222222222c482c350808080"
+                "ce028080c482c3508080844e9b1d08"
+                "c684ffffffff80c0"
+            ),
+        ))
+        .unwrap();
+        let sender = tx.claimed_sender();
+        let call = |to, input| CallFrame {
+            from: sender,
+            to: Some(to),
+            value: Some(U256::ZERO),
+            input,
+            ..make_empty_call_frame()
+        };
+        let mut calls = [
+            call(sender, Bytes::new()),
+            call(sender, Bytes::from_static(&[0x4e, 0x9b, 0x1d, 0x08])),
+            call(Address::repeat_byte(0x22), Bytes::new()),
+            call(sender, Bytes::from_static(&[0x4e, 0x9b, 0x1d, 0x08])),
+        ];
+        // The token CALL itself succeeded with false. Its caller reverted.
+        let token = CallFrame {
+            output: Some(Bytes::from_static(&[0; 32])),
+            ..call(Address::repeat_byte(0x33), Bytes::new())
+        };
+        calls[3].calls.push(token.clone());
+        calls[3].error = Some("execution reverted".into());
+        mark_atomic_rollbacks(&mut calls, &tx, [1, 1, 1, 0].into_iter()).unwrap();
+        assert!(calls[0].error.is_none());
+        assert_eq!(calls[1].error.as_deref(), Some("atomic batch reverted"));
+        assert_eq!(calls[2].error.as_deref(), Some("atomic batch reverted"));
+        assert_eq!(calls[3].error.as_deref(), Some("execution reverted"));
+        assert_eq!(calls[3].calls, [token]);
+    }
+
+    #[test]
     fn general_frame_logs_exclude_rolled_back_actions() {
         let event = CallLogFrame {
             address: Some(Address::repeat_byte(1)),
