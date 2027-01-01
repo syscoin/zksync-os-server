@@ -37,7 +37,7 @@ pub struct TxHandler<RpcStorage, Mempool> {
     acceptance_state: watch::Receiver<TransactionAcceptanceState>,
     tx_forwarder: Option<TxForwarder>,
     fixture_insertion: tokio::sync::Mutex<()>,
-    private_verification: std::sync::Arc<tokio::sync::Semaphore>,
+    private_verification: crate::frame_admission_queue::FrameAdmissionQueue,
     /// Optional policy client. When set, each incoming tx is simulated
     /// once with the validator wired in (admit + judge inline). Spares
     /// clients a `pending → no receipt` poll loop on a stable deny.
@@ -62,6 +62,8 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
         policy_client: Option<PolicyClient>,
         last_constructed_block_context: watch::Receiver<Option<BlockContext>>,
     ) -> Self {
+        let private_verification =
+            crate::frame_admission_queue::FrameAdmissionQueue::new(config.max_request_size_bytes());
         Self {
             config,
             storage,
@@ -71,7 +73,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             acceptance_state,
             tx_forwarder,
             fixture_insertion: Default::default(),
-            private_verification: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            private_verification,
             policy_client,
             last_constructed_block_context,
         }
@@ -108,7 +110,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             None
         };
 
-        let (l2_tx, frame_admission) = if tx_bytes.first() == Some(&6) {
+        let (l2_tx, frame_admission, frame_lease) = if tx_bytes.first() == Some(&6) {
             use zk_os_api_0_5_6::frame_profile::{FrameProfile, ZKSYS_CHAIN_ID};
             let chain_id = self.chain_id;
             let genesis = match (chain_id, self.config.local_private_payments_genesis) {
@@ -130,18 +132,21 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 }
                 _ => return Err(EthSendRawTransactionError::FailedToDecodeSignedTransaction),
             };
-            let prepared = *self.last_constructed_block_context.borrow();
             let selected_profile = self.frame_profile;
             let fixture = self.config.ordinary_fixture_max_blocks.is_some();
             let raw = tx_bytes.clone();
             let storage = self.storage.clone();
             let permit = self
                 .private_verification
-                .clone()
-                .try_acquire_owned()
+                .acquire(raw.len())
+                .await
                 .map_err(|_| EthSendRawTransactionError::PrivateVerificationBusy)?;
+            let lease = permit.lease();
+            // Select the parent only after waiting for a worker. The permit
+            // remains owned by the blocking work if the RPC caller disconnects.
+            let prepared = *self.last_constructed_block_context.borrow();
             let work = tokio::task::spawn_blocking(move || -> anyhow::Result<(L2Transaction, Option<zksync_os_multivm::AdmittedFrame>)> {
-                let _permit = permit;
+                let _permit = permit.start();
                 use zk_os_api_0_5_6::frame_profile::{self, FrameProfile};
                 use zksync_os_interface::traits::ReadStorage as _;
                 // Public registration is checked when the listener starts. The parent's
@@ -215,13 +220,15 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                 let sender = tx.claimed_sender();
                 Ok((L2Transaction::new_unchecked(L2Envelope::Frame(tx), sender), None))
             });
-            work.await
+            let (tx, admission) = work
+                .await
                 .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?
                 .map_err(|error| {
                     error
                         .downcast()
                         .unwrap_or(EthSendRawTransactionError::InvalidTransactionSignature)
-                })?
+                })?;
+            (tx, admission, Some(lease))
         } else {
             if self.frame_profile == zk_os_api_0_5_6::frame_profile::FrameProfile::Canonical {
                 return Err(EthSendRawTransactionError::FrameRejected(anyhow::anyhow!(
@@ -235,6 +242,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
                     .try_into_recovered()
                     .map_err(|_| EthSendRawTransactionError::InvalidTransactionSignature)?,
                 None,
+                None,
             )
         };
         let hash = *l2_tx.hash();
@@ -243,6 +251,19 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
         }
 
         if let Some(policy_client) = &self.policy_client {
+            // The optional second Frame VM shares authorization's work budget,
+            // including failed policy checks and caller disconnects. Keep the
+            // accepted intake lease so later arrivals cannot evict this stage.
+            let permit = if let Some(lease) = frame_lease {
+                Some(
+                    self.private_verification
+                        .resume(lease)
+                        .await
+                        .map_err(|_| EthSendRawTransactionError::PrivateVerificationBusy)?,
+                )
+            } else {
+                None
+            };
             // `last_constructed_block_context` is None until the sequencer has
             // prepared its first block. In that startup window, fall back to a
             // synthesized pending block context derived from current state so
@@ -263,6 +284,7 @@ impl<RpcStorage: ReadRpcStorage, Mempool: L2Subpool> TxHandler<RpcStorage, Mempo
             // To be worth implementing it would also need to cover `eth_call` and
             // `eth_estimateGas`, which currently run under `#[method(blocking)]`.
             let sim = tokio::task::spawn_blocking(move || {
+                let _permit = permit.map(|permit| permit.start());
                 let pending = pending_context(&storage, chain_id, last_block_ctx)?;
                 let block_context = pending.block_context;
                 let storage_view = storage.state_view_at(pending.parent_block_number)?;
@@ -450,7 +472,7 @@ pub enum EthSendRawTransactionError {
     NotAcceptingTransactions(Vec<NotAcceptingReason>),
     #[error("ordinary fixture block capacity exhausted or reserved by pending transactions")]
     PrivateFixtureCapacity,
-    #[error("private signature verification is busy")]
+    #[error("Frame admission queue is full")]
     PrivateVerificationBusy,
     /// Errors related to the transaction pool
     #[error(transparent)]

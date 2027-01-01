@@ -169,17 +169,19 @@ impl AdmittedFrame {
         };
         let (mut funds, _) = Self::funds(&mut state, tx.signer(), parent)?;
         funds.parent.fee_tank = funds.tank.map(|credit| credit.tank);
-        let output = crate::run_block(
-            context,
-            state.clone(),
-            state,
-            TxListSource {
-                transactions: vec![tx.clone().encode()].into(),
-            },
-            NoopTxCallback,
-            &mut NopTracer,
-            &mut NopValidator,
-        )?;
+        let output = preflight_then_run(funds.parent, intent, funds, || {
+            crate::run_block(
+                context,
+                state.clone(),
+                state,
+                TxListSource {
+                    transactions: vec![tx.clone().encode()].into(),
+                },
+                NoopTxCallback,
+                &mut NopTracer,
+                &mut NopValidator,
+            )
+        })?;
         if let [Err(reason)] = output.tx_results.as_slice() {
             anyhow::bail!("canonical guest rejected frame: {reason:?}");
         }
@@ -234,6 +236,19 @@ struct ParentFunds {
     /// Read from the pinned tank at `parent`, not a user-supplied override.
     /// If the pinned contract exists but the read failed, do not manufacture a zero.
     tank: Option<TankCredit>,
+}
+
+// This is only a cheap rejection check. The signed guest execution and its
+// observed payer remain mandatory before constructing an AdmittedFrame.
+fn preflight_then_run<T>(
+    parent: Parent,
+    intent: Intent,
+    funds: ParentFunds,
+    run: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    Hold::quote(parent, intent, funds)
+        .map_err(|error| anyhow!("frame admission preflight rejected: {error:?}"))?;
+    run()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -425,6 +440,54 @@ mod tests {
                     receipt(requested, FrameFeeAsset::NativeSys)
                 ),
                 Err(Rejected::WrongSource)
+            );
+        }
+    }
+
+    #[test]
+    fn known_funding_and_nonce_failures_do_not_run_the_guest() {
+        let requested = intent(8, 3);
+        for available in [
+            funds(0, 0),
+            funds(10, 7),
+            funds(2, 90),
+            ParentFunds {
+                nonce: 4,
+                ..funds(11, 0)
+            },
+        ] {
+            let executed = std::cell::Cell::new(false);
+            let result = preflight_then_run(parent(), requested, available, || {
+                executed.set(true);
+                Ok(())
+            });
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("preflight rejected")
+            );
+            assert!(!executed.get());
+        }
+    }
+
+    #[test]
+    fn funded_preflight_still_requires_guest_success() {
+        for (requested, available) in [
+            (intent(8, 3), funds(11, 0)),
+            (intent(8, 0), funds(0, 8)),
+            (intent(8, 3), funds(3, 8)),
+        ] {
+            let executed = std::cell::Cell::new(false);
+            let result: anyhow::Result<()> =
+                preflight_then_run(parent(), requested, available, || {
+                    executed.set(true);
+                    anyhow::bail!("guest authorization rejected");
+                });
+            assert!(executed.get());
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "guest authorization rejected"
             );
         }
     }
