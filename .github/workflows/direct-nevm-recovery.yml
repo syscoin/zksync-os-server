@@ -16,6 +16,12 @@ on:
       - 'node/bin/src/local_finality*.rs'
       - 'node/bin/src/local_finality/**'
       - 'node/bin/src/lib.rs'
+      - 'node/bin/examples/direct_gkr_prove.rs'
+      - 'node/bin/examples/fixtures/registered_batch*.json'
+      - 'node/bin/src/direct_finality_tests.rs'
+      - 'lib/batch_types/**'
+      - 'lib/contract_interface/**'
+      - 'lib/native_pig/**'
       - 'lib/batch_verification/**'
       - 'lib/l1_sender/**'
       - 'lib/l1_watcher/**'
@@ -72,6 +78,8 @@ jobs:
             cargo test --locked -p "$1" --lib "$2" -- "${@:3}" | tee "$RUNNER_TEMP/test-result"
             grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/test-result"
           }
+          check zksync_os_contract_interface v33_
+          check zksync_os_batch_types v33_
           check zksync_os_l1_sender tests::
           check zksync_os_l1_watcher tests::
           check zksync_os_network simultaneous_peers_advance_one_shared_replay_cursor_once
@@ -86,6 +94,9 @@ jobs:
           check zksync_os_server prover_api::direct_receipts::tests
           check zksync_os_server direct_finality_tests
           check zksync_os_server replay_profile_tests
+          cargo test --locked -p zksync_os_server --example direct_gkr_prove \
+            registered_batch_matches_executor_and_guest | tee "$RUNNER_TEMP/commit-vector"
+          grep -Eq '^test result: ok\. 1 passed;' "$RUNNER_TEMP/commit-vector"
       - name: Spend registered 5757 deposits using the release Frame implementation
         shell: bash
         run: |

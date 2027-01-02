@@ -126,7 +126,7 @@ impl LocalHistory {
             self.sl_chain_id,
         )?;
         check_output(
-            pending.into_stored(),
+            pending.into_stored(previous.state_commitment),
             self.terminal(last, hashes)?,
             &batch.batch_info,
         )?;
@@ -443,7 +443,10 @@ mod tests {
         let pending: zksync_os_batch_types::PendingBatchInfo =
             serde_json::from_str(include_str!("../examples/fixtures/registered_batch1.json"))
                 .unwrap();
-        let stored = pending.into_stored();
+        let previous: StoredBatchInfo =
+            serde_json::from_str(include_str!("../examples/fixtures/registered_batch0.json"))
+                .unwrap();
+        let stored = pending.into_stored(previous.state_commitment);
         check_output(stored.clone(), stored.state_commitment, &stored).unwrap();
         let mut different = stored.clone();
         different.commitment = !different.commitment;
@@ -456,7 +459,10 @@ mod tests {
         let pending: zksync_os_batch_types::PendingBatchInfo =
             serde_json::from_str(include_str!("../examples/fixtures/registered_batch1.json"))
                 .unwrap();
-        let stored = pending.into_stored();
+        let previous: StoredBatchInfo =
+            serde_json::from_str(include_str!("../examples/fixtures/registered_batch0.json"))
+                .unwrap();
+        let stored = pending.into_stored(previous.state_commitment);
         let mut batch = PersistedBatch {
             committed_batch: zksync_os_batch_types::DiscoveredCommittedBatch {
                 batch_info: stored.clone(),

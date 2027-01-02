@@ -35,7 +35,7 @@ pub fn expected_public_input_registers(
             )
         }
         ProvingVersion::V6 | ProvingVersion::V7 => {
-            let stored = batch_metadata.batch_info.clone().into_stored();
+            let stored = batch_metadata.stored_batch_info();
             keccak256(
                 [
                     state_before.0,

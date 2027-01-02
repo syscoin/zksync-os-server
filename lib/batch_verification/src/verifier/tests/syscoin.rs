@@ -141,6 +141,139 @@ fn save_witness(dir: Option<&std::path::Path>, batch: &zksync_os_native_pig::Nat
     .unwrap();
 }
 
+// Reproduce Era's MultisigCommitter digest independently of the server's
+// signature helper and commit calldata encoder.
+fn multisig_digest(
+    previous: &StoredBatchInfo,
+    commit: zksync_os_contract_interface::IExecutorV33::CommitBatchInfoZKsyncOS,
+) -> B256 {
+    use alloy::sol_types::SolValue;
+    use zksync_os_contract_interface::IExecutor;
+
+    let domain_type =
+        "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
+    let commit_type = "CommitBatchesMultisig(address chainAddress,uint256 processBatchFrom,uint256 processBatchTo,bytes batchData)";
+    let domain = keccak256(
+        (
+            keccak256(domain_type),
+            keccak256("MultisigCommitter"),
+            keccak256("1"),
+            U256::from(L1),
+            VALIDATOR_TIMELOCK,
+        )
+            .abi_encode_params(),
+    );
+    let number = U256::from(commit.batchNumber);
+    let body = (IExecutor::StoredBatchInfo::from(previous), vec![commit]).abi_encode_params();
+    let data_hash = keccak256([&[5u8][..], body.as_slice()].concat());
+    let message =
+        keccak256((keccak256(commit_type), DIAMOND, number, number, data_hash).abi_encode_params());
+    keccak256([&b"\x19\x01"[..], domain.as_slice(), message.as_slice()].concat())
+}
+
+async fn check_external_signature(
+    record: &ReplayRecord,
+    tree: MerkleTree<RocksDBWrapper>,
+    state: &MemoryStateHistory,
+    previous: &StoredBatchInfo,
+    pending: &PendingBatchInfo,
+) {
+    use alloy::sol_types::SolValue;
+    use zksync_os_contract_interface::{IExecutor, IExecutorV33};
+
+    let mut block = empty_tree_block(&tree, record.protocol_version.clone());
+    block.record = record.clone();
+    let mut l1 = test_l1_state().await;
+    l1.l1_chain_id = L1;
+    let mut responder = BatchVerificationResponder::new(
+        L2,
+        DIAMOND,
+        SecretString::from(PRIVATE_KEY.to_owned()),
+        DummyFinality::zero(),
+        l1,
+        state.clone(),
+        tree,
+        mpsc::channel(1).1,
+        broadcast::channel(1).0,
+    );
+    responder.block_cache.insert(1, Arc::new(block)).unwrap();
+    let mut envelope = crate::tests::dummy_batch_envelope(1, 1, 1);
+    envelope.batch.chain_address = DIAMOND;
+    envelope.batch.previous_stored_batch_info = previous.clone();
+    envelope.batch.batch_info = pending.clone();
+    let request = encode_verify_batch_request(&envelope, REQUEST_ID).unwrap();
+    let mut commit =
+        IExecutorV33::CommitBatchInfoZKsyncOS::abi_decode_validate(&request.commit_data).unwrap();
+    assert_eq!(
+        commit.chainConfigHash,
+        B256::from(zksync_os_native_pig::v33_chain_config(L2).unwrap().hash())
+    );
+    let digest = multisig_digest(previous, commit.clone());
+    commit.chainConfigHash = !commit.chainConfigHash;
+    let mut wrong_config = request.clone();
+    wrong_config.commit_data = commit.abi_encode().into();
+    let mut other_chain = request.clone();
+    let mut foreign = pending.commit_info.clone();
+    foreign.chain_id = CHAIN_ID;
+    other_chain.commit_data = IExecutorV33::CommitBatchInfoZKsyncOS::from(foreign)
+        .abi_encode()
+        .into();
+    let mut old_abi = request.clone();
+    old_abi.commit_data = IExecutor::CommitBatchInfoZKsyncOS::from(pending.commit_info.clone())
+        .abi_encode()
+        .into();
+    let mut wrong_protocol = old_abi.clone();
+    wrong_protocol.execution_protocol_version -= 1;
+    let mut wrong_parent = request.clone();
+    let mut parent = IExecutor::StoredBatchInfo::from(previous);
+    parent.batchHash = !parent.batchHash;
+    wrong_parent.prev_commit_data = parent.abi_encode().into();
+    let mut extra_parent_word = request.clone();
+    extra_parent_word.prev_commit_data =
+        [&request.prev_commit_data[..], &[0u8; 32]].concat().into();
+    let mut extra_commit_word = request.clone();
+    extra_commit_word.commit_data = [&request.commit_data[..], &[0u8; 32]].concat().into();
+    let mut wrong_state = request.clone();
+    let mut output = pending.commit_info.clone();
+    output.new_state_commitment = !output.new_state_commitment;
+    wrong_state.commit_data = IExecutorV33::CommitBatchInfoZKsyncOS::from(output)
+        .abi_encode()
+        .into();
+    for invalid in [
+        wrong_config,
+        other_chain,
+        old_abi,
+        wrong_protocol,
+        wrong_parent,
+        extra_parent_word,
+        extra_commit_word,
+        wrong_state,
+    ] {
+        assert!(matches!(
+            responder.handle_verification_message(invalid).await.result,
+            VerifyBatchOutcome::Refused(_)
+        ));
+    }
+
+    // A refused proposal must leave the responder available for the canonical replay.
+    let reply = responder.handle_verification_message(request).await;
+    let VerifyBatchOutcome::Approved(bytes) = reply.result else {
+        panic!("v33 replay refused: {:?}", reply.result);
+    };
+    let signature = alloy::primitives::Signature::from_raw(&bytes).unwrap();
+    let signer = responder.signer.address();
+    assert_eq!(
+        signature.recover_address_from_prehash(&digest).unwrap(),
+        signer
+    );
+    assert_ne!(
+        signature
+            .recover_address_from_prehash(&multisig_digest(previous, commit))
+            .unwrap(),
+        signer
+    );
+}
+
 // SYSCOIN: Keep the generic development chain test separate. These are real events
 // from an isolated registration on Anvil, using the release genesis and chain IDs.
 #[test]
@@ -221,14 +354,19 @@ async fn replay_deposit(spend: bool) {
     ];
     record.block_context.timestamp = 1_733_000_421;
     let mut state = MemoryStateHistory::from_genesis_state(&genesis);
-    let initial = run(&record, tree, &state);
+    let initial = run(&record, tree.clone(), &state);
     assert_eq!(initial.upgrade_tx_hash, Some(upgrade_hash));
     assert_eq!(initial.number_of_layer1_txs, 0);
     let (first, _) = initial
         .seal_syscoin_poda_batch(&previous, 1, 1..=1, &protocol, L2, L1)
         .unwrap();
     save_witness(directory.as_deref(), &initial);
-    let previous = first.into_stored();
+    if !spend {
+        check_external_signature(&record, tree.clone(), &state, &previous, &first).await;
+    }
+    drop(tree);
+    let previous = first.into_stored(previous.state_commitment);
+    assert_eq!(previous.commitment, initial.batch_public_input_hash);
     let service = dir.path().join("block-1.json");
     std::fs::write(&service, serde_json::to_vec(&record).unwrap()).unwrap();
     let (hash, entries) = forward(&record, &mut state.view);
@@ -279,6 +417,8 @@ async fn replay_deposit(spend: bool) {
     let (pending, _) = original
         .seal_syscoin_poda_batch(&previous, 2, 2..=2, &protocol, L2, L1)
         .unwrap();
+    let stored = pending.clone().into_stored(previous.state_commitment);
+    assert_eq!(stored.commitment, original.batch_public_input_hash);
 
     assert_eq!(
         original.batch_public_input_hash,
@@ -302,6 +442,7 @@ async fn replay_deposit(spend: bool) {
         let (again, _) = reopened
             .seal_syscoin_poda_batch(&previous, 2, 2..=2, &protocol, L2, L1)
             .unwrap();
+        assert_eq!(again.clone().into_stored(previous.state_commitment), stored);
         assert_eq!(
             serde_json::to_value(&pending).unwrap(),
             serde_json::to_value(&again).unwrap()
@@ -319,14 +460,7 @@ async fn replay_deposit(spend: bool) {
         );
         assert!(
             reopened
-                .seal_syscoin_poda_batch(
-                    &pending.clone().into_stored(),
-                    2,
-                    2..=2,
-                    &protocol,
-                    L2,
-                    L1
-                )
+                .seal_syscoin_poda_batch(&stored, 2, 2..=2, &protocol, L2, L1)
                 .is_err()
         );
 
@@ -341,7 +475,7 @@ async fn replay_deposit(spend: bool) {
                 replayed,
                 &path,
                 deposit_hash,
-                pending.clone().into_stored(),
+                stored.clone(),
                 &protocol,
                 directory.as_deref(),
             );
@@ -563,7 +697,8 @@ fn spend_credit(
             .seal_syscoin_poda_batch(&parent, n, n..=n, protocol, L2, L1)
             .unwrap();
         save_witness(directory, &input);
-        parent = sealed.into_stored();
+        parent = sealed.into_stored(parent.state_commitment);
+        assert_eq!(parent.commitment, input.batch_public_input_hash);
         let (block_hash, writes) = forward(&replay, &mut state.view);
         previous_hash = block_hash;
         open().extend(&writes).unwrap();

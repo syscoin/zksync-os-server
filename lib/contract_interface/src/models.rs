@@ -1,4 +1,4 @@
-use crate::{IExecutor, IExecutorV29, IExecutorV30};
+use crate::{IExecutor, IExecutorV29, IExecutorV30, IExecutorV33, L2DACommitmentScheme};
 use alloy::primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy::sol_types::SolValue;
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,16 @@ impl StoredBatchInfo {
         let abi_encoded = IExecutor::StoredBatchInfo::from(self).abi_encode_params();
         keccak256(abi_encoded.as_slice())
     }
+
+    /// A v33 parent must round-trip through the local model without discarding any signed words.
+    pub fn try_from_v33(value: IExecutor::StoredBatchInfo) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            value.indexRepeatedStorageChanges == 0 && value.timestamp.is_zero(),
+            "nonzero reserved words in v33 stored batch"
+        );
+        u64::try_from(value.numberOfLayer1Txs)?;
+        Ok(value.into())
+    }
 }
 
 impl From<&StoredBatchInfo> for IExecutor::StoredBatchInfo {
@@ -107,7 +117,7 @@ impl From<&StoredBatchInfo> for IExecutor::StoredBatchInfo {
             value.l2_to_l1_logs_root_hash,
             // `timestamp` - Not used in ZKsync OS, must be zero
             U256::from(0),
-            // `commitment` - For ZKsync OS batches we store batch output hash here
+            // v33 stores the full proof input. The genesis value remains as registered.
             value.commitment,
         ))
     }
@@ -180,7 +190,23 @@ impl From<crate::L2DACommitmentScheme> for DACommitmentScheme {
     }
 }
 
-/// User-friendly version of [`IExecutor::CommitBatchInfoZKsyncOS`].
+/// Mirrors the pinned v33 guest's ChainConfig::hash and ZKChainBase. Execution uses the
+/// EIP-7825 gas cap, disabled FRI verification and full pubdata, independent of the DA scheme.
+pub fn v33_chain_config_hash(chain_id: u64) -> B256 {
+    const DEFAULT_MAX_TX_GAS_LIMIT: u64 = 1 << 24;
+    keccak256(
+        (
+            U256::from(chain_id),
+            U256::ZERO,
+            U256::from(DEFAULT_MAX_TX_GAS_LIMIT),
+            U256::ZERO,
+        )
+            .abi_encode(),
+    )
+}
+
+/// The v33 config word is derived from local execution settings and checked on ingress.
+/// It is never copied from the sender into the persisted batch model.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct CommitBatchInfo {
     pub batch_number: u64,
@@ -234,6 +260,67 @@ impl From<CommitBatchInfo> for IExecutor::CommitBatchInfoZKsyncOS {
             Bytes::from(value.operator_da_input),
             U256::from(value.sl_chain_id),
         ))
+    }
+}
+
+impl From<CommitBatchInfo> for IExecutorV33::CommitBatchInfoZKsyncOS {
+    fn from(value: CommitBatchInfo) -> Self {
+        Self {
+            batchNumber: value.batch_number,
+            newStateCommitment: value.new_state_commitment,
+            numberOfLayer1Txs: U256::from(value.number_of_layer1_txs),
+            numberOfLayer2Txs: U256::from(value.number_of_layer2_txs),
+            priorityOperationsHash: value.priority_operations_hash,
+            dependencyRootsRollingHash: value.dependency_roots_rolling_hash,
+            l2LogsTreeRoot: value.l2_to_l1_logs_root_hash,
+            daCommitmentScheme: value.l2_da_commitment_scheme.into(),
+            daCommitment: value.da_commitment,
+            firstBlockTimestamp: value.first_block_timestamp,
+            firstBlockNumber: value.first_block_number.expect("v33 first block number"),
+            lastBlockTimestamp: value.last_block_timestamp,
+            lastBlockNumber: value.last_block_number.expect("v33 last block number"),
+            chainId: U256::from(value.chain_id),
+            operatorDAInput: Bytes::from(value.operator_da_input),
+            slChainId: U256::from(value.sl_chain_id),
+            chainConfigHash: v33_chain_config_hash(value.chain_id),
+        }
+    }
+}
+
+impl TryFrom<IExecutorV33::CommitBatchInfoZKsyncOS> for CommitBatchInfo {
+    type Error = anyhow::Error;
+
+    fn try_from(value: IExecutorV33::CommitBatchInfoZKsyncOS) -> anyhow::Result<Self> {
+        let chain_id = u64::try_from(value.chainId)?;
+        anyhow::ensure!(
+            value.chainConfigHash == v33_chain_config_hash(chain_id),
+            "v33 commit configuration differs from local execution for chain {chain_id}"
+        );
+        anyhow::ensure!(
+            !matches!(
+                value.daCommitmentScheme,
+                L2DACommitmentScheme::NONE | L2DACommitmentScheme::__Invalid
+            ),
+            "invalid v33 DA commitment scheme"
+        );
+        Ok(Self {
+            batch_number: value.batchNumber,
+            new_state_commitment: value.newStateCommitment,
+            number_of_layer1_txs: u64::try_from(value.numberOfLayer1Txs)?,
+            number_of_layer2_txs: u64::try_from(value.numberOfLayer2Txs)?,
+            priority_operations_hash: value.priorityOperationsHash,
+            dependency_roots_rolling_hash: value.dependencyRootsRollingHash,
+            l2_to_l1_logs_root_hash: value.l2LogsTreeRoot,
+            l2_da_commitment_scheme: value.daCommitmentScheme.into(),
+            da_commitment: value.daCommitment,
+            first_block_timestamp: value.firstBlockTimestamp,
+            first_block_number: Some(value.firstBlockNumber),
+            last_block_timestamp: value.lastBlockTimestamp,
+            last_block_number: Some(value.lastBlockNumber),
+            chain_id,
+            operator_da_input: value.operatorDAInput.to_vec(),
+            sl_chain_id: u64::try_from(value.slChainId)?,
+        })
     }
 }
 

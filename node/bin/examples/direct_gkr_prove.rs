@@ -67,16 +67,34 @@ mod tests {
             config,
             b256!("4eca17b0ae49ab6102f869e022ce951a4c81c0d1086a7285d3577e693acc0c33")
         );
+        // Shared with Era's registered PoDA commit fixture.
+        let commit = zksync_os_contract_interface::calldata::encode_commit_batch_data(
+            &previous,
+            batch.commit_info.clone(),
+            batch.protocol_version.minor,
+        );
+        assert_eq!(commit.len(), 993);
+        assert_eq!(
+            keccak256(commit),
+            b256!("adee0e7ff467b7416c1bf62e4f290847a996a2ffadaac14de8e95c2f204435c5")
+        );
+        assert_eq!(
+            batch
+                .clone()
+                .into_stored(previous.state_commitment)
+                .commitment,
+            statement
+        );
         // Derived independently with cast from the pinned Era BatchDecoder and Executor ABIs.
         let call = direct_gkr_prove_call(diamond, &previous, &batch, config, statement).unwrap();
         assert_eq!(call.len(), 900);
         assert_eq!(
             keccak256(call),
-            b256!("e76d51ba746990c8b2d5a786fd3ecc64fbb2a0288d9ee68cd5f43d5e9ebfdcb3")
+            b256!("441437fd717e3b1d67adfef7ad369712c170bad30250132aab36a631c7570568")
         );
         assert_eq!(
-            batch.clone().into_stored().hash(),
-            b256!("a320eb1117a7315fb57687b2f2405605e0b02a2cab9a0e9acf44bb733f8d8ba8")
+            batch.clone().into_stored(previous.state_commitment).hash(),
+            b256!("f636e2ca31849b448d8a42dcc4fa94e23da9bd571d27dc48128683c1e554bb1c")
         );
         assert!(direct_gkr_prove_call(diamond, &previous, &batch, config, B256::ZERO).is_err());
         assert!(direct_gkr_prove_call(diamond, &previous, &batch, B256::ZERO, statement).is_err());

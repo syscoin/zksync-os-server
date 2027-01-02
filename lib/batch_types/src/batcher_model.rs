@@ -54,6 +54,12 @@ pub struct BatchMetadata {
 }
 
 impl BatchMetadata {
+    pub fn stored_batch_info(&self) -> StoredBatchInfo {
+        self.batch_info
+            .clone()
+            .into_stored(self.previous_stored_batch_info.state_commitment)
+    }
+
     /// Gets batch metadata verification key hash.
     pub fn verification_key_hash(&self) -> anyhow::Result<&'static str> {
         Ok(

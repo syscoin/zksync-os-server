@@ -13,7 +13,7 @@ use std::ops::RangeInclusive;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::time::sleep;
-use zksync_os_batch_types::{CommittedBatchInfo, DiscoveredCommittedBatch};
+use zksync_os_batch_types::DiscoveredCommittedBatch;
 use zksync_os_contract_interface::IExecutor;
 use zksync_os_contract_interface::IExecutor::ReportCommittedBatchRangeZKsyncOS;
 use zksync_os_contract_interface::ZkChain;
@@ -212,7 +212,7 @@ impl CommittedBatchProvider {
                          (reverted after startup state was read?)"
                     )
                 })?;
-                let commit_info = util::fetch_commit_batch_info(
+                let calldata = util::fetch_commit_batch_info(
                     &self.diamond_proxy_l1,
                     swept_commit.tx_hash,
                     swept_commit.l1_block_number,
@@ -220,11 +220,7 @@ impl CommittedBatchProvider {
                     batch_number,
                 )
                 .await?;
-                let batch_info = CommittedBatchInfo {
-                    commit_info,
-                    commitment: swept_commit.commitment,
-                }
-                .into_stored();
+                let batch_info = swept_commit.events.checked_batch(calldata)?.into_stored();
                 // The event sweep determines liveness. The on-chain hash independently
                 // checks the decoded calldata and commitment.
                 let live_hash = self
@@ -323,14 +319,11 @@ async fn sweep_startup_commits(
     })
 }
 
-/// A batch commit collected by [`sweep_committed_batch_events`]: the batch's last
-/// `ReportCommittedBatchRangeZKsyncOS` and `BlockCommit` event pair within the swept range.
-#[derive(Debug, Clone)]
+/// The surviving commit and its metadata within the swept range.
 struct SweptCommit {
     /// Range of L2 blocks that belong to this batch.
     block_range: RangeInclusive<BlockNumber>,
-    /// Batch commitment from the `BlockCommit` event.
-    commitment: B256,
+    events: util::CommitEvents,
     /// Transaction that committed the batch.
     tx_hash: TxHash,
     /// Settlement-layer block the commit was observed in.
@@ -338,10 +331,9 @@ struct SweptCommit {
     l1_block_hash: B256,
 }
 
-/// Collects the latest `ReportCommittedBatchRangeZKsyncOS` + `BlockCommit` event pair per batch
-/// number in `[from_block, latest]` with a single chunked `eth_getLogs` pass.
-///
-/// An affecting revert removes both events, including when a replacement shares its block.
+/// Collects the latest matching commit events per batch in `[from_block, latest]` with a
+/// single chunked `eth_getLogs` pass. A revert removes all metadata for reverted batches
+/// even when a replacement shares its block.
 ///
 /// Runtime is linear in the swept range (one sequential `eth_getLogs` per `max_blocks_per_query`
 /// blocks), so this can take minutes when `from_block` lags days behind the L1 tip.
@@ -369,6 +361,7 @@ async fn sweep_committed_batch_events(
             .event_signature(vec![
                 ReportCommittedBatchRangeZKsyncOS::SIGNATURE_HASH,
                 IExecutor::BlockCommit::SIGNATURE_HASH,
+                IExecutor::ReportCommittedBatchProtocolVersion::SIGNATURE_HASH,
                 IExecutor::BlocksRevert::SIGNATURE_HASH,
             ])
             .from_block(start)
@@ -397,7 +390,14 @@ struct CommitLocation {
 #[derive(Default)]
 struct CommitSweep {
     reports: HashMap<u64, (RangeInclusive<BlockNumber>, CommitLocation)>,
-    commitments: HashMap<u64, (B256, CommitLocation)>,
+    commitments: HashMap<u64, (IExecutor::BlockCommit, CommitLocation)>,
+    protocols: HashMap<
+        u64,
+        (
+            IExecutor::ReportCommittedBatchProtocolVersion,
+            CommitLocation,
+        ),
+    >,
 }
 
 impl CommitSweep {
@@ -440,10 +440,17 @@ impl CommitSweep {
                 }
                 Some(topic) if *topic == IExecutor::BlockCommit::SIGNATURE_HASH => {
                     let commit = IExecutor::BlockCommit::decode_log(&log.inner)?.data;
-                    self.commitments.insert(
-                        u64::try_from(commit.batchNumber)?,
-                        (commit.commitment, location),
-                    );
+                    self.commitments
+                        .insert(u64::try_from(commit.batchNumber)?, (commit, location));
+                }
+                Some(topic)
+                    if *topic == IExecutor::ReportCommittedBatchProtocolVersion::SIGNATURE_HASH =>
+                {
+                    let protocol =
+                        IExecutor::ReportCommittedBatchProtocolVersion::decode_log(&log.inner)?
+                            .data;
+                    self.protocols
+                        .insert(protocol.batchNumber, (protocol, location));
                 }
                 Some(topic) if *topic == IExecutor::BlocksRevert::SIGNATURE_HASH => {
                     let kept = u64::try_from(
@@ -451,6 +458,7 @@ impl CommitSweep {
                     )?;
                     self.reports.retain(|batch, _| *batch <= kept);
                     self.commitments.retain(|batch, _| *batch <= kept);
+                    self.protocols.retain(|batch, _| *batch <= kept);
                 }
                 topic => anyhow::bail!("unexpected event topic in commit sweep: {topic:?}"),
             }
@@ -458,23 +466,33 @@ impl CommitSweep {
         Ok(())
     }
 
-    fn finish(self) -> anyhow::Result<HashMap<u64, SweptCommit>> {
+    fn finish(mut self) -> anyhow::Result<HashMap<u64, SweptCommit>> {
         self.reports
             .into_iter()
             .map(|(batch, (block_range, location))| {
-                let &(commitment, other) = self
+                let (commit, other) = self
                     .commitments
-                    .get(&batch)
+                    .remove(&batch)
                     .with_context(|| format!("missing BlockCommit for batch {batch}"))?;
                 anyhow::ensure!(
                     location == other,
                     "commit events disagree on transaction for batch {batch}"
                 );
+                let protocol = match self.protocols.remove(&batch) {
+                    Some((report, source)) => {
+                        anyhow::ensure!(
+                            location == source,
+                            "commit protocol event disagrees on transaction for batch {batch}"
+                        );
+                        Some(report)
+                    }
+                    None => None,
+                };
                 Ok((
                     batch,
                     SweptCommit {
                         block_range,
-                        commitment,
+                        events: util::CommitEvents { commit, protocol },
                         tx_hash: location.tx,
                         l1_block_number: location.block,
                         l1_block_hash: location.hash,
@@ -578,6 +596,16 @@ mod tests {
             commitment: B256::repeat_byte(99),
         }
         .encode_log_data();
+        let protocol = |upgrade| {
+            IExecutor::ReportCommittedBatchProtocolVersion {
+                batchNumber: 1,
+                protocolVersion: zksync_os_types::ProtocolSemanticVersion::new(0, 33, 2)
+                    .packed()
+                    .unwrap(),
+                upgradeTxHash: B256::repeat_byte(upgrade),
+            }
+            .encode_log_data()
+        };
         let rollback = IExecutor::BlocksRevert {
             totalBatchesCommitted: alloy::primitives::U256::ZERO,
             totalBatchesVerified: alloy::primitives::U256::ZERO,
@@ -590,6 +618,7 @@ mod tests {
                 vec![
                     event(commit.clone(), 10, 1, 1),
                     event(report.clone(), 10, 0, 1),
+                    event(protocol(1), 10, 2, 1),
                 ],
                 emitter,
                 9..=10,
@@ -601,6 +630,7 @@ mod tests {
                     event(commit.clone(), 11, 2, 3),
                     event(rollback.clone(), 11, 0, 2),
                     event(report.clone(), 11, 1, 3),
+                    event(protocol(3), 11, 3, 3),
                 ],
                 emitter,
                 11..=12,
@@ -610,6 +640,28 @@ mod tests {
         assert_eq!(remaining[&1].tx_hash, B256::repeat_byte(3));
         assert_eq!(remaining[&1].l1_block_number, 11);
         assert_eq!(remaining[&1].l1_block_hash, B256::repeat_byte(11));
+        assert_eq!(
+            remaining[&1]
+                .events
+                .protocol
+                .as_ref()
+                .unwrap()
+                .upgradeTxHash,
+            B256::repeat_byte(3)
+        );
+        let mut unrelated = CommitSweep::default();
+        unrelated
+            .apply(
+                vec![
+                    event(report.clone(), 11, 0, 1),
+                    event(commit.clone(), 11, 1, 1),
+                    event(protocol(2), 11, 2, 2),
+                ],
+                emitter,
+                11..=11,
+            )
+            .unwrap();
+        assert!(unrelated.finish().is_err());
         let mut mixed = CommitSweep::default();
         let mut orphan = event(report.clone(), 11, 1, 3);
         orphan.block_hash = Some(B256::repeat_byte(99));

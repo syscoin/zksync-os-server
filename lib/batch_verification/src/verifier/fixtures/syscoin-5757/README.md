@@ -39,11 +39,16 @@ receipts before refreshing these files.
 cargo test --locked -p zksync_os_batch_verification --lib registered_v33_reopens_5757
 ```
 
-The service block initializes the settlement chain. The following block
-consumes the four ordered requests. The test rebuilds the parent state from
+The service block initializes the settlement chain. The external node replays
+this block and signs the version 5 commit data, including its local chain
+configuration hash. The archived logs supply the inputs for this test. They
+predate the new encoding, so the test does not demonstrate L1 acceptance.
+
+The next block consumes the four ordered requests. The test rebuilds parent state from
 the archived service record, reopens the historical RocksDB tree twice and
 checks the balance, statement, serialized commit data, pubdata and witness.
 It rejects the wrong settlement chain and an already advanced parent.
+Each new stored commitment must equal the full guest statement.
 
 ## Spend the reopened credit
 

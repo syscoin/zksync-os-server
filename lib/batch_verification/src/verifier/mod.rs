@@ -96,7 +96,7 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone>
 
     async fn handle_verification_request(
         &self,
-        request: VerificationRequest,
+        request: VerifyBatch,
     ) -> Result<BatchSignature, BatchVerificationError> {
         tracing::info!(
             batch_number = request.batch_number,
@@ -115,10 +115,19 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone>
             })
             .collect::<Result<Vec<_>, BatchVerificationError>>()?;
 
+        // Match the local replay version before decoding peer-supplied fields.
+        // An older ABI would omit the signed chain configuration.
+        let first = blocks
+            .first()
+            .ok_or(BatchVerificationError::BatchDataMismatch)?;
+        let protocol_version = first.record.protocol_version.clone();
+        if protocol_version.minor != u64::from(request.execution_protocol_version) {
+            return Err(BatchVerificationError::BatchDataMismatch);
+        }
+        let request = VerificationRequest::try_from(request)?;
         let state_view = self.read_state.state_view_at(request.last_block_number)?;
         let multichain_root = read_multichain_root(state_view);
         let last_replay_record = &blocks.last().unwrap().record;
-        let protocol_version = blocks.first().unwrap().record.protocol_version.clone();
         let direct = protocol_version.is_direct_poda_v33();
         let legacy_proving = if direct {
             None
@@ -229,7 +238,7 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone>
             self.diamond_proxy,
             self.l1_state.l1_chain_id,
             self.l1_state.validator_timelock,
-            &blocks.first().unwrap().record.protocol_version,
+            &protocol_version,
             &self.signer,
         )
         .await;
@@ -237,13 +246,9 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone>
         Ok(signature)
     }
 
-    async fn handle_verification_message(
-        &self,
-        request: VerifyBatch,
-    ) -> Result<VerifyBatchResult, anyhow::Error> {
+    async fn handle_verification_message(&self, request: VerifyBatch) -> VerifyBatchResult {
         let request_id = request.request_id;
         let batch_number = request.batch_number;
-        let request = VerificationRequest::try_from(request)?;
         let result = match self.handle_verification_request(request).await {
             Ok(signature) => {
                 BATCH_VERIFICATION_RESPONDER_METRICS
@@ -256,11 +261,11 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone>
                 VerifyBatchOutcome::Refused(reason.to_string())
             }
         };
-        Ok(VerifyBatchResult {
+        VerifyBatchResult {
             request_id,
             batch_number,
             result,
-        })
+        }
     }
 }
 
@@ -304,7 +309,7 @@ impl<Finality: ReadFinality, ReadState: ReadStateHistory + Clone> PipelineCompon
                     let peer_id = request.peer_id;
                     let request_id = request.message.request_id;
                     let batch_number = request.message.batch_number;
-                    let result = self.handle_verification_message(request.message).await?;
+                    let result = self.handle_verification_message(request.message).await;
                     tracing::info!(%peer_id, request_id, batch_number, "handled batch verification request");
                     let _ = self.outgoing_verify_results.send(PeerVerifyBatchResult {
                         peer_id,
@@ -463,10 +468,7 @@ mod tests {
             .insert(1, Arc::new(tree_block))
             .unwrap();
 
-        let result = responder
-            .handle_verification_message(request)
-            .await
-            .unwrap();
+        let result = responder.handle_verification_message(request).await;
 
         assert_eq!(result.request_id, REQUEST_ID);
         assert_eq!(result.batch_number, BATCH_NUMBER);
@@ -630,10 +632,12 @@ mod tests {
             (pending.first_block_number, pending.last_block_number),
             (Some(1), Some(1))
         );
+        let stored = pending.clone().into_stored(previous.state_commitment);
         assert_eq!(
-            from_history.into_stored().hash(),
-            pending.clone().into_stored().hash()
+            from_history.into_stored(previous.state_commitment).hash(),
+            stored.hash()
         );
+        assert_eq!(stored.commitment, run.batch_public_input_hash);
         assert_eq!(pending.operator_da_input, ids);
         assert_eq!(pending.da_commitment, keccak256(&ids));
         assert!(publication.chunks().eq(framed.chunks(2 * 1024 * 1024)));
@@ -855,6 +859,13 @@ mod tests {
         let (pending, blobs) = run
             .seal_syscoin_poda_batch(&previous, 1, 1..=1, &protocol, EDGE, NEVM)
             .unwrap();
+        assert_eq!(
+            pending
+                .clone()
+                .into_stored(previous.state_commitment)
+                .commitment,
+            run.batch_public_input_hash
+        );
         assert_eq!(
             run.batch_public_input_hash,
             alloy::primitives::b256!(

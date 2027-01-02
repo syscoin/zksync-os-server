@@ -315,6 +315,7 @@ alloy::sol! {
         function getAdmin() external view returns (address);
         function getChainTypeManager() external view returns (address);
         function getProtocolVersion() external view returns (uint256);
+        function getZKsyncOSChainConfigHash() external view returns (bytes32);
         function baseTokenGasPriceMultiplierNominator() external view returns (uint128);
         function baseTokenGasPriceMultiplierDenominator() external view returns (uint128);
         function getBaseToken() external view returns (address);
@@ -365,6 +366,11 @@ alloy::sol! {
         }
 
         event BlockCommit(uint256 indexed batchNumber, bytes32 indexed batchHash, bytes32 indexed commitment);
+        event ReportCommittedBatchProtocolVersion(
+            uint64 indexed batchNumber,
+            uint256 indexed protocolVersion,
+            bytes32 indexed upgradeTxHash
+        );
         event BlockExecution(uint256 indexed batchNumber, bytes32 indexed batchHash, bytes32 indexed commitment);
         #[derive(Debug)]
         event ReportCommittedBatchRangeZKsyncOS(
@@ -420,6 +426,29 @@ alloy::sol! {
             uint256 _processTo,
             bytes calldata _executeData
         );
+    }
+
+    // Era #2537 changes only the commit tuple. The stored, prove and execute types remain shared.
+    interface IExecutorV33 {
+        struct CommitBatchInfoZKsyncOS {
+            uint64 batchNumber;
+            bytes32 newStateCommitment;
+            uint256 numberOfLayer1Txs;
+            uint256 numberOfLayer2Txs;
+            bytes32 priorityOperationsHash;
+            bytes32 dependencyRootsRollingHash;
+            bytes32 l2LogsTreeRoot;
+            L2DACommitmentScheme daCommitmentScheme;
+            bytes32 daCommitment;
+            uint64 firstBlockTimestamp;
+            uint64 firstBlockNumber;
+            uint64 lastBlockTimestamp;
+            uint64 lastBlockNumber;
+            uint256 chainId;
+            bytes operatorDAInput;
+            uint256 slChainId;
+            bytes32 chainConfigHash;
+        }
     }
 
     // taken from v29 version of `IExecutor.sol`
@@ -908,6 +937,15 @@ impl<P: Provider> ZkChain<P> {
             .call()
             .await
             .enrich("getProtocolVersion", Some(block_id))
+    }
+
+    pub async fn get_zksync_os_chain_config_hash(&self, block_id: BlockId) -> Result<B256> {
+        self.instance
+            .getZKsyncOSChainConfigHash()
+            .block(block_id)
+            .call()
+            .await
+            .enrich("getZKsyncOSChainConfigHash", Some(block_id))
     }
 
     /// Returns base token address.
