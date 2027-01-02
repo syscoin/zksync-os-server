@@ -12,6 +12,25 @@ can reproduce a batch and sign it before the batch is treated as ready to commit
   signatures are also used by the settlement-layer commit path. This adds an execution-correctness
   check that is separate from the proof system.
 
+## zkSYS V33.2 on NEVM
+
+Start a fresh 5757 registration with a matching main node, external nodes and
+settlement contracts. All three must use commit encoding 5 from batch one.
+Previous commit signatures and pre-launch databases with version 4 batches
+cannot be reused. The replay record format and the registered genesis are unchanged.
+
+At startup, the server checks `getZKsyncOSChainConfigHash()` on the registered
+diamond at the same finalized block as batch zero. For 5757 the expected value is
+`0xd0a5b681cb27dd05925457a2ff502ca8d394759a6c5efb38655077a4adfbf54a`.
+If it differs, verify the deployed contract version, execution chain ID, gas cap
+and pubdata mode against the selected guest before starting the node.
+
+Each signer replays the proposed batch and checks the configuration locally.
+The EIP-712 signature covers the new final word in the commit tuple. The watcher
+combines the parent state and the upgrade hash reported in the same transaction
+with the replay inputs to check the full commitment. The native receipt must match
+that statement exactly.
+
 ## L2-only mode
 
 L2-only mode is for data availability. In this setup:

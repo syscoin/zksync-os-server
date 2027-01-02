@@ -1616,6 +1616,7 @@ impl L1SenderFeeConfig {
 
 #[cfg(test)]
 mod tests {
+    mod commitment;
     mod proof_restart;
 
     use super::*;
@@ -1840,7 +1841,7 @@ mod tests {
             upgrade_tx_hash: None,
         };
         let batch = BatchMetadata {
-            previous_stored_batch_info: info(number - 1).into_stored(),
+            previous_stored_batch_info: info(number - 1).into_stored(B256::ZERO),
             batch_info: info(number),
             chain_address: Address::ZERO,
             blob_sidecar: None,

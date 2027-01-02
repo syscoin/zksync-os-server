@@ -6,7 +6,9 @@ use blake2::{Blake2s256, Digest};
 use serde::{Deserialize, Serialize};
 use std::ops;
 use std::ops::{Deref, DerefMut};
-use zksync_os_contract_interface::models::{CommitBatchInfo, DACommitmentScheme, StoredBatchInfo};
+use zksync_os_contract_interface::models::{
+    CommitBatchInfo, DACommitmentScheme, StoredBatchInfo, v33_chain_config_hash,
+};
 use zksync_os_merkle_tree_api::TreeBatchOutput;
 use zksync_os_mini_merkle_tree::MiniMerkleTree;
 use zksync_os_types::{
@@ -299,8 +301,8 @@ impl PendingBatchInfo {
         )
     }
 
-    /// Calculate keccak256 hash of BatchOutput part of public input (the batch commitment).
-    fn public_input_hash(&self) -> B256 {
+    /// Older contracts store the output hash. V33 binds the full guest statement at commit time.
+    fn commitment(&self, previous_state: B256) -> B256 {
         let commit_info = &self.commit_info;
         let upgrade_tx_hash = self.upgrade_tx_hash.unwrap_or(B256::ZERO);
         match self.protocol_version.minor {
@@ -338,17 +340,16 @@ impl PendingBatchInfo {
             )),
             // v32 drops the leading chain_id - it is committed through the chain config hash
             // in the outer public input instead (era-contracts#2323 does the same on-chain).
-            32 | 33 => self.v32_batch_output_hash(),
+            32 => self.v32_batch_output_hash(),
+            33 => {
+                self.guest_public_input(previous_state, v33_chain_config_hash(commit_info.chain_id))
+            }
             _ => panic!("Unsupported protocol version: {}", self.protocol_version),
         }
     }
 
-    /// Batch output hash exactly as the zksync-os 0.4.0 (proving V8) batch program computes it
-    /// (`BatchOutput::hash` in `basic_bootloader/.../post_tx_op/public_input.rs`): unlike the
-    /// pre-V8 [`Self::public_input_hash`] layout, it does NOT include the leading `chain_id` —
-    /// the chain id is committed through the chain config hash in the outer batch public input
-    /// instead. Used for server-side verification of V8 FRI proofs and as the v32 arm of
-    /// [`Self::public_input_hash`] — era-contracts#2323 defines the same layout on-chain.
+    /// The native guest binds the chain ID in the outer configuration hash.
+    /// This inner output hash retains the same layout for both native revisions.
     pub fn v32_batch_output_hash(&self) -> B256 {
         let commit_info = &self.commit_info;
         let upgrade_tx_hash = self.upgrade_tx_hash.unwrap_or(B256::ZERO);
@@ -371,16 +372,16 @@ impl PendingBatchInfo {
     }
 
     /// Computes the batch commitment and turns this into its committed form.
-    pub fn into_committed(self) -> CommittedBatchInfo {
-        let commitment = self.public_input_hash();
+    pub fn into_committed(self, previous_state: B256) -> CommittedBatchInfo {
+        let commitment = self.commitment(previous_state);
         CommittedBatchInfo {
             commit_info: self.commit_info,
             commitment,
         }
     }
 
-    pub fn into_stored(self) -> StoredBatchInfo {
-        self.into_committed().into_stored()
+    pub fn into_stored(self, previous_state: B256) -> StoredBatchInfo {
+        self.into_committed(previous_state).into_stored()
     }
 }
 
@@ -597,12 +598,12 @@ mod tests {
         let previous = PendingBatchInfo::build_from_canonical_output(
             41,
             PubdataMode::Calldata,
-            &ProtocolSemanticVersion::new(0, 32, 0),
+            &v33,
             canonical_batch_data(PubdataMode::Calldata),
         )
         .unwrap()
         .0
-        .into_stored();
+        .into_stored(B256::ZERO);
         let mut data = canonical_batch_data(PubdataMode::Calldata);
         data.pubdata = hex!("0300deadbeef").to_vec();
         data.da_commitment = alloy::primitives::b256!(
@@ -657,7 +658,7 @@ mod tests {
         batch.da_commitment =
             b256!("3097774689eb3efba66805c9d9e5ae1b21b98d662434c126da0bd2d5d5bf2d4b");
         let id = b256!("07dcb4c3594527dbfd15fac5f6e1c2d5b1d89a306ba0cd11416692dc2358a200");
-        let v33 = ProtocolSemanticVersion::new(0, 33, 0);
+        let v33 = ProtocolSemanticVersion::new(0, 33, 2);
         let (pending, publication) =
             PendingBatchInfo::build_from_syscoin_poda_output(42, &v33, batch).unwrap();
         let expected_blob =
@@ -671,15 +672,15 @@ mod tests {
         let previous = PendingBatchInfo::build_from_canonical_output(
             41,
             PubdataMode::Calldata,
-            &ProtocolSemanticVersion::new(0, 32, 0),
+            &v33,
             canonical_batch_data(PubdataMode::Calldata),
         )
         .unwrap()
         .0
-        .into_stored();
+        .into_stored(B256::ZERO);
         let expected_commit = pending.commit_info.clone();
         let calldata = encode_commit_batch_data(&previous, pending.commit_info.clone(), v33.minor);
-        assert_eq!(calldata[0], 4);
+        assert_eq!(calldata[0], 5);
         let call = IExecutor::commitBatchesSharedBridgeCall::new((
             Address::ZERO,
             U256::from(42),
@@ -692,8 +693,17 @@ mod tests {
         assert_eq!(decoded.commit_batch_info, expected_commit);
         // Independent Solidity abi.encodePacked of the eleven v33 batch-output fields.
         assert_eq!(
-            pending.into_stored().commitment,
+            pending.v32_batch_output_hash(),
             b256!("756fb13760cef5cc28aa1dfb2ab738d8056eda7b019a0300f8710c29cd307df4"),
+        );
+        let committed = pending.clone().into_stored(previous.state_commitment);
+        assert_eq!(
+            committed.commitment,
+            b256!("2ce4e79fc418172cfb4da1537512d4c85df04d47fed3776d9caa57f262ff0a1e"),
+        );
+        assert_ne!(
+            committed.hash(),
+            pending.into_stored(!previous.state_commitment).hash()
         );
     }
 

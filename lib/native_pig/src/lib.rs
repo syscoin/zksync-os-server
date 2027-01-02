@@ -219,7 +219,13 @@ pub fn v32_chain_config(
 pub fn v33_chain_config(
     chain_id: u64,
 ) -> anyhow::Result<zk_ee_0_5_6::system::metadata::chain_config::ChainConfig> {
-    v33::chain_config(chain_id)
+    let config = v33::chain_config(chain_id)?;
+    anyhow::ensure!(
+        B256::from(config.hash())
+            == zksync_os_contract_interface::models::v33_chain_config_hash(chain_id),
+        "native V33 chain config differs from the signed commit configuration"
+    );
+    Ok(config)
 }
 
 /// keccak256 commitment of [`v32_chain_config`], as committed to in the v32 batch public input.

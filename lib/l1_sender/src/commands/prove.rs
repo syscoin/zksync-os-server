@@ -8,7 +8,9 @@ use zksync_os_batch_types::batcher_model::{FriProof, SignedBatchEnvelope, SnarkP
 use zksync_os_batcher_metrics::BatchExecutionStage;
 use zksync_os_contract_interface::IExecutor;
 use zksync_os_contract_interface::IExecutor::{proofPayloadCall, proveBatchesSharedBridgeCall};
-use zksync_os_contract_interface::models::{DACommitmentScheme, StoredBatchInfo};
+use zksync_os_contract_interface::models::{
+    DACommitmentScheme, StoredBatchInfo, v33_chain_config_hash,
+};
 
 const OHBENDER_PROOF_TYPE: u32 = 2;
 const FAKE_PROOF_TYPE: u32 = 3;
@@ -33,13 +35,18 @@ pub fn direct_gkr_prove_call(
         "expected adjacent stored batches"
     );
     anyhow::ensure!(
-        batch.guest_public_input(previous.state_commitment, chain_config_hash) == guest_statement,
+        chain_config_hash == v33_chain_config_hash(batch.chain_id),
+        "GKR chain config differs from the v33 execution config"
+    );
+    let stored = batch.clone().into_stored(previous.state_commitment);
+    anyhow::ensure!(
+        stored.commitment == guest_statement,
         "GKR register digest differs from the batch statement"
     );
     let number = U256::from(batch.batch_number);
     let proof_payload = proofPayloadCall {
         old: previous.into(),
-        newInfo: vec![(&batch.clone().into_stored()).into()],
+        newInfo: vec![(&stored).into()],
         proof: Vec::new(),
     };
     let mut data = vec![1];
@@ -168,7 +175,7 @@ impl ProofCommand {
     /// `keccak(chainId | 0 | maxTxGasLimit)`, matching era-contracts#2323 and
     /// `zksync_os_native_pig::v32_chain_config_hash`. Middle word is
     /// `fri_proof_verification_enabled`, always disabled from L1.
-    fn zksync_os_chain_config_hash(chain_id: u64) -> B256 {
+    fn v32_chain_config_hash(chain_id: u64) -> B256 {
         // EIP-7825 default cap (2^24), matching L1 and zk_ee.
         const DEFAULT_MAX_TX_GAS_LIMIT: u64 = 1 << 24;
         let mut bytes = Vec::with_capacity(32 * 3);
@@ -192,11 +199,29 @@ impl ProofCommand {
         bytes.extend_from_slice(batch.commitment.as_slice());
         keccak256(&bytes)
     }
+
+    // The verifier shifts once, after folding all full-width inputs. A single
+    // batch is already the full input and must not be hashed a second time.
+    fn fold_full_inputs(elements: &[B256]) -> B256 {
+        let folded = if let [single] = elements {
+            *single
+        } else {
+            keccak256(elements.iter().flat_map(|e| e.0).collect::<Vec<u8>>())
+        };
+        Self::shift_b256_right(&folded)
+    }
+
     fn snark_public_input(
         previous_batch: &StoredBatchInfo,
         batches: &[StoredBatchInfo],
-        chain_config_hash: Option<B256>,
+        first: &PendingBatchInfo,
     ) -> B256 {
+        if first.protocol_version.minor == 33 {
+            let inputs: Vec<_> = batches.iter().map(|batch| batch.commitment).collect();
+            return Self::fold_full_inputs(&inputs);
+        }
+        let chain_config_hash = (first.protocol_version.minor == 32)
+            .then(|| Self::v32_chain_config_hash(first.chain_id));
         let mut hash_map: HashMap<usize, &StoredBatchInfo> = HashMap::new();
         hash_map.insert(previous_batch.batch_number as usize, previous_batch);
         for batch in batches {
@@ -219,12 +244,7 @@ impl ProofCommand {
         }
 
         if chain_config_hash.is_some() {
-            let folded = if elements.len() == 1 {
-                elements[0]
-            } else {
-                keccak256(elements.iter().flat_map(|e| e.0).collect::<Vec<u8>>())
-            };
-            Self::shift_b256_right(&folded)
+            Self::fold_full_inputs(&elements)
         } else {
             // taken from https://github.com/mm-zk/zksync_tools/blob/cf2c47d61fa8399a030d0b31d4396832f802489b/prove_execute/src/main.rs
             let mut result: Option<B256> = None;
@@ -244,16 +264,12 @@ impl ProofCommand {
     }
 
     fn to_calldata_suffix(&self, proof: &SnarkProof) -> Vec<u8> {
-        let previous_batch_info = &self
-            .batches
-            .first()
-            .unwrap()
-            .batch
-            .previous_stored_batch_info;
+        let first = &self.batches[0].batch;
+        let previous_batch_info = &first.previous_stored_batch_info;
         let stored_batch_infos: Vec<StoredBatchInfo> = self
             .batches
             .iter()
-            .map(|batch| batch.batch.batch_info.clone().into_stored())
+            .map(|batch| batch.batch.stored_batch_info())
             .collect();
         // todo: awful and temporary
         let verifier_version = match proof.proving_execution_version() {
@@ -268,32 +284,8 @@ impl ProofCommand {
             ),
         };
 
-        // todo: remove tostring
-        // v32.0 (proving V8) folds the chain config hash into the batch public input.
-        let chain_config_hash = if self
-            .batches
-            .first()
-            .unwrap()
-            .batch
-            .batch_info
-            .protocol_version
-            .minor
-            >= 32
-        {
-            Some(Self::zksync_os_chain_config_hash(
-                self.batches
-                    .first()
-                    .unwrap()
-                    .batch
-                    .batch_info
-                    .commit_info
-                    .chain_id,
-            ))
-        } else {
-            None
-        };
         let public_input =
-            Self::snark_public_input(previous_batch_info, &stored_batch_infos, chain_config_hash);
+            Self::snark_public_input(previous_batch_info, &stored_batch_infos, &first.batch_info);
 
         tracing::info!(">> public input: {}", public_input);
 

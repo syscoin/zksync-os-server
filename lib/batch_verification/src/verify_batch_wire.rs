@@ -1,9 +1,9 @@
 use crate::main_node::component::BatchVerificationError;
 use alloy::sol_types::SolValue;
-use anyhow::anyhow;
+use anyhow::{anyhow, ensure};
 use zksync_os_batch_types::batcher_model::BatchForSigning;
 use zksync_os_contract_interface::models::{CommitBatchInfo, StoredBatchInfo};
-use zksync_os_contract_interface::{IExecutor, IExecutorV29, IExecutorV30};
+use zksync_os_contract_interface::{IExecutor, IExecutorV29, IExecutorV30, IExecutorV33};
 use zksync_os_network::VerifyBatch;
 use zksync_os_types::PubdataMode;
 
@@ -28,9 +28,19 @@ impl TryFrom<VerifyBatch> for VerificationRequest {
             request.first_block_number,
             request.last_block_number,
         )?;
-        let prev_commit_data = IExecutor::StoredBatchInfo::abi_decode(&request.prev_commit_data)
-            .map(StoredBatchInfo::from)
-            .map_err(|err| anyhow!("Failed to decode previous commit data: {err}"))?;
+        let prev_commit_data = if request.execution_protocol_version == 33 {
+            let previous =
+                IExecutor::StoredBatchInfo::abi_decode_validate(&request.prev_commit_data)?;
+            ensure!(
+                previous.abi_encode().as_slice() == &request.prev_commit_data[..],
+                "Noncanonical v33 parent batch"
+            );
+            StoredBatchInfo::try_from_v33(previous)?
+        } else {
+            IExecutor::StoredBatchInfo::abi_decode(&request.prev_commit_data)
+                .map(StoredBatchInfo::from)
+                .map_err(|err| anyhow!("Failed to decode previous commit data: {err}"))?
+        };
 
         Ok(Self {
             execution_protocol_version: request.execution_protocol_version,
@@ -120,6 +130,14 @@ fn decode_commit_data(
         31 | 32 => IExecutor::CommitBatchInfoZKsyncOS::abi_decode(commit_data)
             .map(Into::into)
             .map_err(|err| anyhow!("Failed to decode v31+ commit data: {err}"))?,
+        33 => {
+            let commit = IExecutorV33::CommitBatchInfoZKsyncOS::abi_decode_validate(commit_data)?;
+            ensure!(
+                commit.abi_encode() == commit_data,
+                "Noncanonical v33 commit data"
+            );
+            commit.try_into()?
+        }
         version => return Err(anyhow!("Unsupported execution protocol version: {version}")),
     })
 }
@@ -132,6 +150,7 @@ fn encode_commit_data(
         29 => IExecutorV29::CommitBatchInfoZKsyncOS::from(commit_info).abi_encode(),
         30 => IExecutorV30::CommitBatchInfoZKsyncOS::from(commit_info).abi_encode(),
         31 | 32 => IExecutor::CommitBatchInfoZKsyncOS::from(commit_info).abi_encode(),
+        33 => IExecutorV33::CommitBatchInfoZKsyncOS::from(commit_info).abi_encode(),
         version => {
             return Err(BatchVerificationError::Internal(format!(
                 "Unsupported protocol version: {version}"

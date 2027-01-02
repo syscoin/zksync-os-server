@@ -234,7 +234,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
             last_created_batch_at = Some(Instant::now());
 
             // Update prev_batch_info for the next iteration
-            prev_batch_info = batch_envelope.batch.batch_info.clone().into_stored();
+            prev_batch_info = batch_envelope.batch.stored_batch_info();
 
             BATCHER_METRICS
                 .transactions_per_batch
@@ -469,7 +469,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
             )?;
             if let Some(expected) = committed {
                 anyhow::ensure!(
-                    batch.clone().into_stored().hash() == expected,
+                    batch.clone().into_stored(previous.state_commitment).hash() == expected,
                     "replayed direct batch differs from its settlement commitment"
                 );
             }
@@ -654,7 +654,7 @@ impl<ReadState: ReadStateHistory + Clone + Send + 'static> Batcher<ReadState> {
 
         // Verify that the rebuilt batch matches the stored batch by comparing hashes
         if self.batcher_config.assert_rebuilt_batch_hashes {
-            let rebuilt_stored_batch_info = rebuilt_batch.batch.batch_info.clone().into_stored();
+            let rebuilt_stored_batch_info = rebuilt_batch.batch.stored_batch_info();
 
             anyhow::ensure!(
                 rebuilt_stored_batch_info.hash() == existing_batch.batch_info.hash(),

@@ -56,9 +56,11 @@ fn log_at<E: SolEvent>(address: Address, height: u64, event: E) -> Log {
         block_hash: Some(B256::repeat_byte(height as u8)),
         transaction_hash: Some(B256::repeat_byte(height as u8)),
         transaction_index: Some(0),
-        log_index: Some(u64::from(
-            E::SIGNATURE_HASH == IExecutor::BlockCommit::SIGNATURE_HASH,
-        )),
+        log_index: Some(match E::SIGNATURE_HASH {
+            IExecutor::BlockCommit::SIGNATURE_HASH => 1,
+            IExecutor::ReportCommittedBatchProtocolVersion::SIGNATURE_HASH => 2,
+            _ => 0,
+        }),
         ..Default::default()
     }
 }
@@ -78,7 +80,12 @@ fn executed_fixture(network: &Settlement, address: Address) -> B256 {
         data.into(),
     ))
     .abi_encode();
-    let batch = pending.into_stored();
+    let protocol = IExecutor::ReportCommittedBatchProtocolVersion {
+        batchNumber: pending.batch_number,
+        protocolVersion: pending.protocol_version.packed().unwrap(),
+        upgradeTxHash: pending.upgrade_tx_hash.unwrap_or_default(),
+    };
+    let batch = pending.into_stored(previous.state_commitment);
     *network.transaction.lock().unwrap() = json!({
         "hash": B256::repeat_byte(10), "from":address, "to":address, "type":"0x0","nonce":"0x0",
         "gasPrice":"0x1","gas":"0x100000","value":"0x0","v":"0x1b","r":"0x1","s":"0x1",
@@ -112,6 +119,7 @@ fn executed_fixture(network: &Settlement, address: Address) -> B256 {
                 commitment: batch.commitment,
             },
         ),
+        log_at(address, 10, protocol),
         log_at(
             address,
             11,
@@ -666,6 +674,46 @@ async fn direct_startup_rpc_and_durable_history_follow_only_the_certified_head()
         .unwrap();
     assert_eq!(found.batch_info.hash(), hash);
     assert_eq!(tx, B256::repeat_byte(10));
+
+    // Recovery must use this incarnation's upgrade hash, including after a re-commit.
+    let protocol = {
+        let mut logs = network.logs.lock().unwrap();
+        let idx = logs
+            .iter()
+            .position(|log| {
+                log.block_number == Some(10)
+                    && log.topic0()
+                        == Some(&IExecutor::ReportCommittedBatchProtocolVersion::SIGNATURE_HASH)
+            })
+            .unwrap();
+        logs.remove(idx)
+    };
+    let missing = zksync_os_l1_watcher::fetch_live_committed_batch(chain, 1, 2)
+        .await
+        .unwrap_err();
+    assert!(
+        missing
+            .to_string()
+            .contains("missing ReportCommittedBatchProtocolVersion")
+    );
+    let mut mismatch = IExecutor::ReportCommittedBatchProtocolVersion::decode_log(&protocol.inner)
+        .unwrap()
+        .data;
+    mismatch.upgradeTxHash = !mismatch.upgradeTxHash;
+    network
+        .logs
+        .lock()
+        .unwrap()
+        .push(log_at(address, 10, mismatch));
+    let wrong = zksync_os_l1_watcher::fetch_live_committed_batch(chain, 1, 2)
+        .await
+        .unwrap_err();
+    assert!(
+        wrong
+            .to_string()
+            .contains("config-bound commitment mismatch")
+    );
+    *network.logs.lock().unwrap().last_mut().unwrap() = protocol;
     network
         .change_anchor_on_tx_read
         .store(true, Ordering::SeqCst);

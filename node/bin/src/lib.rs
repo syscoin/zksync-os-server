@@ -260,6 +260,11 @@ async fn check_zksys_registration(
             ),
         "5757 requires direct v33.2 PoDA"
     );
+    let config_hash = B256::from(zksync_os_native_pig::v33_chain_config(ZKSYS_CHAIN_ID)?.hash());
+    anyhow::ensure!(
+        chain.get_zksync_os_chain_config_hash(anchor).await? == config_hash,
+        "5757 settlement configuration differs from the V33.2 guest"
+    );
     Ok(())
 }
 

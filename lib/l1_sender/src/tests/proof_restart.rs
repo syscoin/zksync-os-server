@@ -2,11 +2,12 @@ use super::*;
 use crate::commands::prove::ProofCommand;
 use alloy::primitives::keccak256;
 use alloy::rpc::types::{FeeHistory, Log};
+use zksync_os_contract_interface::models::v33_chain_config_hash;
 
 fn direct_proof(number: u64) -> ProofCommand {
     let mut batch = commit_command(number).input;
     batch.batch.chain_address = Address::with_last_byte(1);
-    let chain_config = B256::with_last_byte(2);
+    let chain_config = v33_chain_config_hash(batch.batch.batch_info.chain_id);
     let statement = batch.batch.batch_info.guest_public_input(
         batch.batch.previous_stored_batch_info.state_commitment,
         chain_config,
@@ -104,6 +105,7 @@ enum Outcome {
     Disappeared,
     LostFrontier,
     ChangedCommitment,
+    ChangedParent,
 }
 
 async fn push_previous_proof(a: &Asserter, sender: &L1Sender<ProofCommand>, outcome: Outcome) {
@@ -185,10 +187,14 @@ async fn push_previous_proof(a: &Asserter, sender: &L1Sender<ProofCommand>, outc
         return;
     }
     a.push_success(&B256::with_last_byte(1));
-    let stored = if outcome == Outcome::ChangedCommitment {
-        B256::ZERO
-    } else {
-        batch.batch_info.clone().into_stored().hash()
+    let stored = match outcome {
+        Outcome::ChangedCommitment => B256::ZERO,
+        Outcome::ChangedParent => batch
+            .batch_info
+            .clone()
+            .into_stored(!batch.previous_stored_batch_info.state_commitment)
+            .hash(),
+        _ => batch.stored_batch_info().hash(),
     };
     a.push_success(&stored);
 }
@@ -236,6 +242,7 @@ async fn proof_counter_alone_never_advances_the_queue() {
             Outcome::Disappeared,
             Outcome::LostFrontier,
             Outcome::ChangedCommitment,
+            Outcome::ChangedParent,
         ] {
             let a = Asserter::new();
             let mut sender = restart_sender(&a, pipelined, 1).await;

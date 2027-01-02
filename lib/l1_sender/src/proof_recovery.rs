@@ -83,7 +83,7 @@ impl<Input: SendToL1 + Send + 'static> L1Sender<Input> {
                     (batch.batch_number() == number
                         && batch.batch.chain_address == diamond
                         && matches_l1_call(&tx, self.to_address, &cmd.solidity_call(&operator)))
-                    .then(|| batch.batch.batch_info.clone().into_stored().hash())
+                    .then(|| batch.batch.stored_batch_info().hash())
                 })
                 .await
                 .flatten()
